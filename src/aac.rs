@@ -1,4 +1,4 @@
-//! One synchronous Windows AAC-LC transform per synthetic source.
+//! One synchronous Windows AAC-LC transform per live or synthetic source.
 //! No callbacks, device inputs or native buffer references leave the owner MTA.
 
 use std::{fmt, io::Write, mem::ManuallyDrop, ptr};
@@ -117,69 +117,174 @@ pub(crate) fn encode(blocks: u32, mut pcm: impl FnMut(u32, &mut [i16])) -> Resul
     if crate::stop::cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut runtime = Runtime::start()?;
-    let result = transform(blocks, &mut pcm);
-    let shutdown = runtime.stop();
-    match result {
-        Ok(track) => {
-            shutdown?;
-            Ok(track)
+    let mut encoder = Encoder::new()?;
+    let mut units = Vec::with_capacity(blocks as usize);
+    let mut samples = [0i16; VALUES];
+    for index in 0..blocks {
+        if crate::stop::cancelled() {
+            return Err(Error::Cancelled);
         }
-        Err(e) => {
-            cleanup(shutdown);
-            Err(e)
+        samples.fill(0);
+        pcm(index, &mut samples);
+        encoder.push(&samples, |_, bytes| units.push(bytes))?;
+    }
+    let config = encoder.finish(|_, bytes| units.push(bytes))?;
+    Ok(Encoded { config, units })
+}
+
+/// One MTA, one audio clock. Only complete access units leave this object.
+/// A live source stop discards the partial tail rather than flushing it into
+/// the next session. Offline fixtures explicitly drain and check every block.
+pub(crate) struct Encoder {
+    mft: IMFTransform,
+    info: MFT_OUTPUT_STREAM_INFO,
+    config: Vec<u8>,
+    submitted: u32,
+    received: u32,
+    streaming: bool,
+    // Field order releases the MFT before shutting down MF and COM.
+    runtime: Option<Runtime>,
+}
+
+impl Encoder {
+    pub(crate) fn new() -> Result<Self> {
+        let runtime = Runtime::start()?;
+        // SAFETY: In-process nonaggregated transform, synchronous stream 0 on
+        // this MTA. All references are released before the runtime guard.
+        let mft: IMFTransform =
+            unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }
+                .map_err(native("activation"))?;
+        let output = configure(&mft).map_err(native("format negotiation"))?;
+        let config = config(&output)?;
+        // SAFETY: Negotiated stream is live, the output is returned by value.
+        let info = unsafe { mft.GetOutputStreamInfo(0) }.map_err(native("output requirements"))?;
+        message(&mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
+        let this = Self {
+            mft,
+            info,
+            config,
+            submitted: 0,
+            received: 0,
+            streaming: true,
+            runtime: Some(runtime),
+        };
+        message(&this.mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
+        Ok(this)
+    }
+
+    /// Submit exactly 1,024 stereo frames. Permit at most eight unreturned
+    /// blocks (171 ms). The callback runs after releasing all native locks.
+    pub(crate) fn push(
+        &mut self,
+        samples: &[i16; VALUES],
+        emit: impl FnMut(u32, Vec<u8>),
+    ) -> Result<()> {
+        if crate::stop::cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.submitted.saturating_sub(self.received) >= 8 {
+            return Err(Error::Invalid("AAC encoder stalled"));
+        }
+        let input = sample_for(self.submitted, samples)?;
+        // SAFETY: The input owns its data until ProcessInput returns or the
+        // transform releases any additional reference that it acquired.
+        unsafe { self.mft.ProcessInput(0, &input, 0) }.map_err(native("submit"))?;
+        self.submitted += 1; // sample_for checked the successor before submission
+        self.receive(emit)
+    }
+
+    fn finish(mut self, emit: impl FnMut(u32, Vec<u8>)) -> Result<Vec<u8>> {
+        message(&self.mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
+        message(&self.mft, MFT_MESSAGE_COMMAND_DRAIN)?;
+        self.receive(emit)?;
+        self.streaming = false;
+        message(&self.mft, MFT_MESSAGE_NOTIFY_END_STREAMING)?;
+        if self.received != self.submitted {
+            return Err(Error::Invalid("Missing AAC access unit"));
+        }
+        let config = std::mem::take(&mut self.config);
+        let mut runtime = self
+            .runtime
+            .take()
+            .ok_or(Error::Invalid("Missing AAC runtime"))?;
+        drop(self);
+        runtime.stop()?;
+        Ok(config)
+    }
+
+    fn receive(&mut self, mut emit: impl FnMut(u32, Vec<u8>)) -> Result<()> {
+        let mft = &self.mft;
+        let info = self.info;
+        loop {
+            if crate::stop::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let mut status = 0;
+            let mut output = MFT_OUTPUT_DATA_BUFFER::default();
+            if info.dwFlags
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32)
+                == 0
+            {
+                if !(1..=MAX_UNIT).contains(&info.cbSize)
+                    || info.cbAlignment > MAX_UNIT
+                    || (info.cbAlignment != 0 && !info.cbAlignment.is_power_of_two())
+                {
+                    return Err(Error::Invalid("Unsupported output requirements"));
+                }
+                // SAFETY: Fresh bounded aligned output for the synchronous call.
+                // The sample retains the buffer, and alignment masks use n - 1.
+                let sample = unsafe {
+                    let sample = MFCreateSample().map_err(native("create output sample"))?;
+                    let buffer = MFCreateAlignedMemoryBuffer(
+                        info.cbSize,
+                        info.cbAlignment.saturating_sub(1),
+                    )
+                    .map_err(native("output allocation"))?;
+                    sample.AddBuffer(&buffer).map_err(native("attach output"))?;
+                    sample
+                };
+                output.pSample = ManuallyDrop::new(Some(sample));
+            }
+            // SAFETY: Stream zero, one initialized in/out descriptor on this MTA.
+            // Recover both references once on every HRESULT before inspecting it.
+            let result =
+                unsafe { mft.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status) };
+            let sample = ManuallyDrop::into_inner(output.pSample);
+            let _events = ManuallyDrop::into_inner(output.pEvents);
+            match result {
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) => return Err(Error::Native("retrieve", e)),
+                Ok(()) => {}
+            }
+            if status != 0
+                || output.dwStatus & !(MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32) != 0
+                || self.received >= self.submitted
+            {
+                return Err(Error::Invalid("Unexpected AAC output count or status"));
+            }
+            let sample = sample.ok_or(Error::Invalid("Missing output"))?;
+            // SAFETY: The owned output is live on this MTA. Verify sample order
+            // by its PTS. Derive duration from cumulative PCM positions, as a
+            // one-block drain can report zero duration for a complete output.
+            let pts = unsafe { sample.GetSampleTime() }.map_err(native("output timestamp"))?;
+            let index = self.received;
+            if pts != ticks(index) {
+                return Err(Error::Invalid("Discontinuous AAC timestamps"));
+            }
+            let bytes = read_unit(&sample)?;
+            self.received += 1;
+            emit(index, bytes);
         }
     }
 }
-
-fn transform(blocks: u32, pcm: &mut impl FnMut(u32, &mut [i16])) -> Result<Encoded> {
-    // SAFETY: A fresh in-process AAC transform, no aggregation. The installed
-    // Windows class and its stream 0 are used only synchronously on this MTA.
-    let mft: IMFTransform = unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }
-        .map_err(native("activation"))?;
-    let output = configure(&mft).map_err(native("format negotiation"))?;
-    let config = config(&output)?;
-    // SAFETY: Negotiation succeeded and the transform holds its own media types.
-    let info = unsafe { mft.GetOutputStreamInfo(0) }.map_err(native("output requirements"))?;
-
-    // At most 1,500 owned packets and 12,288,000 payload bytes per track.
-    let mut units = Vec::with_capacity(blocks as usize);
-    message(&mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
-    let result = (|| {
-        message(&mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
-        let mut samples = [0i16; VALUES];
-        for index in 0..blocks {
-            if crate::stop::cancelled() {
-                return Err(Error::Cancelled);
-            }
-            samples.fill(0);
-            pcm(index, &mut samples);
-            if crate::stop::cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let input = sample_for(index, &samples)?;
-            // SAFETY: The input owns its data and remains live through ProcessInput.
-            // The transform retains its own COM reference if it needs the sample.
-            unsafe { mft.ProcessInput(0, &input, 0) }.map_err(native("submit"))?;
-            receive(&mft, info, &mut units, blocks)?;
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.streaming {
+            cleanup(message(&self.mft, MFT_MESSAGE_COMMAND_FLUSH));
+            cleanup(message(&self.mft, MFT_MESSAGE_NOTIFY_END_STREAMING));
         }
-        message(&mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
-        message(&mft, MFT_MESSAGE_COMMAND_DRAIN)?;
-        receive(&mft, info, &mut units, blocks)
-    })();
-    if result.is_err() {
-        cleanup(message(&mft, MFT_MESSAGE_COMMAND_FLUSH));
     }
-    let stop = message(&mft, MFT_MESSAGE_NOTIFY_END_STREAMING);
-    if let Err(e) = result {
-        cleanup(stop);
-        return Err(e);
-    }
-    stop?;
-    if units.len() != blocks as usize {
-        return Err(Error::Invalid("Missing AAC access unit"));
-    }
-    Ok(Encoded { config, units })
 }
 
 fn message(mft: &IMFTransform, kind: MFT_MESSAGE_TYPE) -> Result<()> {
@@ -302,71 +407,6 @@ fn sample_for(index: u32, pcm: &[i16; VALUES]) -> Result<IMFSample> {
     }
 }
 
-fn receive(
-    mft: &IMFTransform,
-    info: MFT_OUTPUT_STREAM_INFO,
-    units: &mut Vec<Vec<u8>>,
-    blocks: u32,
-) -> Result<()> {
-    loop {
-        if crate::stop::cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let mut status = 0;
-        let mut output = MFT_OUTPUT_DATA_BUFFER::default();
-        if info.dwFlags
-            & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
-                as u32)
-            == 0
-        {
-            if !(1..=MAX_UNIT).contains(&info.cbSize)
-                || info.cbAlignment > MAX_UNIT
-                || (info.cbAlignment != 0 && !info.cbAlignment.is_power_of_two())
-            {
-                return Err(Error::Invalid("Unsupported output requirements"));
-            }
-            // SAFETY: Fresh bounded aligned output for the synchronous call.
-            // The sample retains the buffer, and alignment masks use n - 1.
-            let sample = unsafe {
-                let sample = MFCreateSample().map_err(native("create output sample"))?;
-                let buffer =
-                    MFCreateAlignedMemoryBuffer(info.cbSize, info.cbAlignment.saturating_sub(1))
-                        .map_err(native("output allocation"))?;
-                sample.AddBuffer(&buffer).map_err(native("attach output"))?;
-                sample
-            };
-            output.pSample = ManuallyDrop::new(Some(sample));
-        }
-        // SAFETY: Stream zero, one initialized in/out descriptor on this MTA.
-        // Recover both references once on every HRESULT before inspecting it.
-        let result =
-            unsafe { mft.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status) };
-        let sample = ManuallyDrop::into_inner(output.pSample);
-        let _events = ManuallyDrop::into_inner(output.pEvents);
-        match result {
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-            Err(e) => return Err(Error::Native("retrieve", e)),
-            Ok(()) => {}
-        }
-        if status != 0
-            || output.dwStatus & !(MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32) != 0
-            || units.len() >= blocks as usize
-        {
-            return Err(Error::Invalid("Unexpected AAC output count or status"));
-        }
-        let sample = sample.ok_or(Error::Invalid("Missing output"))?;
-        // SAFETY: The owned output is live on this MTA. Verify sample order
-        // by its PTS. Derive duration from cumulative PCM positions, as a
-        // one-block drain can report zero duration for a complete output.
-        let pts = unsafe { sample.GetSampleTime() }.map_err(native("output timestamp"))?;
-        let index = u32::try_from(units.len()).map_err(|_| Error::Invalid("AAC index overflow"))?;
-        if pts != ticks(index) {
-            return Err(Error::Invalid("Discontinuous AAC timestamps"));
-        }
-        units.push(read_unit(&sample)?);
-    }
-}
-
 fn read_unit(sample: &IMFSample) -> Result<Vec<u8>> {
     // SAFETY: Only one compressed frame at a time. Check size before joining
     // any buffers. The MTA retains the sample and buffer, copies exactly the
@@ -402,6 +442,22 @@ fn read_unit(sample: &IMFSample) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Windows AAC encoder"]
+    fn continuous_source_emits_before_shutdown_without_a_fixture_limit() -> Result<()> {
+        let mut encoder = Encoder::new()?;
+        let mut emitted = 0;
+        for _ in 0..2_000 {
+            encoder.push(&[0; VALUES], |n, bytes| {
+                assert_eq!(n, emitted);
+                assert!(!bytes.is_empty());
+                emitted += 1;
+            })?;
+        }
+        assert!((1992..=2000).contains(&emitted));
+        Ok(())
+    }
 
     #[test]
     fn rejects_empty_or_oversized_input_before_calling_pcm() {
