@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -206,7 +206,6 @@ fn frames(
 ) -> Result<(), Error> {
     let mut clock = Clock::default();
     let mut received = 0_u64;
-    let mut cadence = crate::timing::Cadence::default();
     let mut paced = 0_u64;
     let mut pressure = 0_u64;
     let mut last = Instant::now();
@@ -238,11 +237,11 @@ fn frames(
             return Err(Error::Size);
         }
         let timestamp = frame.0.SystemRelativeTime()?.Duration;
-        if !cadence.update(timestamp)? {
-            frame.close()?;
-            continue;
-        }
         match clock.next(timestamp)? {
+            Decision::Snapshot => {
+                frame.close()?;
+                continue;
+            }
             Decision::End => {
                 frame.close()?;
                 break;
@@ -266,7 +265,7 @@ fn frames(
                     frame.close()?;
                     pressure += 1;
                     if pipeline.submitted == 0 {
-                        clock = Clock::default();
+                        clock.retry_origin();
                     }
                 }
             }
@@ -275,7 +274,7 @@ fn frames(
     }
     #[cfg(feature = "allocation-trace")]
     crate::allocations::mark("cutoff");
-    cadence.report();
+    clock.report();
     println!(
         "WGC received={received} paced={paced} capacity skips={pressure} accepted={}",
         pipeline.submitted
@@ -311,6 +310,23 @@ fn session(
                     source.check()?;
                     check(&gate)?;
                     session.SetIsCursorCaptureEnabled(false)?;
+                    // The default 16 ms minimum on the test machine coalesced
+                    // updates at 59.94 Hz. Let Clock alone limit the input rate.
+                    // Older Windows builds may lack this session interface.
+                    match session.MinUpdateInterval() {
+                        Ok(default) => {
+                            session.SetMinUpdateInterval(TimeSpan { Duration: 0 })?;
+                            println!(
+                                "WGC minimum update interval={} -> {} ticks",
+                                default.Duration,
+                                session.MinUpdateInterval()?.Duration
+                            );
+                        }
+                        Err(e) if e.code() == windows::Win32::Foundation::E_NOINTERFACE => {
+                            println!("WGC minimum update interval unavailable. Using OS default.");
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                     println!(
                         "Kerwham recording one {} x {} SDR window. Video only. Press Ctrl+C to stop.",
                         size.Width, size.Height
