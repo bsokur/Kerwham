@@ -1,13 +1,13 @@
 # Prepare for open-source release
 
-Kerwham is the selected name for the free local recorder. The planned repository is kerwham. This foundation is a private design package. It does not create a repository, grant a license, upload files or authorize distribution.
+Kerwham is a free local recorder. The [public repository](https://github.com/bsokur/Kerwham) includes the [MIT License](../LICENSE) for the original source code. Binary releases require a separate review.
 
-## Before making a repository public
+## Release review
 
 | Item | Required decision or artifact | Verification |
 | --- | --- | --- |
 | Project identity | Confirm the owner, maintainers and release channel. | Review trademarks, domains, repository availability, artwork and font notices. Remove personal paths and private traces. |
-| Source license | Propose MIT for original project code. Obtain the copyright holder's decision before adding the actual license. | Inventory contributed work and third-party components separately. Check redistribution terms for the selected native builds. |
+| Source license | Keep the MIT notice in [LICENSE](../LICENSE) and the SPDX identifier in [Cargo.toml](../Cargo.toml) in sync. | Inventory contributed work and third-party components separately. Check redistribution terms for the selected native builds. |
 | Public documentation | Prepare a concise README, capture and privacy guide, supported devices, build instructions, contribution rules, security policy and changelog. | A fresh checkout reproduces the stated build and tests. No samples include real private clips. |
 | Contributions | Require focused changes, tests and traces for performance-sensitive work. Keep review and signing permissions separate. | Read-only checks run on untrusted changes. No access to personal devices, credentials or publication tokens. |
 | Releases | Identify the trusted revision, locked inputs, approvals, notices, hashes and rollback package. | Review source publication separately from distributing compiled Windows binaries. |

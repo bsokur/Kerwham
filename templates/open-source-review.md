@@ -5,7 +5,7 @@ Use this only when the owner is ready to publish. Nothing in this document perfo
 ## Source release
 
 - [ ] Confirm the owner, intended public visibility and maintainers of Kerwham. Check for confusing names in the intended markets, domain availability and the intended kerwham repository. Record explicit publication authorization independently of the product decision to be open source.
-- [ ] Choose the source license with the rights holder. The candidate is MIT for original project code. Add the approved text and correct copyright statement only once chosen.
+- [ ] Verify the [MIT License](../LICENSE) and copyright notice for original project code against the release contents and [Cargo manifest](../Cargo.toml).
 - [ ] Inventory original contributions, libraries, native binaries, fonts and any sounds. Exclude private assets. Document license notices, source obligations and provenance for the exact dependencies included.
 - [ ] Prepare the public README, supported OS and GPU matrix, permissions guide, build and test instructions, current limitations, contribution guide, security reporting policy, changelog and support scope.
 - [ ] Link the [Git policy](../GIT.md) from the contribution guide and check that the merge strategy preserves independent changes.

@@ -12,7 +12,7 @@ The owner approved all seven product decisions and related recommendations. The 
 | 4. Minimal gallery | Same process as editor. Sort local media, generate visible thumbnails on demand and confirm any removal. | M4 · T16 |
 | 5. Custom recording settings | Two presets and a custom choice of dimensions, fps, target bitrate and replay duration. Preview memory-limited duration. | M3 · T15 |
 | 6. Precise trim | Provide fast and frame-accurate video options. Audio-only precision is sample-based. Support a middle cut, per-track gain, mute and mixed export. | M4 · T08, T09, T17 |
-| 7. Open source on GitHub | Plan a public project after license, ownership, privacy, reproducibility and publication review. No GitHub activity in this task. | M5 · T20 |
+| 7. Open source on GitHub | Publish Kerwham's original source under the [MIT License](LICENSE). Review privacy, reproducibility and third-party notices separately before distributing binaries. | M5 · T20 |
 
 ## Design tradeoffs
 
@@ -40,4 +40,4 @@ The owner approved all seven product decisions and related recommendations. The 
 - Test the reference GPU path, multitrack muxing and native dependencies on a real Windows machine.
 - Verify how well the OS signals distinguish a crash from a normal exit, process replacement or a window that merely closed. When evidence is inconclusive, discard history.
 - Confirm editor playback and output accuracy with actual track labels, gain controls, middle cuts and common players.
-- Kerwham is selected. Check trademarks, domain and repository availability, confirm the public owner and choose the license and channel before publishing. MIT is proposed only for original source code.
+- Check trademarks, domain availability, artwork rights and the distribution channel before releasing binaries.

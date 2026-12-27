@@ -11,6 +11,12 @@ In the planned app, F8 saves recent gameplay. F9 saves up to 15 seconds from one
 1. Read the [M0 brief](FIRST-TASK.md) and [contributing guide](CONTRIBUTING.md).
 2. Review the 30-second window capture results before starting M0b.
 
+## License
+
+Kerwham's original source code is available under the [MIT License](LICENSE).
+The [Space Grotesk fonts](brand/fonts/OFL.txt) use the SIL Open Font License 1.1.
+See [BRAND.md](BRAND.md) for artwork and font details. Third-party dependencies, including FFmpeg, retain their own licenses.
+
 ## Kerwham identity in 0.5
 
 Use [BRAND.md](BRAND.md) for the name, mascot guidelines, electric mint and charcoal palette, Space Grotesk and voice. The [design tokens](brand/identity.json) are editable references. The assets stay outside the M0 binary. Keep the package and planned repository name lowercase as **kerwham**. Review rights and naming availability before publication.
