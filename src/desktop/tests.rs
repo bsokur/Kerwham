@@ -133,6 +133,11 @@ fn automatic_capture_revalidates_revokes_and_stays_paused() -> Result<(), Error>
     app.permissions(true, vec![game])?;
     app.arm()?;
     assert!(app.watch.is_some());
+    assert!(app.detection().starts_with("Watching"));
+    app.command(RESUME)?;
+    assert!(app.watch.is_none() && app.detection().contains("paused"));
+    app.command(RESUME)?;
+    assert!(app.watch.is_some());
     // SAFETY: dispatch into our own form as a nested shell dialog would.
     unsafe {
         SendMessageW(app.form.hwnd, window::INSPECT, None, None);

@@ -130,7 +130,7 @@ Closing settings or pressing Escape hides the window. **Recording continues in t
 
 On **Games**, **Start at Windows sign-in** launches this copy in the tray for your Windows account. **Record approved games** independently enables automatic selection. Both switches default to off and apply immediately. To approve a game, select it manually and choose **Remember this game** while recording. The local list holds up to eight executable identities and window classes. Only approve dedicated games. A browser or shared launcher can show private content.
 
-Automatic recording needs one verified, visible match. If there are multiple matches or the game has changed, select a window manually. Use **Review or revoke** to inspect approvals. Revoking stops recording and clears history. Use **Resume automatic detection** after pausing, locking or ending a session. Kerwham never switches a live capture to another game.
+Automatic recording needs one verified, visible match. If there are multiple matches or the game has changed, select a window manually. Use **Review or revoke** to inspect approvals. Revoking stops recording and clears history. The tray shows whether detection is watching or paused. Use **Resume automatic detection** after pausing, locking or ending a session. Kerwham never switches a live capture to another game.
 
 **Auto 60 → 30 fps** is off by default. When enabled, capacity skips above 5% in each of two consecutive five-second intervals restart recording at 30 fps. This clears live replay history and preserves the source, audio choices, size and bitrate. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
 

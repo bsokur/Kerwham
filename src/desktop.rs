@@ -443,7 +443,7 @@ impl App {
             (PATH_TEXT, s.folder.display().to_string()),
             (
                 INPUTS,
-                format!("{}   ·   Manual window selection", enabled_names(s)),
+                format!("{}   ·   {}", enabled_names(s), self.detection()),
             ),
         ] {
             self.form.text(id, &value)?;
@@ -473,18 +473,10 @@ impl App {
         )?;
         if !active {
             self.status = Status::default();
-            self.form.text(
-                INPUTS,
-                &format!(
-                    "{}   ·   Manual window selection",
-                    enabled_names(&self.draft)
-                ),
-            )?;
             self.form.text(STATUS, "Capture off")?;
             self.form.text(SOURCE, "")?;
             self.form.enable(VIDEO, false)?;
             self.form.enable(AUDIO, false)?;
-            self.tray.update("Kerwham · Capture off")?;
         }
         Ok(())
     }
@@ -599,7 +591,12 @@ impl App {
             self.form.text(NOTICE, &message)?;
             return Ok(());
         }
-        if current.fps != self.status.fps && current.fps > 0 {
+        if current.frozen && !self.status.frozen {
+            self.form.text(
+                INPUTS,
+                "All inputs stopped. Only the frozen replay can be saved.",
+            )?;
+        } else if current.fps != self.status.fps && current.fps > 0 && !current.frozen {
             self.form.text(
                 INPUTS,
                 &format!(
@@ -698,7 +695,11 @@ impl App {
             "Save sound · {}\tF{}",
             TRACKS[self.draft.chosen as usize], self.draft.audio_key
         );
-        let inputs = enabled_names(&self.draft);
+        let inputs = if active {
+            enabled_names(&self.draft)
+        } else {
+            self.detection().to_owned()
+        };
         let choice = self.tray.menu(&[
             (200, label, false),
             (201, &inputs, false),
@@ -716,6 +717,15 @@ impl App {
             ),
             (VIDEO, &video, self.status.video),
             (AUDIO, &audio, self.status.audio),
+            (
+                RESUME,
+                if self.watch.is_some() {
+                    "Pause automatic detection"
+                } else {
+                    "Resume automatic detection"
+                },
+                !active && self.draft.automatic && !self.draft.games.is_empty(),
+            ),
             (0, "", false),
             (OPEN, "Open clips folder", true),
             (SETTINGS, "Settings", true),

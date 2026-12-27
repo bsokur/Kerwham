@@ -17,11 +17,32 @@ impl App {
         }
     }
 
-    pub(super) fn games_status(&self) -> Result<(), Error> {
+    pub(super) fn detection(&self) -> &'static str {
+        if self.watch.is_some() {
+            "Watching for an approved game"
+        } else if self.draft.automatic && !self.draft.games.is_empty() {
+            "Automatic detection paused"
+        } else {
+            "Manual window selection"
+        }
+    }
+
+    pub(super) fn games_status(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
         let armed = self.watch.is_some();
         let count = self.draft.games.len();
         let automatic = self.draft.automatic;
+        if !active {
+            let mode = self.detection();
+            self.form.text(
+                INPUTS,
+                &format!("{}   ·   {mode}", enabled_names(&self.draft)),
+            )?;
+            if self.tray.available() {
+                self.tray
+                    .update(&format!("Kerwham · Capture off\n{mode}"))?;
+            }
+        }
         let entry = approvals::sign_in().map_or("Check Windows", on);
         self.form
             .text(SIGN_IN, &format!("Start at Windows sign-in    {entry}"))?;
@@ -35,7 +56,15 @@ impl App {
             active && !self.automatic_session && !self.status.frozen && self.status.game.is_some(),
         )?;
         self.form
-            .enable(RESUME, !active && !armed && automatic && count > 0)?;
+            .enable(RESUME, !active && automatic && count > 0)?;
+        self.form.text(
+            RESUME,
+            if armed {
+                "Pause automatic detection"
+            } else {
+                "Resume automatic detection"
+            },
+        )?;
         self.form.enable(AUTO, !active || automatic)?;
         self.form.text(
             WATCH_STATUS,
@@ -161,6 +190,7 @@ impl App {
                     },
                 )
             }
+            RESUME if self.watch.is_some() => self.suspend(),
             RESUME => self.arm(),
             REMEMBER => {
                 let status = self.worker.as_ref().ok_or(Error::Identity)?.status();

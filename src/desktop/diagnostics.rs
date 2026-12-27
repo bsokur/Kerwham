@@ -67,7 +67,7 @@ impl View {
             let cpu = cpu.map_or("—".into(), |v| format!("{v:.2}%"));
             self.rows[0] = format!("CPU   {cpu}    ·    Private   {:.1} MB", ram as f64 / MB);
         }
-        self.rows[1] = "Hardware encoder unavailable".into();
+        self.rows[1] = "Encoder idle or starting".into();
         self.rows[7] = "Waiting for a recording".into();
         self.rows[8] = estimate.map_or("Estimate unavailable".into(), |n| {
             format!("Estimated replay    {n} s")
