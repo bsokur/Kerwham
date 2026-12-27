@@ -1,0 +1,24 @@
+use super::*;
+
+pub const AVC: &[u8] = &[
+    1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
+];
+pub const IDR: &[u8] = &[0, 0, 0, 2, 0x65, 0xb8];
+pub const P: &[u8] = &[0, 0, 0, 2, 0x41, 0xe0];
+
+pub fn format(generation: u64, mask: u8) -> Result<Format, Error> {
+    let audio = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some([0x11, 0x90]));
+    Format::new(Key::new(generation, 1), [1920, 1080], AVC, audio)
+}
+
+pub fn video(generation: u64, second: i64, idr: bool) -> Sample<'static> {
+    let start = Time(second * SECOND);
+    Sample::new(
+        Key::new(generation, 1),
+        Track::Video,
+        start,
+        start,
+        SECOND,
+        if idr { IDR } else { P },
+    )
+}

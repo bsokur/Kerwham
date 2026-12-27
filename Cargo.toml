@@ -6,7 +6,13 @@ rust-version = "1.101"
 license = "MIT"
 publish = false
 
+[[bin]]
+name = "kerwham"
+required-features = ["native"]
+
 [features]
+default = ["native"]
+native = ["dep:windows", "dep:cc"]
 allocation-trace = []
 
 [lints.rust]
@@ -24,6 +30,7 @@ missing_safety_doc = "deny"
 broken_intra_doc_links = "deny"
 
 [dependencies.windows]
+optional = true
 version = "=0.62.2"
 features = [
     "Graphics_Capture", "Graphics_DirectX_Direct3D11",
@@ -35,4 +42,4 @@ features = [
 ]
 
 [build-dependencies]
-cc = "=1.4.7"
+cc = { version = "=1.4.7", optional = true }

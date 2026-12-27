@@ -1,7 +1,12 @@
 //! Compile against one externally supplied SDK. Nothing is downloaded or installed.
-use std::{env, error::Error, fs, path::PathBuf};
+// The portable library and its tests require neither MSVC headers nor FFmpeg.
+#[cfg(not(feature = "native"))]
+fn main() {}
 
-fn main() -> Result<(), Box<dyn Error>> {
+#[cfg(feature = "native")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{env, fs, path::PathBuf};
+
     println!("cargo:rerun-if-changed=src/mux.c");
     println!("cargo:rerun-if-env-changed=KERWHAM_FFMPEG");
     if env::var("TARGET")? != "x86_64-pc-windows-msvc" {

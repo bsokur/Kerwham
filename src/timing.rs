@@ -1,8 +1,8 @@
 //! The moving fixture must advance in actual WGC time. Never synthesize missing frames.
 use crate::Error;
+pub(crate) use kerwham::SECOND;
 use std::time::Duration;
 
-pub(crate) const SECOND: i64 = 10_000_000;
 pub(crate) const END: i64 = 30 * SECOND;
 const FPS: i64 = 60;
 

@@ -1,0 +1,426 @@
+//! Checked admission and shared allocation lifetime.
+use crate::{Error, SECOND, Time, avc_sample};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+/// Stable AAC stream order. Each source has its own audio configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// Authorized game process.
+    Game,
+    /// Selected input endpoint.
+    Microphone,
+    /// Authorized desktop Discord process.
+    Discord,
+}
+
+impl Source {
+    /// Iterate in file order, skipping disabled sources at the call site.
+    pub const ALL: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
+}
+
+/// One of the four independent timelines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Track {
+    /// Low-delay AVC without presentation reordering.
+    Video,
+    /// A single 48 kHz stereo AAC-LC source.
+    Audio(Source),
+}
+
+/// The generation identifies one approved session, including its source identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Key {
+    generation: u64,
+    format: u64,
+}
+
+impl Key {
+    /// Tag packets at the producer, before they can be delayed in a queue.
+    pub const fn new(generation: u64, format: u64) -> Self {
+        Self { generation, format }
+    }
+    /// Monotonically increasing session number.
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+    /// Immutable codec revision for this session.
+    pub fn format_id(self) -> u64 {
+        self.format
+    }
+}
+
+/// One negotiated square-pixel, limited Rec.709 session with optional AAC tracks.
+#[derive(Debug)]
+pub struct Format {
+    key: Key,
+    size: [u16; 2],
+    avcc: Box<[u8]>,
+    audio: [Option<[u8; 2]>; 3],
+}
+
+impl Format {
+    /// Copy the decoder configuration once. `audio` follows [Source::ALL].
+    ///
+    /// # Errors
+    /// Requires 720p or 1080p, one SPS/PPS pair and raw 48 kHz stereo AAC-LC
+    /// for each enabled source. The adapter verifies the negotiated dimensions.
+    pub fn new(
+        key: Key,
+        size: [u16; 2],
+        avcc: &[u8],
+        audio: [Option<[u8; 2]>; 3],
+    ) -> Result<Self, Error> {
+        if !matches!(size, [1280, 720] | [1920, 1080])
+            || avcc.len() > 11 + 2 * usize::from(u16::MAX)
+            || !avc_sample::valid_config(avcc)
+            || audio.iter().flatten().any(|c| *c != [0x11, 0x90])
+        {
+            return Err(Error::Format);
+        }
+        Ok(Self {
+            key,
+            size,
+            avcc: avcc.into(),
+            audio,
+        })
+    }
+    /// Required session and format identity.
+    pub fn key(&self) -> Key {
+        self.key
+    }
+    /// Width and height in pixels.
+    pub fn size(&self) -> [u16; 2] {
+        self.size
+    }
+    /// AVC decoder configuration for four-byte NAL lengths.
+    pub fn avcc(&self) -> &[u8] {
+        &self.avcc
+    }
+    /// Return the named track's AudioSpecificConfig, or absence if disabled.
+    pub fn audio(&self, source: Source) -> Option<[u8; 2]> {
+        self.audio[source as usize]
+    }
+
+    pub(crate) fn check(&self, sample: Sample<'_>) -> Result<bool, Error> {
+        if sample.key.generation != self.key.generation {
+            return Err(Error::Stale);
+        }
+        if sample.key != self.key {
+            return Err(Error::Format);
+        }
+        if sample.duration <= 0
+            || sample.pts != sample.dts
+            || sample.pts.0.checked_add(sample.duration).is_none()
+        {
+            return Err(Error::Clock);
+        }
+        match sample.track {
+            Track::Video => {
+                if sample.duration > 2 * SECOND {
+                    return Err(Error::Clock);
+                }
+                if sample.bytes.len() > 4 * 1024 * 1024 {
+                    return Err(Error::Packet);
+                }
+                avc_sample::inspect(&self.avcc, sample.bytes).ok_or(Error::Packet)
+            }
+            Track::Audio(source) => {
+                self.audio(source).ok_or(Error::Disabled)?;
+                // Adjacent cumulative sample positions differ by either rounded width.
+                if !matches!(sample.duration, 213_333 | 213_334) {
+                    return Err(Error::Clock);
+                }
+                if !(1..=8192).contains(&sample.bytes.len()) {
+                    return Err(Error::Packet);
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// One borrowed, finalized access unit. The source retains the bytes until admission returns.
+#[derive(Clone, Copy)]
+pub struct Sample<'a> {
+    pub(crate) key: Key,
+    pub(crate) track: Track,
+    pub(crate) pts: Time,
+    dts: Time,
+    duration: i64,
+    pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> Sample<'a> {
+    /// Describe bytes from a single encoder. Duration is in 100 ns ticks.
+    /// Admission checks identity, timestamps and size before copying.
+    pub fn new(
+        key: Key,
+        track: Track,
+        pts: Time,
+        dts: Time,
+        duration: i64,
+        bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            key,
+            track,
+            pts,
+            dts,
+            duration,
+            bytes,
+        }
+    }
+}
+
+/// Immutable byte and unique-record ceilings for one recorder.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits(Usage);
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self(Usage {
+            bytes: 176 * 1024 * 1024,
+            records: 65_536,
+        })
+    }
+}
+impl Limits {
+    /// Lower one or both hard ceilings for a constrained recorder or a test.
+    ///
+    /// # Errors
+    /// Rejects zero or more than 176 MiB or 65,536 records.
+    pub fn new(bytes: usize, records: usize) -> Result<Self, Error> {
+        let max = Self::default().0;
+        if !(1..=max.bytes).contains(&bytes) || !(1..=max.records).contains(&records) {
+            return Err(Error::Settings);
+        }
+        Ok(Self(Usage { bytes, records }))
+    }
+}
+
+/// An instantaneous observation including queued, live, frozen and writer-only owners.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    bytes: usize,
+    records: usize,
+}
+impl Usage {
+    /// Exact charged encoded payload capacity in bytes, excluding metadata.
+    pub fn bytes(self) -> usize {
+        self.bytes
+    }
+    /// Unique charged access units, regardless of the number of references.
+    pub fn records(self) -> usize {
+        self.records
+    }
+}
+
+// A single coordinator reserves. Other threads can only return permits.
+// Neither field can carry into the other under the hard limits. One atomic
+// provides coherent counts without a lock or any publication of packet data.
+const ONE: u64 = 1 << 32;
+
+#[derive(Debug)]
+struct Permit {
+    counter: Arc<AtomicU64>,
+    charge: u64,
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.charge, Relaxed);
+    }
+}
+
+/// Admission owner. Keep one instance across generations, even while a writer drains.
+pub struct Pool {
+    limits: Limits,
+    counter: Arc<AtomicU64>,
+}
+impl Pool {
+    /// Start with zero charged packets and no preallocated media.
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Sample both counters together without waiting on the writer.
+    pub fn usage(&self) -> Usage {
+        let word = self.counter.load(Relaxed);
+        Usage {
+            bytes: (word & (ONE - 1)) as usize,
+            records: (word >> 32) as usize,
+        }
+    }
+
+    pub(crate) fn fits(&self, bytes: usize) -> Result<(), Error> {
+        let used = self.usage();
+        if bytes > self.limits.0.bytes - used.bytes {
+            return Err(Error::Bytes);
+        }
+        if used.records >= self.limits.0.records {
+            return Err(Error::Records);
+        }
+        Ok(())
+    }
+
+    /// Validate and reserve before making the sole encoded payload copy.
+    ///
+    /// # Errors
+    /// Rejects an invalid, stale or disabled sample or either quota limit.
+    pub fn store(&mut self, format: &Format, sample: Sample<'_>) -> Result<Packet, Error> {
+        let idr = format.check(sample)?;
+        self.copy_checked(sample, idr)
+    }
+
+    pub(crate) fn copy_checked(&mut self, sample: Sample<'_>, idr: bool) -> Result<Packet, Error> {
+        self.fits(sample.bytes.len())?;
+        let permit = Permit {
+            counter: Arc::clone(&self.counter),
+            charge: ONE + sample.bytes.len() as u64,
+        };
+        self.counter.fetch_add(permit.charge, Relaxed);
+        Ok(Packet {
+            key: sample.key,
+            track: sample.track,
+            pts: sample.pts,
+            end: Time(
+                sample
+                    .pts
+                    .0
+                    .checked_add(sample.duration)
+                    .ok_or(Error::Clock)?,
+            ),
+            idr,
+            bytes: sample.bytes.into(),
+            _permit: permit,
+        })
+    }
+}
+
+/// Immutable encoded sample. A shared reference keeps the original allocation charged.
+pub struct Packet {
+    key: Key,
+    track: Track,
+    pts: Time,
+    end: Time,
+    idr: bool,
+    // Struct field destruction order releases the exact-size allocation before credit.
+    bytes: Box<[u8]>,
+    _permit: Permit,
+}
+impl Packet {
+    /// Producer identity, retained through the last writer reference.
+    pub fn key(&self) -> Key {
+        self.key
+    }
+    /// Original stream identity.
+    pub fn track(&self) -> Track {
+        self.track
+    }
+    /// Session presentation time, also the decode time under the no-B contract.
+    pub fn pts(&self) -> Time {
+        self.pts
+    }
+    /// Exclusive sample end before any clip-boundary trimming.
+    pub fn end(&self) -> Time {
+        self.end
+    }
+    /// True only for a checked AVC independent start.
+    pub fn idr(&self) -> bool {
+        self.idr
+    }
+    /// Borrow the payload. Never exposes the permit or a mutable byte slice.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::*;
+
+    #[test]
+    fn one_charge_survives_until_the_final_reader() -> Result<(), Error> {
+        let fmt = format(1, 1)?;
+        let mut pool = Pool::new(Limits::new(12, 1)?);
+        let sample = video(1, 0, true);
+        let original = Arc::new(pool.store(&fmt, sample)?);
+        let writer = Arc::clone(&original);
+        drop(original);
+        assert_eq!(pool.usage().bytes(), 6);
+        assert!(matches!(pool.store(&fmt, sample), Err(Error::Records)));
+        assert_eq!(writer.bytes(), IDR);
+        drop(writer);
+        assert_eq!(pool.usage(), Usage::default());
+        assert!(Limits::new(176 * 1024 * 1024 + 1, 1).is_err());
+        assert!(Limits::new(1, 65_537).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_units_never_consume_capacity() -> Result<(), Error> {
+        let mut pool = Pool::new(Limits::new(5, 1)?);
+        let fmt = format(1, 1)?;
+        let sample = video(1, 0, true);
+        for (bad, reason) in [
+            (sample, Error::Bytes),
+            (video(0, 0, true), Error::Stale),
+            (
+                Sample {
+                    key: Key::new(1, 2),
+                    ..sample
+                },
+                Error::Format,
+            ),
+            (
+                Sample {
+                    duration: 0,
+                    ..sample
+                },
+                Error::Clock,
+            ),
+            (
+                Sample {
+                    dts: Time(1),
+                    ..sample
+                },
+                Error::Clock,
+            ),
+            (
+                Sample {
+                    pts: Time(i64::MAX),
+                    dts: Time(i64::MAX),
+                    ..sample
+                },
+                Error::Clock,
+            ),
+            (
+                Sample {
+                    track: Track::Audio(Source::Discord),
+                    ..sample
+                },
+                Error::Disabled,
+            ),
+            (
+                Sample {
+                    bytes: &[],
+                    ..sample
+                },
+                Error::Packet,
+            ),
+        ] {
+            assert_eq!(pool.store(&fmt, bad).err(), Some(reason));
+            assert_eq!(pool.usage(), Usage::default());
+        }
+        assert_eq!(Time::from_counter(i64::MIN, 1), Err(Error::Clock));
+        assert_eq!(Time::from_counter(1, 0), Err(Error::Clock));
+        assert_eq!(Time::from_counter(-1, 2)?, Time(-SECOND / 2));
+        Ok(())
+    }
+}
