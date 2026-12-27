@@ -30,6 +30,7 @@ const MIB: usize = 1024 * 1024;
 // codec configuration and transient AAC, in addition to the worker's reserve.
 pub(crate) const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
 pub(crate) mod desktop;
+pub(crate) mod metrics;
 
 struct Options {
     quality: Quality,
@@ -173,6 +174,7 @@ fn admit(
     if stop::cancelled() {
         return Err(Error::Cancelled);
     }
+    session.counters.observe(track, pts, duration, bytes.len());
     match session.replay.push(Sample::new(
         session.key,
         track,
@@ -215,6 +217,7 @@ impl Video {
 }
 
 struct Session<'a> {
+    counters: metrics::Counters,
     key: Key,
     quality: Quality,
     stats: live_video::Stats,
@@ -260,6 +263,7 @@ impl<'a> Session<'a> {
             options.policy,
         )?;
         Ok(Self {
+            counters: metrics::Counters::default(),
             key: KEY,
             quality: options.quality,
             stats: live_video::Stats::default(),
@@ -312,6 +316,7 @@ impl<'a> Session<'a> {
             }
         }
         if let Some(receipt) = self.replay.take_receipt() {
+            self.counters.finished(file.is_some());
             self.pending = None;
             self.next_update = Duration::ZERO;
             if let Some(ui) = self.desktop {
@@ -415,6 +420,7 @@ impl<'a> Session<'a> {
             };
             match request {
                 Ok(id) => {
+                    self.counters.accepted();
                     self.pending = Some(h);
                     if let Some(ui) = self.desktop {
                         ui.saving(event == Event::Audio);
@@ -454,6 +460,9 @@ impl<'a> Session<'a> {
         }
         self.seal()?;
         let now = self.start.elapsed();
+        if let Some(ui) = self.desktop {
+            ui.sample_if_requested(self);
+        }
         if let Some(ui) = self.desktop
             && now >= self.next_update
             && self.worker.is_none()
@@ -727,6 +736,7 @@ impl<'a> Session<'a> {
             mbps: self.quality.mbps(),
         };
         self.stats = live_video::Stats::default();
+        self.counters.restart();
         self.next_update = Duration::ZERO;
         let audio = self.options.enabled.map(|on| on.then_some([0x11, 0x90]));
         self.replay.start(

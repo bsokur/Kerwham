@@ -162,6 +162,10 @@ impl Temp {
         Ok(file)
     }
 
+    pub(crate) fn publish_diagnostics(mut self, stamp: u128) -> Result<(), Error> {
+        self.move_to(&format!("Kerwham-diagnostics-{stamp}.txt"), || false)
+    }
+
     pub(crate) fn publish(self, cancelled: fn() -> bool) -> Result<(), Error> {
         self.publish_as("Kerwham-M0.mp4", cancelled)
     }

@@ -18,6 +18,7 @@ pub(crate) struct Status {
     pub(crate) published: u64,
     pub(crate) fps: u32,
     pub(crate) history: u16,
+    pub(crate) metrics: Option<metrics::Sample>,
     pub(crate) game: Option<Arc<crate::approvals::Game>>,
 }
 
@@ -27,9 +28,17 @@ pub(super) struct Bridge {
     snapshot: Mutex<Status>,
     queued: AtomicU8,
     history: AtomicU16,
+    sample: AtomicBool,
 }
 
 impl Bridge {
+    pub(super) fn sample_if_requested(&self, session: &Session<'_>) {
+        if self.sample.swap(false, Ordering::Acquire) {
+            let metrics = metrics::Sample::read(session);
+            self.status().metrics = Some(metrics);
+        }
+    }
+
     pub(super) fn take_history(&self) -> u16 {
         self.history.swap(0, Ordering::Acquire)
     }
@@ -307,6 +316,9 @@ impl Recorder {
 
     pub(crate) fn stop(&self) {
         self.ui.stop.store(true, Ordering::Release);
+    }
+    pub(crate) fn sample(&self, requested: bool) {
+        self.ui.sample.store(requested, Ordering::Release);
     }
 
     pub(crate) fn history(&self, seconds: u16) -> Result<(), Error> {

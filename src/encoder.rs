@@ -304,7 +304,7 @@ fn configure(
     active: &Active,
     manager: &IMFDXGIDeviceManager,
     quality: Quality,
-) -> Result<(ICodecAPI, IMFMediaType)> {
+) -> Result<(ICodecAPI, IMFMediaType, GUID)> {
     let mft = &active.mft;
     let fps = quality.fps();
     let [width, height] = quality.size();
@@ -407,7 +407,7 @@ fn configure(
             std::io::stderr(),
             "NV12 to H.264 {width}x{height} {fps}/1, Rec.709 limited, profile {profile}, {bitrate} bit/s. Control accepted for low latency={low}, no B={no_b}, GOP={fps}"
         );
-        Ok((codec, input))
+        Ok((codec, input, clsid))
     }
 }
 
@@ -520,6 +520,7 @@ enum State {
 }
 
 pub(crate) struct Encoder {
+    pub(crate) clsid: GUID,
     quality: Quality,
     active: Active,
     codec: ICodecAPI,
@@ -553,7 +554,7 @@ impl Encoder {
         // SAFETY: Same manager and token. The caller retains the D3D11 device.
         unsafe { manager.ResetDevice(device, token) }.map_err(native("Reset DXGI device"))?;
         let active = Active::open(select(device, luid)?)?;
-        let (codec, input) = configure(&active, &manager, quality)?;
+        let (codec, input, clsid) = configure(&active, &manager, quality)?;
         let pool = Rc::new(Pool::new(manager, &input, Rc::clone(&runtime))?);
         let events = active.mft.cast().map_err(native("MFT event queue"))?;
         // SAFETY: Configured single stream 0. No application callbacks. The
@@ -574,6 +575,7 @@ impl Encoder {
             info
         };
         Ok(Self {
+            clsid,
             quality,
             active,
             codec,
@@ -611,6 +613,10 @@ impl Encoder {
             return Err(Error::Invalid("Test requires a fully available NV12 pool"));
         }
         Ok(held)
+    }
+
+    pub(crate) fn queued(&self) -> usize {
+        self.pending.len()
     }
 
     pub(crate) fn peak(&self) -> u32 {

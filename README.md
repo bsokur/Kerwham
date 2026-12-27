@@ -138,6 +138,8 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 
 **Apply history** changes the live replay length. Shortening releases complete old groups. Increasing the target keeps future footage. Changing recording quality or audio inputs during capture asks before stopping and clearing history. Choose a window again to resume.
 
+**Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
+
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
 ## Live replay

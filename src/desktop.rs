@@ -1,5 +1,6 @@
 //! M3 desktop. The STA owns the shell and native controls. One authorized
 //! selection at a time runs on a joined MTA, with no UI references.
+mod diagnostics;
 mod folders;
 mod games;
 #[cfg(test)]
@@ -63,6 +64,11 @@ const RECORDING: u16 = 120;
 const STORAGE: u16 = 121;
 const ADVANCED: u16 = 122;
 const GAMES: u16 = 123;
+const DIAGNOSTICS: u16 = 124;
+const EXPORT: u16 = 165;
+const ROWS: [u16; 14] = [
+    171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184,
+];
 const SIGN_IN: u16 = 153;
 const AUTO: u16 = 154;
 const REMEMBER: u16 = 155;
@@ -80,6 +86,8 @@ const CHIME: u16 = 131;
 const RESCAN: u16 = 132;
 const USAGE: u16 = 133;
 const PAGES: &[(u16, &[u16])] = &[
+    (DIAGNOSTICS, &[EXPORT, 166, 167, 168, 169]),
+    (DIAGNOSTICS, &ROWS),
     (
         GAMES,
         &[
@@ -258,6 +266,7 @@ fn on(value: bool) -> &'static str {
 }
 
 struct App {
+    view: diagnostics::View,
     after_stop: Option<u16>,
     #[cfg(test)]
     fixture: Option<(u32, usize)>,
@@ -314,6 +323,7 @@ impl App {
         let form = Form::new()?;
         let tray = tray::Tray::new(form.hwnd, "Kerwham · Capture off")?;
         let mut app = Self {
+            view: diagnostics::View::default(),
             after_stop: None,
             #[cfg(test)]
             fixture: None,
@@ -755,10 +765,12 @@ impl App {
                 self.tick()
             }
             OPEN => folders::open(self.form.hwnd, &self.draft.folder),
+            EXPORT => self.export_diagnostics(),
             RESCAN => self.scan(),
             page if PAGES.iter().any(|&(id, _)| page == id) => {
                 self.form.page(page)?;
                 self.page = page;
+                self.diagnostics()?;
                 if page == STORAGE {
                     self.scan()?;
                 }
@@ -769,7 +781,7 @@ impl App {
             }
             SETTINGS => {
                 self.form.show();
-                Ok(())
+                self.diagnostics()
             }
             QUIT => {
                 self.quitting = true;
@@ -964,8 +976,10 @@ impl App {
             let result = match action {
                 Action::Quit => return Ok(()),
                 Action::Tick => self.tick(),
+                Action::Measure => self.diagnostics(),
                 Action::Restore => self.tray.restore().map_err(Error::from),
                 Action::Hide => {
+                    self.diagnostics()?;
                     if !self.tray.available() {
                         self.tray.restore().map_err(Error::from)
                     } else {
@@ -982,7 +996,7 @@ impl App {
                 Action::Menu => self.menu(),
                 Action::Show => {
                     self.form.show();
-                    Ok(())
+                    self.diagnostics()
                 }
             };
             if let Err(e) = result {

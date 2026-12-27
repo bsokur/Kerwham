@@ -110,6 +110,7 @@ fn pump_until(app: &mut App, condition: impl Fn(&App) -> bool) -> Result<(), Err
         }
         match app.form.next()? {
             Action::Tick => app.tick()?,
+            Action::Measure => app.diagnostics()?,
             Action::Inspect => app.discover()?,
             Action::Command(id) => app.command(id)?,
             _ => return Err(Error::Cancelled),
@@ -172,6 +173,22 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     click(&mut app, APPLY)?;
     pump_until(&mut app, |a| a.status.history == 15)?;
     assert!(app.status.video && !app.file.exists());
+    click(&mut app, DIAGNOSTICS)?;
+    assert!(app.view.active);
+    pump_until(&mut app, |a| a.status.metrics.is_some())?;
+    pump_until(&mut app, |a| a.view.has_media())?;
+    click(&mut app, EXPORT)?;
+    let report = fs::read_dir(&root)?.next().ok_or(Error::Writer)??.path();
+    let text = fs::read_to_string(&report)?;
+    assert!(text.contains("Encoder queue peak") && text.contains("Game − video"));
+    assert!(
+        !text.contains(&app.status.source)
+            && !text.contains("ffplay")
+            && !text.contains(&root.to_string_lossy().to_string())
+    );
+    fs::remove_file(report)?;
+    click(&mut app, RECORDING)?;
+    assert!(!app.view.active);
     for (id, ext) in [(VIDEO, ".mp4"), (AUDIO, ".m4a")] {
         click(&mut app, id)?;
         pump_until(&mut app, |a| {

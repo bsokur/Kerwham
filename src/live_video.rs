@@ -143,6 +143,8 @@ impl Cadence {
 /// Pacing drops never count toward the sustained overload signal.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Stats {
+    pub(crate) encoder: windows::core::GUID,
+    pub(crate) queue_peak: usize,
     pub(crate) inputs: u64,
     pub(crate) repeats: u64,
     pub(crate) paced: u64,
@@ -162,7 +164,10 @@ pub(crate) fn run(
     still: &Cell<bool>,
 ) -> Result<(), Error> {
     let (capture, mut converter, mut encoder) = capture::setup(source, quality)?;
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        encoder: encoder.clsid,
+        ..Stats::default()
+    };
     let mut load = Pressure::default();
     let result = capture.stream(source, Mode::Replay, |pool, gate| {
         // Own the input closure inside the pump. Every return path stops
@@ -195,6 +200,7 @@ pub(crate) fn run(
                 eprintln!("Encoder busy. More than 5% of eligible frames skipped in each of the last two 5 s intervals.");
             }
             stats.peak = encoder.peak();
+            stats.queue_peak = stats.queue_peak.max(encoder.queued());
             #[cfg(test)]
             if time >= next_sample {
                 LEASES.set(encoder.leased()?);

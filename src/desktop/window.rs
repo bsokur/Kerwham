@@ -51,6 +51,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     msg == WM_CTLCOLOREDIT,
                 );
             }
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                post(CHECK_TRAY, 0);
+            }
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 post(CHECK_TRAY, 0);
@@ -91,6 +95,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 pub(super) enum Action {
+    Measure,
     Inspect,
     Suspend,
     Command(u16),
@@ -231,6 +236,39 @@ impl Form {
         button(STORAGE, "Storage", 178, 164, 144, 36)?;
         button(ADVANCED, "Advanced", 332, 164, 144, 36)?;
         button(GAMES, "Games", 486, 164, 144, 36)?;
+        button(DIAGNOSTICS, "Diagnostics", 640, 164, 144, 36)?;
+        label(166, "Process and GPU", 44, 185, 330, 26, 2)?;
+        label(167, "Media", 432, 185, 330, 26, 2)?;
+        for (i, &id) in ROWS.iter().enumerate() {
+            label(
+                id,
+                "",
+                if i < 7 { 44 } else { 432 },
+                214 + (i % 7) as i32 * 22,
+                334,
+                21,
+                1,
+            )?;
+        }
+        label(
+            168,
+            "Offsets compare encoded track ends.",
+            44,
+            370,
+            330,
+            21,
+            1,
+        )?;
+        label(
+            169,
+            "Sampling stops when this view is hidden.",
+            44,
+            391,
+            330,
+            21,
+            1,
+        )?;
+        button(EXPORT, "Save redacted report", 432, 370, 332, 34)?;
         label(159, "Startup", 44, 185, 330, 26, 2)?;
         button(SIGN_IN, "Start at sign-in", 44, 221, 332, 34)?;
         button(AUTO, "Record approved games", 44, 265, 332, 34)?;
@@ -521,6 +559,20 @@ impl Form {
         }
         Ok(())
     }
+    pub(super) fn diagnostics_timer(&self, active: bool) -> Result<(), Error> {
+        // SAFETY: distinct window-scoped ID, no native callback. Destroying
+        // the owner also removes any remaining timer.
+        unsafe {
+            if active {
+                if SetTimer(Some(self.hwnd), 2, 1000, None) == 0 {
+                    return Err(Native::from_thread().into());
+                }
+            } else {
+                let _ = KillTimer(Some(self.hwnd), 2);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn next(&self) -> Result<Action, Error> {
         let mut msg = MSG::default();
         loop {
@@ -551,6 +603,7 @@ impl Form {
                         }
                         POPUP => return Ok(Action::Menu),
                         WM_TIMER if msg.wParam.0 == 1 => return Ok(Action::Tick),
+                        WM_TIMER if msg.wParam.0 == 2 => return Ok(Action::Measure),
                         _ => {}
                     }
                 }
