@@ -30,6 +30,7 @@ kerwham-mux-*.tmp
 *.etl
 *.dmp
 *.mdmp
+motion.csv
 
 # Local configuration, Cargo credentials and signing keys
 .env
