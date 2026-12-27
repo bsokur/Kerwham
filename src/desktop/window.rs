@@ -1,0 +1,416 @@
+//! Owner-thread controls. Native buttons keep their names, focus and tab
+//! behavior. The callback never borrows App, including during modal menus.
+use super::*;
+use windows::Win32::{
+    Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+    },
+};
+
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+const HEIGHT: i32 = 580;
+pub(super) const CLASS: PCWSTR = w!("Kerwham.Settings.1");
+pub(super) const COMMAND: u32 = WM_APP + 1;
+pub(super) const REOPEN: u32 = WM_APP + 2;
+const RESTORE: u32 = WM_APP + 3;
+const POPUP: u32 = WM_APP + 4;
+const CHECK_TRAY: u32 = WM_APP + 5;
+thread_local! {
+    static EXPLORER:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: all supplied handles and DRAWITEMSTRUCT are borrowed for this
+    // synchronous window message only. No pointers cross posted messages.
+    // There is no shared App reference or fallible Rust user callback here.
+    unsafe {
+        let post = |message, cmd| {
+            let _ = PostMessageW(Some(hwnd), message, WPARAM(cmd), LPARAM(0));
+        };
+        match msg {
+            WM_PAINT => return theme::paint(hwnd),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_DRAWITEM if lp.0 != 0 && wp.0 != 0 => {
+                return theme::button(&*(lp.0 as *const DRAWITEMSTRUCT));
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                return theme::colors(
+                    HDC(wp.0 as *mut _),
+                    HWND(lp.0 as *mut _),
+                    msg == WM_CTLCOLOREDIT,
+                );
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                post(CHECK_TRAY, 0);
+            }
+            WM_COMMAND => {
+                let id = wp.0 as u16;
+                let code = (wp.0 >> 16) as u32;
+                if lp.0 != 0
+                    && (code == BN_CLICKED || (code == EN_CHANGE && matches!(id, HISTORY | GRACE)))
+                {
+                    post(COMMAND, usize::from(id));
+                }
+            }
+            tray::CALLBACK if (lp.0 as u32 >> 16) == 1 => match lp.0 as u16 as u32 {
+                WM_CONTEXTMENU => post(POPUP, 0),
+                Shell::NIN_SELECT | Shell::NIN_BALLOONUSERCLICK | WM_LBUTTONDBLCLK => {
+                    post(REOPEN, 0)
+                }
+                n if n == Shell::NIN_SELECT | Shell::NINF_KEY => post(REOPEN, 0),
+                _ => {}
+            },
+            n if n >= 0xc000 && EXPLORER.try_with(|m| m.get() == n).unwrap_or(false) => {
+                post(RESTORE, 0)
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+    LRESULT(0)
+}
+
+pub(super) enum Action {
+    Command(u16),
+    Menu,
+    Show,
+    Restore,
+    Hide,
+    Tick,
+    Quit,
+}
+
+struct Class(HINSTANCE);
+impl Drop for Class {
+    fn drop(&mut self) {
+        // SAFETY: registered by this thread, after any window was destroyed.
+        unsafe {
+            let _ = UnregisterClassW(CLASS, Some(self.0));
+        }
+    }
+}
+
+pub(super) struct Form {
+    pub(super) hwnd: HWND,
+    _class: Class,
+    fonts: theme::Fonts,
+    dpi: i32,
+}
+impl Drop for Form {
+    fn drop(&mut self) {
+        // SAFETY: destroying the parent first also destroys child windows
+        // and any timers, before class and fonts are released.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl Form {
+    pub(super) fn new() -> Result<Self, Error> {
+        // SAFETY: class name/procedure have static lifetimes. The module is
+        // borrowed. Guard each allocation before any later fallible operation.
+        unsafe {
+            let module: HINSTANCE = GetModuleHandleW(None)?.into();
+            let class = WNDCLASSW {
+                hInstance: module,
+                lpszClassName: CLASS,
+                lpfnWndProc: Some(procedure),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(Native::from_thread().into());
+            }
+            let class = Class(module);
+            let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if restart == 0 {
+                return Err(Native::from_thread().into());
+            }
+            EXPLORER.set(restart);
+            let mut work = RECT::default();
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&raw mut work).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )?;
+            let (width, height) = (work.right - work.left, work.bottom - work.top);
+            let dpi = (GetDpiForSystem() as i32)
+                .min((width - 24) * 96 / WIDTH)
+                .min((height - 64) * 96 / HEIGHT)
+                .clamp(72, 384);
+            let fonts = theme::Fonts::new(dpi)?;
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: scale(WIDTH, dpi),
+                bottom: scale(HEIGHT, dpi),
+            };
+            AdjustWindowRectExForDpi(
+                &mut r,
+                STYLE,
+                false,
+                WINDOW_EX_STYLE::default(),
+                GetDpiForSystem(),
+            )?;
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                CLASS,
+                w!("Kerwham  ·  Settings"),
+                STYLE,
+                work.left + (width - w) / 2,
+                work.top + (height - h) / 2,
+                w,
+                h,
+                None,
+                None,
+                Some(module),
+                None,
+            )?;
+            let form = Self {
+                hwnd,
+                _class: class,
+                fonts,
+                dpi,
+            };
+            let dark = 1i32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                4,
+            );
+            form.controls()?;
+            Ok(form)
+        }
+    }
+
+    fn controls(&self) -> Result<(), Error> {
+        let label =
+            |id, text, x, y, w, h, font| self.child(id, text, [x, y, w, h], font, Kind::Text);
+        let button = |id, text, x, y, w, h| self.child(id, text, [x, y, w, h], 0, Kind::Button);
+        label(NAME, "Kerwham", 26, 14, 226, 36, 3)?;
+        label(TAG, "Keep the chaos.", 27, 51, 230, 22, 1)?;
+        button(START, "Choose window", 607, 25, 177, 42)?;
+        button(VIDEO, "Save clip", 285, 25, 145, 42)?;
+        button(AUDIO, "Save sound", 440, 25, 157, 42)?;
+        label(STATUS, "Capture off", 44, 97, 300, 23, 2)?;
+        label(SOURCE, "", 353, 99, 410, 23, 0)?;
+        label(INPUTS, "", 44, 125, 716, 20, 1)?;
+        label(20, "Replay", 44, 185, 320, 26, 2)?;
+        label(
+            DETAIL,
+            "Standard    /    1080p   ·   60 fps   ·   10 Mb/s",
+            44,
+            215,
+            333,
+            22,
+            1,
+        )?;
+        label(21, "History (15–300 s)", 44, 251, 240, 24, 0)?;
+        self.child(HISTORY, "", [300, 248, 76, 28], 0, Kind::Number)?;
+        label(22, "Crash recovery (0–60 s)", 44, 291, 250, 24, 0)?;
+        self.child(GRACE, "", [300, 288, 76, 28], 0, Kind::Number)?;
+        label(ESTIMATE, "", 44, 330, 334, 24, 1)?;
+        button(VKEY, "Clip key", 44, 367, 160, 36)?;
+        button(AKEY, "Sound key", 216, 367, 160, 36)?;
+        label(23, "Audio tracks", 432, 185, 316, 26, 2)?;
+        label(
+            HINT,
+            "Game audio can include in-game voices.",
+            432,
+            215,
+            333,
+            22,
+            1,
+        )?;
+        button(GAME, "Game audio", 432, 243, 160, 34)?;
+        button(DISCORD, "Discord", 604, 243, 160, 34)?;
+        button(MIC, "Microphone", 432, 286, 332, 34)?;
+        label(
+            NOTE,
+            "Mic and desktop Discord reset on exit.",
+            432,
+            329,
+            334,
+            22,
+            1,
+        )?;
+        button(TRACK, "Save sound from", 432, 367, 332, 36)?;
+        label(24, "Clips folder", 44, 445, 412, 24, 0)?;
+        label(PATH_TEXT, "", 44, 473, 445, 22, 1)?;
+        button(BROWSE, "Change…", 512, 451, 116, 36)?;
+        button(OPEN, "Open folder", 640, 451, 124, 36)?;
+        label(NOTICE, "", 26, 520, 565, 55, 1)?;
+        button(APPLY, "Save settings", 607, 521, 177, 40)?;
+        Ok(())
+    }
+    fn child(
+        &self,
+        id: u16,
+        text: &str,
+        rect: [i32; 4],
+        font: usize,
+        kind: Kind,
+    ) -> Result<(), Error> {
+        let (class, style) = match kind {
+            Kind::Text => (
+                w!("STATIC"),
+                WINDOW_STYLE(
+                    SS_NOPREFIX.0
+                        | match id {
+                            NOTICE => 0,
+                            PATH_TEXT => SS_PATHELLIPSIS.0,
+                            _ => SS_ENDELLIPSIS.0,
+                        },
+                ),
+            ),
+            Kind::Button => (w!("BUTTON"), WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32)),
+            Kind::Number => (
+                w!("EDIT"),
+                WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_NUMBER) as u32),
+            ),
+        };
+        let [x, y, w, h] = rect.map(|value| scale(value, self.dpi));
+        // SAFETY: system classes copy strings. For child windows HMENU denotes
+        // a numeric ID. Owned by the parent with a stable font for its lifetime.
+        unsafe {
+            let child = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                &HSTRING::from(text),
+                style | WS_CHILD | WS_VISIBLE,
+                x,
+                y,
+                w,
+                h,
+                Some(self.hwnd),
+                Some(HMENU(usize::from(id) as *mut _)),
+                None,
+                None,
+            )?;
+            self.fonts.assign(child, font);
+            if matches!(kind, Kind::Number) {
+                SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn control(&self, id: u16) -> Result<HWND, Error> {
+        // SAFETY: borrowed child valid until form destruction.
+        Ok(unsafe { GetDlgItem(Some(self.hwnd), i32::from(id))? })
+    }
+    pub(super) fn text(&self, id: u16, text: &str) -> Result<(), Error> {
+        let c = self.control(id)?;
+        // SAFETY: the child copies the string synchronously. All controls
+        // belong to this UI thread. No application borrow in the procedure.
+        unsafe {
+            SetWindowTextW(c, &HSTRING::from(text))?;
+            let _ = InvalidateRect(Some(c), None, false);
+        }
+        Ok(())
+    }
+    pub(super) fn enable(&self, id: u16, value: bool) -> Result<(), Error> {
+        let c = self.control(id)?;
+        // SAFETY: synchronous, only a valid child window on this thread.
+        unsafe {
+            let _ = EnableWindow(c, value);
+        }
+        Ok(())
+    }
+    pub(super) fn number(&self, id: u16) -> Result<u16, Error> {
+        let mut buf = [0_u16; 8];
+        let edit = self.control(id)?;
+        // SAFETY: fixed-size output borrowed for a single synchronous read.
+        let len = unsafe { GetWindowTextW(edit, &mut buf) };
+        String::from_utf16_lossy(&buf[..len as usize])
+            .parse()
+            .map_err(|_| Error::Settings("Enter whole seconds for history and crash recovery."))
+    }
+    pub(super) fn show(&self) {
+        // SAFETY: Only ever restore and foreground our own form.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd);
+            if let Ok(c) = self.control(START) {
+                let _ = SetFocus(Some(c));
+            }
+        }
+    }
+    pub(super) fn timer(&self, active: bool) -> Result<(), Error> {
+        // SAFETY: window-scoped timer with no native callback. The sole
+        // receiver is this thread. No polling timer is needed when idle.
+        unsafe {
+            if active {
+                if SetTimer(Some(self.hwnd), 1, 150, None) == 0 {
+                    return Err(Native::from_thread().into());
+                }
+            } else {
+                let _ = KillTimer(Some(self.hwnd), 1);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn next(&self) -> Result<Action, Error> {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: this thread owns the queue and its stack MSG. Dispatch
+            // is deliberately outside the application state machine.
+            unsafe {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    -1 => return Err(Native::from_thread().into()),
+                    0 => return Ok(Action::Quit),
+                    _ => {}
+                }
+                if msg.hwnd == self.hwnd {
+                    match msg.message {
+                        REOPEN => return Ok(Action::Show),
+                        COMMAND => return Ok(Action::Command(msg.wParam.0 as u16)),
+                        RESTORE => return Ok(Action::Restore),
+                        CHECK_TRAY => return Ok(Action::Hide),
+                        POPUP => return Ok(Action::Menu),
+                        WM_TIMER if msg.wParam.0 == 1 => return Ok(Action::Tick),
+                        _ => {}
+                    }
+                }
+                if msg.message == WM_KEYDOWN {
+                    if msg.wParam.0 == usize::from(VK_Q.0)
+                        && GetKeyState(i32::from(VK_CONTROL.0)) < 0
+                    {
+                        return Ok(Action::Command(QUIT));
+                    }
+                    if msg.wParam.0 == usize::from(VK_ESCAPE.0) {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                        return Ok(Action::Hide);
+                    }
+                    if msg.wParam.0 == usize::from(VK_RETURN.0)
+                        && GetParent(msg.hwnd).ok() == Some(self.hwnd)
+                    {
+                        let id = GetDlgCtrlID(msg.hwnd) as u16;
+                        return Ok(Action::Command(if matches!(id, HISTORY | GRACE) {
+                            APPLY
+                        } else {
+                            id
+                        }));
+                    }
+                }
+                if !IsDialogMessageW(self.hwnd, &msg).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+enum Kind {
+    Text,
+    Button,
+    Number,
+}

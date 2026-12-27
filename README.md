@@ -8,7 +8,8 @@
 <p align="center">
   <a href="#status">Status</a> ·
   <a href="#build">Build</a> ·
-  <a href="#live-replay">Live replay</a> ·
+  <a href="#desktop-controls">Desktop</a> ·
+  <a href="#live-replay">Console</a> ·
   <a href="#verification">Verify</a> ·
   <a href="evidence/M0.md">Video report</a> ·
   <a href="evidence/M0b.md">Audio report</a> ·
@@ -20,7 +21,9 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M2 is a working Windows console prototype. Verification is still open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
+**M3 is in progress.** Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset. Automatic game capture, sign-in startup, additional presets, storage limits and the diagnostics view remain future work.
+
+**M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
 The [earlier two-hour test](evidence/M2.md#resource-and-regression-measurements) used a single encoder and failed when the median rose from 1,417 to 1,420. The cause of that late increase is still unknown. The two-hour test has not been repeated on the fix.
 
@@ -30,12 +33,13 @@ The [M2 report](evidence/M2.md) separates hardware results from generated signal
 
 | Run | What it does |
 | :--- | :--- |
+| [`kerwham.exe` or `kerwham.exe --m3`](#desktop-controls) | Opens settings and the system tray. A second launch shows the existing window. |
 | [`kerwham.exe --m2`](#live-replay) | Starts a manual replay session. Game audio is on by default. Microphone and desktop Discord are separate opt-ins. |
-| [`kerwham.exe`](#record-a-test-clip) | Opens the Windows picker and records one selected window. The console shows when recording is active. Press **Ctrl+C** to cancel. |
+| [`kerwham.exe --m0`](#record-a-test-clip) | Opens the Windows picker and records one selected window. The console shows when recording is active. Press **Ctrl+C** to cancel. |
 | [`kerwham.exe --m0b`](#test-multitrack-audio) | Generates eight MP4s covering every combination of Game, Microphone and Discord, plus five single-source M4As. |
 | `kerwham.exe --m0b-audio` | Generates only the M4As. No video device is needed. |
 
-Only `--m2` records live sound. The M0 video test and M0b generated clips never open a microphone or a process audio stream.
+The desktop and `--m2` can record live sound. The M0 video test and M0b generated clips never open a microphone or a process audio stream.
 
 ### M1 · Replay core
 
@@ -105,7 +109,25 @@ $env:KERWHAM_FFMPEG = (Resolve-Path -LiteralPath (Read-Host 'FFmpeg SDK root')).
 cargo build --release --locked
 ```
 
-The [build script](build.rs) copies four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
+The [build script](build.rs) copies the Space Grotesk license and four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
+
+## Desktop controls
+
+After the [Windows build](#windows-diagnostic), launch `target\release\kerwham.exe` or run the following in PowerShell.
+
+```powershell
+Start-Process .\target\release\kerwham.exe
+```
+
+1. Choose a history length from 15 to 300 seconds. Standard uses hardware H.264 at 1080p60 and 10 Mb/s. The estimate reflects the memory cap. The live status shows playable history.
+2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Turn off every track for video only. **Save sound from** chooses one track. If it is off, sound saving is disabled.
+3. Select **Choose window** to start the Windows picker. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
+4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
+5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
+
+Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
+
+Edit settings while idle. Edits apply to the next selection. **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
 ## Live replay
 
@@ -157,7 +179,7 @@ Once the pattern appears, return to PowerShell. Run the following from a checkou
 ```powershell
 $env:KERWHAM_PROBE = (Resolve-Path .\target\release\kerwham.exe).Path
 $run = New-Item -ItemType Directory -Path (Join-Path .\M0-output ([guid]::NewGuid()))
-$command = 'pwsh.exe -NoProfile -Command "Read-Host ''Press Enter to open the picker'' | Out-Null; & $env:KERWHAM_PROBE 2>&1 | Tee-Object probe.log"'
+$command = 'pwsh.exe -NoProfile -Command "Read-Host ''Press Enter to open the picker'' | Out-Null; & $env:KERWHAM_PROBE --m0 2>&1 | Tee-Object probe.log"'
 Start-Process conhost.exe -WorkingDirectory $run.FullName -ArgumentList $command -Wait
 $clip = Join-Path $run.FullName 'Kerwham-M0.mp4'
 if (Test-Path -LiteralPath $clip) { Get-Item -LiteralPath $clip }

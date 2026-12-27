@@ -9,6 +9,7 @@ mod allocations;
 mod avc;
 mod capture;
 mod controls;
+mod desktop;
 mod encoder;
 #[cfg(test)]
 mod fixture_window;
@@ -23,6 +24,7 @@ mod mux;
 mod output;
 mod picker;
 mod replay_writer;
+mod settings;
 mod stop;
 mod timing;
 mod wasapi;
@@ -37,6 +39,7 @@ use windows::{
 #[derive(Debug)]
 enum Error {
     Usage,
+    Settings(&'static str),
     Shortcut(u8, Native),
     Identity,
     Replay(kerwham::Error),
@@ -126,8 +129,9 @@ impl fmt::Display for Error {
             Self::Input(e) => e.fmt(f),
             Self::Shortcut(key, _) => write!(f, "F{key} unavailable. Choose another shortcut with --video-key or --audio-key"),
             Self::Identity => f.write_str("Process identity, signature or audio tree unavailable. Check the selected game and desktop Discord before retrying"),
+            Self::Settings(message) => f.write_str(message),
             Self::Usage => f.write_str(
-                "Use no arguments for M0, --m0b, --m0b-audio or --m2 [--mic] [--discord] [--no-game] [--audio game|mic|discord] [--history 15..300] [--grace 0..60] [--video-key F1..F11] [--audio-key F1..F11]",
+                "Use no arguments or --m3 for the desktop, --m0 for the video probe, --m0b, --m0b-audio or --m2 [--mic] [--discord] [--no-game] [--audio game|mic|discord] [--history 15..300] [--grace 0..60] [--video-key F1..F11] [--audio-key F1..F11]",
             ),
             Self::Aac(e) => e.fmt(f),
             Self::NoAudio => f.write_str("Missing, disabled or incomplete AAC source"),
@@ -226,7 +230,7 @@ fn dispatch() -> Result<&'static str, Error> {
     let _console = stop::Console::install()?;
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
-        (None, None) => {
+        (Some(mode), None) if mode == "--m0" => {
             run()?;
             Ok("Kerwham! Saved Kerwham-M0.mp4. Verified 30 seconds of video only.")
         }
@@ -243,6 +247,13 @@ fn dispatch() -> Result<&'static str, Error> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_none_or(|arg| arg == "--m3" && args.next().is_none())
+    {
+        return desktop::launch();
+    }
     let outcome = dispatch();
     #[cfg(feature = "allocation-trace")]
     allocations::mark("shutdown");

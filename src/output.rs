@@ -3,6 +3,7 @@
 use crate::Error;
 use std::{
     fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -28,7 +29,10 @@ fn wide(path: &Path) -> Result<Vec<u16>, Error> {
     Ok(value)
 }
 
-fn local(dir: &Path) -> Result<(), Error> {
+pub(crate) fn local(dir: &Path) -> Result<(), Error> {
+    if !dir.is_absolute() {
+        return Err(Error::Destination);
+    }
     let Some(Component::Prefix(prefix)) = dir.components().next() else {
         return Err(Error::Destination);
     };
@@ -40,13 +44,58 @@ fn local(dir: &Path) -> Result<(), Error> {
     if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
         return Err(Error::Destination);
     }
-    for ancestor in dir.ancestors() {
+    // Reject a junction before probing a child that could be on a network share.
+    for ancestor in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let meta = fs::symlink_metadata(ancestor)?;
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(Error::Destination);
         }
     }
     Ok(())
+}
+
+/// Only this fixed sibling may be replaced. Never follow a settings link.
+pub(crate) fn open_settings(path: &Path) -> Result<Option<File>, Error> {
+    let dir = path.parent().ok_or(Error::Destination)?;
+    if path.as_os_str() != dir.join("settings.v1").as_os_str() {
+        return Err(Error::Destination);
+    }
+    local(dir)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    identity(&file)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Destination);
+    }
+    Ok(Some(file))
+}
+
+/// Keep replacement separate from every media publication path.
+pub(crate) fn replace_settings(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let dir = path.parent().ok_or(Error::Destination)?;
+    let (mut temp, file) = Temp::create(dir)?;
+    {
+        // Close before cleanup, including on a short write or failed flush.
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    drop(temp.reopen()?);
+    if open_settings(path)?.is_some() {
+        fs::rename(&temp.path, path)?;
+        temp.moved = true;
+        Ok(())
+    } else {
+        temp.move_to("settings.v1", || false)
+    }
 }
 
 #[derive(PartialEq)]

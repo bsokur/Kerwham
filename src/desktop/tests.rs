@@ -1,0 +1,146 @@
+//! Opt-in tests run on a single interactive thread, with an isolated profile.
+//! No actual game, keyboard input, microphone, Discord or user preferences.
+use super::*;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+fn fixture() -> Result<(Sta, PathBuf, App), Error> {
+    // SAFETY: each test thread owns its STA until all form resources drop.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let sta = Sta;
+    let root = std::env::temp_dir().join(format!("kerwham-settings-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let app = App::create(root.join("settings.v1"), root.clone())?;
+    app.form.show();
+    Ok((sta, root, app))
+}
+
+fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
+    let c = form.control(id)?;
+    // SAFETY: borrowed live control on this STA.
+    Ok(unsafe { IsWindowEnabled(c) }.as_bool())
+}
+
+fn click(app: &mut App, id: u16) -> Result<(), Error> {
+    assert!(enabled(&app.form, id)?);
+    let c = app.form.control(id)?;
+    // SAFETY: send a normal button click only to our private test control.
+    unsafe {
+        SendMessageW(c, BM_CLICK, None, None);
+    }
+    app.form.timer(true)?;
+    for _ in 0..16 {
+        if let Action::Command(command) = app.form.next()? {
+            app.command(command)?;
+            if command == id {
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::Clock)
+}
+
+#[test]
+#[ignore = "opens native settings and a temporary tray icon on an interactive desktop"]
+fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let hwnd = app.form.hwnd;
+    assert!(app.worker.is_none());
+    assert!(!enabled(&app.form, AUDIO)? && !enabled(&app.form, VIDEO)?);
+    app.form.text(HISTORY, "14")?;
+    assert!(app.command(APPLY).is_err());
+    assert!(!app.file.exists());
+    app.form.text(HISTORY, "300")?;
+    app.form.text(GRACE, "0")?;
+    click(&mut app, GAME)?;
+    assert_eq!(app.draft.enabled, [false; 3]);
+    click(&mut app, APPLY)?;
+    assert_eq!(Settings::load(&app.file, root.clone())?, app.draft);
+    app.tray.restore()?;
+    // SAFETY: synthesize our own close plus v4 keyboard select, solely for
+    // this form. No Explorer restart or global input is required.
+    unsafe {
+        SendMessageW(hwnd, WM_CLOSE, None, None);
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        SendMessageW(
+            hwnd,
+            tray::CALLBACK,
+            None,
+            Some(LPARAM(
+                (1 << 16) | (Shell::NIN_SELECT | Shell::NINF_KEY) as isize,
+            )),
+        );
+    }
+    assert!(matches!(app.form.next()?, Action::Hide));
+    assert!(matches!(app.form.next()?, Action::Show));
+    app.form.show();
+    // SAFETY: this form remains owned until the explicit drop below.
+    assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+    assert!(app.worker.is_none());
+    app.command(QUIT)?;
+    assert!(app.quitting);
+    drop(app);
+    // SAFETY: IsWindow can check the retired handle without dereferencing it.
+    assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    fs::remove_file(root.join("settings.v1"))?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+fn pump_until(app: &mut App, condition: impl Fn(&App) -> bool) -> Result<(), Error> {
+    let start = Instant::now();
+    while !condition(app) {
+        if start.elapsed() > Duration::from_secs(15) {
+            return Err(Error::Clock);
+        }
+        match app.form.next()? {
+            Action::Tick => app.tick()?,
+            Action::Command(id) => app.command(id)?,
+            _ => return Err(Error::Cancelled),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "interactive settings, tray and a silent generated WGC source, no global keys"]
+fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    app.worker = Some(Recorder::synthetic(app.draft.clone())?);
+    app.form.timer(true)?;
+    app.sync()?;
+    pump_until(&mut app, |a| a.status.video && a.status.audio)?;
+    assert!(!app.status.source.is_empty());
+    assert!(!enabled(&app.form, GAME)? && !enabled(&app.form, APPLY)?);
+    for (id, ext) in [(VIDEO, ".mp4"), (AUDIO, ".m4a")] {
+        click(&mut app, id)?;
+        pump_until(&mut app, |a| {
+            a.status.notice.contains(ext) && a.status.video && a.status.audio
+        })?;
+        assert!(app.status.notice.starts_with("Saved "));
+    }
+    click(&mut app, START)?;
+    pump_until(&mut app, |a| a.worker.is_none())?;
+    assert!(!enabled(&app.form, VIDEO)? && !enabled(&app.form, AUDIO)?);
+    assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    let mut buffer = [0_u16; 256];
+    let notice = app.form.control(NOTICE)?;
+    // SAFETY: read a test-only child into a bounded stack buffer.
+    let len = unsafe { GetWindowTextW(notice, &mut buffer) };
+    assert!(String::from_utf16_lossy(&buffer[..len as usize]).starts_with("History cleared."));
+    drop(app);
+    let files = fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(files.len(), 2);
+    for f in files {
+        assert!(f.file_name().to_string_lossy().starts_with("Kerwham-"));
+        assert!(f.metadata()?.len() > 0);
+        fs::remove_file(f.path())?;
+    }
+    fs::remove_dir(root)?;
+    Ok(())
+}

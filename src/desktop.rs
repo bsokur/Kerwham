@@ -1,0 +1,645 @@
+//! M3 desktop. The STA owns the shell and native controls. One manually
+//! selected recording at a time runs on a joined MTA, with no UI references.
+mod folders;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod tray;
+mod window;
+
+use crate::{
+    Error,
+    live::desktop::{Recorder, Status},
+    settings::Settings,
+};
+use kerwham::Source;
+use std::{
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    path::PathBuf,
+    process::ExitCode,
+};
+use window::{Action, Form};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, Console::*, Threading::CreateMutexW},
+        UI::{Shell, WindowsAndMessaging::*},
+    },
+    core::{Error as Native, HSTRING, PCWSTR, w},
+};
+
+const WIDTH: i32 = 808;
+const NAME: u16 = 10;
+const TAG: u16 = 11;
+const STATUS: u16 = 12;
+const SOURCE: u16 = 13;
+const INPUTS: u16 = 14;
+const NOTICE: u16 = 15;
+const PATH_TEXT: u16 = 16;
+const DETAIL: u16 = 17;
+const HINT: u16 = 18;
+const NOTE: u16 = 19;
+const ESTIMATE: u16 = 25;
+const START: u16 = 101;
+const VIDEO: u16 = 102;
+const AUDIO: u16 = 103;
+const HISTORY: u16 = 104;
+const GRACE: u16 = 105;
+const VKEY: u16 = 106;
+const AKEY: u16 = 107;
+const GAME: u16 = 108;
+const DISCORD: u16 = 109;
+const MIC: u16 = 110;
+const TRACK: u16 = 111;
+const BROWSE: u16 = 112;
+const OPEN: u16 = 113;
+const APPLY: u16 = 114;
+const SETTINGS: u16 = 115;
+const QUIT: u16 = 116;
+const EDITABLE: [u16; 10] = [
+    HISTORY, GRACE, VKEY, AKEY, GAME, DISCORD, MIC, TRACK, BROWSE, APPLY,
+];
+const TRACKS: [&str; 3] = ["Game", "Microphone", "Discord"];
+fn scale(value: i32, dpi: i32) -> i32 {
+    (value * dpi + 48) / 96
+}
+
+struct Sta;
+impl Drop for Sta {
+    fn drop(&mut self) {
+        // SAFETY: previous successful CoInitializeEx on this same STA,
+        // with the window, dialogs and shell objects already released.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+fn instance() -> Result<Option<OwnedHandle>, Error> {
+    // SAFETY: a session-local name, default ACL, no inherited or acquired
+    // mutex ownership. Only the successful open creates one owned handle.
+    let (guard, exists) = unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\Kerwham.Desktop.1"))?;
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        (OwnedHandle::from_raw_handle(handle.0), exists)
+    };
+    if !exists {
+        return Ok(Some(guard));
+    }
+    // A second launch can race first-time setup. Never start a second recorder.
+    for _ in 0..40 {
+        // SAFETY: scalar-only activation request. The first instance remains
+        // responsible for its own UI and never receives media or pointers.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(window::CLASS, None) {
+                PostMessageW(Some(hwnd), window::REOPEN, WPARAM(0), LPARAM(0))?;
+                return Ok(None);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(Error::Settings(
+        "Kerwham is already starting. Open it from the tray.",
+    ))
+}
+
+fn run() -> Result<(), Error> {
+    let Some(_instance) = instance()? else {
+        return Ok(());
+    };
+    // SAFETY: STA initialization is balanced for both S_OK and S_FALSE.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let _sta = Sta;
+    let (file, default) = folders::paths()?;
+    App::create(file, default)?.run()
+}
+
+pub(super) fn launch() -> ExitCode {
+    // SAFETY: desktop mode runs without a console. Detach only this process,
+    // leaving the caller's terminal intact and its Ctrl+C handler independent
+    // of the GUI worker's cancellation and writer drain.
+    unsafe {
+        use windows::Win32::UI::HiDpi::*;
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let _ = FreeConsole();
+    }
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // SAFETY: message text is borrowed synchronously, no user data.
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(format!("Kerwham could not start. {e}")),
+                    w!("Kerwham"),
+                    MB_ICONERROR | MB_OK,
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn enabled_names(settings: &Settings) -> String {
+    let names = TRACKS
+        .into_iter()
+        .zip(settings.enabled)
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        String::from("Video only")
+    } else {
+        names.join("  +  ")
+    }
+}
+fn on(value: bool) -> &'static str {
+    if value { "On" } else { "Off" }
+}
+
+struct App {
+    worker: Option<Recorder>,
+    tray: tray::Tray,
+    form: Form,
+    file: PathBuf,
+    draft: Settings,
+    mic: Option<(String, String)>,
+    status: Status,
+    quitting: bool,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        // SAFETY: remove both borrowed icon slots before the tray drops
+        // its HICON, then destroy the form after removing its tray entry.
+        unsafe {
+            for slot in [ICON_SMALL, ICON_BIG] {
+                SendMessageW(
+                    self.form.hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(slot as usize)),
+                    None,
+                );
+            }
+        }
+    }
+}
+impl App {
+    fn create(file: PathBuf, default: PathBuf) -> Result<Self, Error> {
+        let (draft, notice) = match Settings::load(&file, default.clone()) {
+            Ok(s) => (
+                s,
+                String::from(
+                    "Choose one window to start. Closing settings keeps Kerwham in the tray.",
+                ),
+            ),
+            Err(e) => (
+                Settings::defaults(default),
+                format!("{e} Safe defaults loaded. Review before saving."),
+            ),
+        };
+        let form = Form::new()?;
+        let tray = tray::Tray::new(form.hwnd, "Kerwham · Capture off")?;
+        let mut app = Self {
+            form,
+            tray,
+            file,
+            draft,
+            worker: None,
+            mic: None,
+            status: Status::default(),
+            quitting: false,
+        };
+        // SAFETY: the form borrows an icon from its tray on this UI thread.
+        // App::drop clears both icon slots before the tray releases it.
+        unsafe {
+            for slot in [ICON_SMALL, ICON_BIG] {
+                SendMessageW(
+                    app.form.hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(slot as usize)),
+                    Some(LPARAM(app.tray.icon().0 as isize)),
+                );
+            }
+        }
+        app.form.text(HISTORY, &app.draft.history.to_string())?;
+        app.form.text(GRACE, &app.draft.grace.to_string())?;
+        app.form.text(NOTICE, &notice)?;
+        app.preferences()?;
+        app.sync()?;
+        Ok(app)
+    }
+
+    fn read_numbers(&mut self) -> Result<(), Error> {
+        self.draft.history = self.form.number(HISTORY)?;
+        self.draft.grace = self
+            .form
+            .number(GRACE)?
+            .try_into()
+            .map_err(|_| Error::Settings("Choose 0 to 60 seconds of recovery."))?;
+        Ok(())
+    }
+    fn estimate(&mut self) -> Result<(), Error> {
+        let label = match self
+            .read_numbers()
+            .and_then(|_| self.draft.estimate_seconds())
+        {
+            Ok(n) if n < self.draft.history => {
+                format!("Memory limit   ·   about {n} s of {} s", self.draft.history)
+            }
+            Ok(n) => format!("Estimated replay   ·   {n} seconds"),
+            Err(_) => "Check history and recovery values.".into(),
+        };
+        self.form.text(ESTIMATE, &label)
+    }
+
+    fn preferences(&mut self) -> Result<(), Error> {
+        let s = &self.draft;
+        let track = TRACKS[s.chosen as usize];
+        let sound = if s.enabled[s.chosen as usize] {
+            format!("Save sound   F{}", s.audio_key)
+        } else {
+            "Sound off".into()
+        };
+        let mic = self.mic.as_ref().map_or("Off", |(_, name)| name.as_str());
+        for (id, value) in [
+            (VIDEO, format!("Save clip   F{}", s.video_key)),
+            (AUDIO, sound),
+            (VKEY, format!("Clip key    F{}", s.video_key)),
+            (AKEY, format!("Sound key    F{}", s.audio_key)),
+            (GAME, format!("Game audio   {}", on(s.enabled[0]))),
+            (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
+            (MIC, format!("Microphone   {mic}")),
+            (
+                TRACK,
+                format!(
+                    "Save sound from   {track}{}",
+                    if s.enabled[s.chosen as usize] {
+                        ""
+                    } else {
+                        " (off)"
+                    }
+                ),
+            ),
+            (PATH_TEXT, s.folder.display().to_string()),
+            (
+                INPUTS,
+                format!("{}   ·   Manual window selection", enabled_names(s)),
+            ),
+        ] {
+            self.form.text(id, &value)?;
+        }
+        self.estimate()
+    }
+    fn sync(&mut self) -> Result<(), Error> {
+        let active = self.worker.is_some();
+        for id in EDITABLE {
+            self.form.enable(id, !active)?
+        }
+        self.form.text(
+            START,
+            if active {
+                "Pause and clear"
+            } else {
+                "Choose window"
+            },
+        )?;
+        if !active {
+            self.status = Status::default();
+            self.form.text(STATUS, "Capture off")?;
+            self.form.text(SOURCE, "")?;
+            self.form.enable(VIDEO, false)?;
+            self.form.enable(AUDIO, false)?;
+            self.tray.update("Kerwham · Capture off")?;
+        }
+        Ok(())
+    }
+    fn tick(&mut self) -> Result<(), Error> {
+        let Some(w) = &self.worker else { return Ok(()) };
+        let done = w.finished();
+        let current = w.status();
+        if current.notice != self.status.notice && !current.notice.is_empty() {
+            self.form.text(NOTICE, &current.notice)?;
+            // SAFETY: valid borrowed top-level handle on the window thread.
+            if !unsafe { IsWindowVisible(self.form.hwnd) }.as_bool() {
+                self.tray.notice(&current.notice);
+            }
+        }
+        if current.frozen != self.status.frozen {
+            self.form.text(
+                START,
+                if current.frozen {
+                    "Discard replay"
+                } else {
+                    "Pause and clear"
+                },
+            )?;
+        }
+        if done {
+            let result = self.worker.take().ok_or(Error::Device)?.join();
+            self.form.timer(false)?;
+            self.sync()?;
+            result?;
+            let message = if current.notice.is_empty() {
+                String::from("Capture off. Replay history cleared.")
+            } else {
+                format!("History cleared. {}", current.notice)
+            };
+            self.form.text(NOTICE, &message)?;
+            return Ok(());
+        }
+        if current.line != self.status.line || current.source != self.status.source {
+            self.form.text(STATUS, &current.line)?;
+            self.form.text(SOURCE, &current.source)?;
+            if self.tray.available()
+                && self
+                    .tray
+                    .update(&format!(
+                        "Kerwham · {}\n{} · {}",
+                        current.line,
+                        enabled_names(&self.draft),
+                        current.source
+                    ))
+                    .is_err()
+            {
+                // The shell may be restarting. Keep the form usable, leave
+                // focus alone and wait for TaskbarCreated before re-adding.
+                self.form.text(
+                    NOTICE,
+                    "Tray unavailable. Use the settings window or Ctrl+Q to quit.",
+                )?;
+            }
+        }
+        if current.video != self.status.video {
+            self.form.enable(VIDEO, current.video)?
+        }
+        if current.audio != self.status.audio {
+            self.form.enable(AUDIO, current.audio)?
+        }
+        self.status = current;
+        Ok(())
+    }
+    fn start_or_stop(&mut self) -> Result<(), Error> {
+        if let Some(worker) = &self.worker {
+            worker.stop();
+            self.form.text(
+                NOTICE,
+                "Stopping capture. An already sealed save can finish.",
+            )?;
+        } else {
+            self.read_numbers()?;
+            self.draft.validate()?;
+            let mic = self.mic.as_ref().map(|(id, _)| id.clone());
+            self.form.timer(true)?;
+            match Recorder::start(self.draft.clone(), mic) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    self.form.timer(false)?;
+                    return Err(error);
+                }
+            }
+            self.form
+                .text(NOTICE, "Choose one SDR window. Cancel to keep capture off.")?;
+            self.sync()?;
+        }
+        self.tick()
+    }
+
+    fn menu(&mut self) -> Result<(), Error> {
+        self.tick()?;
+        let active = self.worker.is_some();
+        let label = if active {
+            self.status.line.as_str()
+        } else {
+            "Capture off"
+        };
+        let video = format!("Save clip\tF{}", self.draft.video_key);
+        let audio = format!(
+            "Save sound · {}\tF{}",
+            TRACKS[self.draft.chosen as usize], self.draft.audio_key
+        );
+        let inputs = enabled_names(&self.draft);
+        let choice = self.tray.menu(&[
+            (200, label, false),
+            (201, &inputs, false),
+            (0, "", false),
+            (
+                START,
+                if self.status.frozen {
+                    "Discard replay"
+                } else if active {
+                    "Pause and clear"
+                } else {
+                    "Choose window…"
+                },
+                true,
+            ),
+            (VIDEO, &video, self.status.video),
+            (AUDIO, &audio, self.status.audio),
+            (0, "", false),
+            (OPEN, "Open clips folder", true),
+            (SETTINGS, "Settings", true),
+            (0, "", false),
+            (QUIT, "Quit Kerwham", true),
+        ])?;
+        if let Some(id) = choice {
+            self.command(id)?;
+        }
+        Ok(())
+    }
+    fn command(&mut self, id: u16) -> Result<(), Error> {
+        match id {
+            START => self.start_or_stop(),
+            VIDEO | AUDIO => {
+                if !self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.save(id == AUDIO, self.status.frozen))
+                {
+                    self.form.text(
+                        NOTICE,
+                        "Save unavailable. Wait for playable history or the current save.",
+                    )?;
+                }
+                self.tick()
+            }
+            OPEN => folders::open(self.form.hwnd, &self.draft.folder),
+            SETTINGS => {
+                self.form.show();
+                Ok(())
+            }
+            QUIT => {
+                self.quitting = true;
+                if let Some(worker) = &self.worker {
+                    worker.stop();
+                }
+                Ok(())
+            }
+            _ if self.worker.is_some() => Ok(()),
+            HISTORY | GRACE => self.estimate(),
+            APPLY => {
+                self.read_numbers()?;
+                self.draft.save(&self.file)?;
+                self.form.text(
+                    NOTICE,
+                    "Settings saved locally. Microphone and Discord reset on exit.",
+                )
+            }
+            _ => self.change(id),
+        }
+    }
+    fn change(&mut self, id: u16) -> Result<(), Error> {
+        match id {
+            VKEY | AKEY => {
+                let names: Vec<_> = (1..=11).map(|i| format!("F{i}")).collect();
+                let Some(n) = self.pick(id, &names)? else {
+                    return Ok(());
+                };
+                let key = (n + 1) as u8;
+                if id == VKEY {
+                    self.draft.video_key = key
+                } else {
+                    self.draft.audio_key = key
+                }
+            }
+            GAME => self.draft.enabled[0] = !self.draft.enabled[0],
+            DISCORD => {
+                if !self.draft.enabled[2] {
+                    // SAFETY: this synchronous prompt borrows static text and
+                    // our live form. No worker is active during consent.
+                    if unsafe {
+                        MessageBoxW(
+                            Some(self.form.hwnd),
+                            w!(
+                                "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts may be recorded on a separate track."
+                            ),
+                            w!("Record desktop Discord?"),
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                        )
+                    } != IDYES
+                    {
+                        return Ok(());
+                    }
+                }
+                self.draft.enabled[2] = !self.draft.enabled[2];
+            }
+            MIC if self.mic.is_some() => {
+                // Revocation must work even if the selected device disappeared.
+                self.mic = None;
+                self.draft.enabled[1] = false;
+            }
+            MIC => {
+                let list = std::thread::Builder::new()
+                    .spawn(|| {
+                        let _mta = crate::initialize()?;
+                        Ok::<_, Error>(crate::wasapi::microphones()?)
+                    })?
+                    .join()
+                    .map_err(|_| Error::Device)??;
+                let mut labels = vec!["Off".to_owned()];
+                labels.extend(list.iter().map(|(_, name)| format!("Record · {name}")));
+                let Some(n) = self.pick(MIC, &labels)? else {
+                    return Ok(());
+                };
+                self.mic = n.checked_sub(1).and_then(|i| list.into_iter().nth(i));
+                self.draft.enabled[1] = self.mic.is_some();
+            }
+            TRACK => {
+                let labels = TRACKS.map(String::from);
+                let Some(n) = self.pick(TRACK, &labels)? else {
+                    return Ok(());
+                };
+                self.draft.chosen = Source::ALL[n];
+            }
+            BROWSE => {
+                if let Some(path) = folders::browse(self.form.hwnd, &self.draft.folder)? {
+                    self.draft.folder = path;
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.preferences()?;
+        self.form.text(
+            NOTICE,
+            if self.draft.video_key == self.draft.audio_key {
+                "Choose different clip and sound keys."
+            } else {
+                "Changes apply to your next recording. Save settings to keep them."
+            },
+        )
+    }
+
+    fn pick(&self, id: u16, labels: &[String]) -> Result<Option<usize>, Error> {
+        let child = self.form.control(id)?;
+        // SAFETY: native menu copies each NUL-terminated label. The temporary
+        // owner releases it after synchronous tracking, also on early error.
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(child, &mut r)?;
+            let menu = Popup(CreatePopupMenu()?);
+            for (n, label) in labels.iter().enumerate() {
+                AppendMenuW(
+                    menu.0,
+                    MF_STRING,
+                    n + 1,
+                    &HSTRING::from(label.replace('&', "&&")),
+                )?;
+            }
+            let cmd = TrackPopupMenu(
+                menu.0,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                r.left,
+                r.bottom,
+                None,
+                self.form.hwnd,
+                None,
+            );
+            Ok((cmd.0 as usize)
+                .checked_sub(1)
+                .filter(|&n| n < labels.len()))
+        }
+    }
+
+    fn run(mut self) -> Result<(), Error> {
+        self.form.show();
+        loop {
+            let action = self.form.next()?;
+            let result = match action {
+                Action::Quit => return Ok(()),
+                Action::Tick => self.tick(),
+                Action::Restore => self.tray.restore().map_err(Error::from),
+                Action::Hide => {
+                    if !self.tray.available() {
+                        self.tray.restore().map_err(Error::from)
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ if self.quitting => Ok(()),
+                Action::Command(id) => self.command(id),
+                Action::Menu => self.menu(),
+                Action::Show => {
+                    self.form.show();
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                self.form.text(NOTICE, &e.to_string())?;
+                self.form.show();
+            }
+            if self.quitting && self.worker.is_none() {
+                return Ok(());
+            }
+        }
+    }
+}
+struct Popup(HMENU);
+impl Drop for Popup {
+    fn drop(&mut self) {
+        // SAFETY: one unshared popup with no active modal tracking.
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}

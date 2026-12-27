@@ -1,0 +1,246 @@
+//! Versioned local preferences. A source choice grants no recording permission.
+use crate::{Error, live::PAYLOAD, output};
+use kerwham::{Limits, Policy, SECOND, Source};
+use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
+
+const MAX_BYTES: usize = 16 * 1024;
+const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub(crate) history: u16,
+    pub(crate) grace: u8,
+    pub(crate) video_key: u8,
+    pub(crate) audio_key: u8,
+    pub(crate) enabled: [bool; 3],
+    pub(crate) chosen: Source,
+    pub(crate) folder: PathBuf,
+}
+
+impl Settings {
+    pub(crate) fn defaults(folder: PathBuf) -> Self {
+        Self {
+            history: 120,
+            grace: 30,
+            video_key: 8,
+            audio_key: 9,
+            enabled: [true, false, false],
+            chosen: Source::Game,
+            folder,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        Policy::new(self.history, self.grace).map_err(|_| {
+            Error::Settings("Choose 15–300 seconds of history and 0–60 seconds of recovery.")
+        })?;
+        if !(1..=11).contains(&self.video_key) || !(1..=11).contains(&self.audio_key) {
+            return Err(Error::Settings("Choose shortcuts from F1 through F11."));
+        }
+        if self.video_key == self.audio_key {
+            return Err(Error::Settings(
+                "Choose different shortcuts for video and audio.",
+            ));
+        }
+        self.folder_text()?;
+        output::local(&self.folder)
+            .map_err(|_| Error::Settings("Choose an existing folder on a fixed local drive."))
+    }
+
+    fn folder_text(&self) -> Result<&str, Error> {
+        self.folder
+            .to_str()
+            .filter(|s| {
+                s.len() <= MAX_BYTES - 256
+                    && !s.chars().any(char::is_control)
+                    && !self.folder.components().any(|c| c == Component::ParentDir)
+            })
+            .ok_or(Error::Settings("Invalid clips folder name."))
+    }
+
+    pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
+        let tracks = self.enabled.into_iter().map(u8::from).sum();
+        let ticks = Policy::new(self.history, self.grace)?.estimate(
+            10,
+            tracks,
+            Limits::new(PAYLOAD, 65_536)?,
+        )?;
+        u16::try_from(ticks / SECOND).map_err(|_| INVALID)
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<(), Error> {
+        self.validate()?;
+        let choice = match self.chosen {
+            Source::Game => "game",
+            Source::Microphone => "mic",
+            Source::Discord => "discord",
+        };
+        let text = format!(
+            "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\n",
+            self.history,
+            self.grace,
+            self.video_key,
+            self.audio_key,
+            self.enabled[0],
+            self.folder_text()?
+        );
+        output::replace_settings(path, text.as_bytes())
+    }
+
+    pub(crate) fn load(path: &Path, default_folder: PathBuf) -> Result<Self, Error> {
+        let Some(file) = output::open_settings(path)? else {
+            return Ok(Self::defaults(default_folder));
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(INVALID);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
+        let mut lines = text.strip_suffix('\n').ok_or(INVALID)?.split('\n');
+        if lines.next() != Some("Kerwham/1") {
+            return Err(INVALID);
+        }
+        let mut field = |prefix: &str| {
+            lines
+                .next()
+                .and_then(|s| s.strip_prefix(prefix))
+                .ok_or(INVALID)
+        };
+        let settings = Self {
+            history: field("history=")?.parse().map_err(|_| INVALID)?,
+            grace: field("grace=")?.parse().map_err(|_| INVALID)?,
+            video_key: field("video=")?.parse().map_err(|_| INVALID)?,
+            audio_key: field("audio=")?.parse().map_err(|_| INVALID)?,
+            enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
+            chosen: match field("choice=")? {
+                "game" => Source::Game,
+                "mic" => Source::Microphone,
+                "discord" => Source::Discord,
+                _ => return Err(INVALID),
+            },
+            folder: field("folder=")?.into(),
+        };
+        if lines.next().is_some() {
+            return Err(INVALID);
+        }
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, fs};
+
+    #[test]
+    fn bounds_shortcuts_and_local_folder() -> Result<(), Error> {
+        let mut s = Settings::defaults(env::temp_dir());
+        s.validate()?;
+        assert_eq!(s.estimate_seconds()?, 120);
+        s.history = 300;
+        let game_only = s.estimate_seconds()?;
+        s.enabled = [true; 3];
+        assert!(s.estimate_seconds()? < game_only && game_only < 300);
+        for (history, grace, video_key, audio_key) in [
+            (14, 0, 1, 2),
+            (301, 0, 1, 2),
+            (15, 61, 1, 2),
+            (15, 0, 0, 2),
+            (15, 0, 1, 12),
+            (15, 0, 2, 2),
+        ] {
+            assert!(
+                Settings {
+                    history,
+                    grace,
+                    video_key,
+                    audio_key,
+                    ..s.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for name in [
+            r"relative",
+            r"C:relative",
+            r"\\server\clips",
+            r"\\?\C:\clips",
+        ] {
+            s.folder = name.into();
+            assert!(s.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preferences_round_trip_without_voice_consent() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("Kerwham-記録-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::load(&path, dir.clone())?;
+        assert_eq!(s, Settings::defaults(dir.clone()));
+        s.save(&path)?;
+        s.history = 15;
+        s.grace = 60;
+        s.video_key = 1;
+        s.audio_key = 11;
+        s.enabled = [false, true, true];
+        for source in Source::ALL {
+            s.chosen = source;
+            s.save(&path)?;
+            let loaded = Settings::load(&path, env::temp_dir())?;
+            assert_eq!(
+                loaded,
+                Settings {
+                    enabled: [false; 3],
+                    ..s.clone()
+                }
+            );
+        }
+        let other = dir.join("other.txt");
+        fs::hard_link(&path, &other)?;
+        let original = fs::read(&other)?;
+        assert!(s.save(&path).is_err());
+        assert!(s.save(&other).is_err());
+        assert!(Settings::load(&path, dir.clone()).is_err());
+        assert_eq!(fs::read(&other)?, original);
+        fs::remove_file(other)?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_preferences_are_reported_and_preserved() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("Kerwham-invalid-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        Settings::defaults(dir.clone()).save(&path)?;
+        let valid = fs::read_to_string(&path)?;
+        for bytes in [
+            valid.replace("Kerwham/1", "Kerwham/2").into_bytes(),
+            valid.replace("history=120", "history=301").into_bytes(),
+            format!("{valid}mic=true\n").into_bytes(),
+            valid.trim_end().as_bytes().to_vec(),
+            vec![0xff],
+            vec![b'x'; MAX_BYTES + 1],
+        ] {
+            fs::write(&path, &bytes)?;
+            assert!(matches!(
+                Settings::load(&path, dir.clone()),
+                Err(Error::Settings(_))
+            ));
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+}

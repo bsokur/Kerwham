@@ -60,6 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find(|p| p.ends_with("build"))
         .and_then(|dir| dir.parent())
         .ok_or("unexpected Cargo output path")?;
+    // The desktop embeds the unmodified Space Grotesk faces for process-local use.
+    println!("cargo:rerun-if-changed=brand/fonts/OFL.txt");
+    fs::copy("brand/fonts/OFL.txt", profile.join("SpaceGrotesk-OFL.txt"))?;
     let deps = profile.join("deps");
     fs::create_dir_all(&deps)?;
     for name in [

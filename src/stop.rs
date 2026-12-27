@@ -17,8 +17,26 @@ extern "system" fn control(event: u32) -> BOOL {
     stop.into()
 }
 
+thread_local! {
+    // Only the recording MTA observes this selection's cancellation.
+    // A sealed writer keeps its own permits and can finish independently.
+    static SESSION: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const {std::cell::RefCell::new(None)};
+}
+
+pub(crate) fn scoped<T>(flag: std::sync::Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SESSION.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SESSION.replace(Some(flag)));
+    work()
+}
+
 pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
+        || SESSION.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)))
 }
 
 pub(crate) struct Console;

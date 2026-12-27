@@ -43,6 +43,29 @@ pub(crate) enum Event {
     Audio,
 }
 
+// These are fixed WM_HOTKEY command IDs and individual registration bits.
+const VIDEO: i32 = 1;
+const AUDIO: i32 = 2;
+
+fn register_keys(
+    video: u8,
+    audio: Option<u8>,
+    mut register: impl FnMut(i32, u8) -> Result<(), Native>,
+) -> (i32, Option<Error>) {
+    let mut keys = 0;
+    let mut failure = None;
+    for (id, key) in [(VIDEO, Some(video)), (AUDIO, audio)] {
+        if let Some(n) = key {
+            match register(id, n) {
+                Ok(()) => keys |= id,
+                Err(e) if failure.is_none() => failure = Some(Error::Shortcut(n, e)),
+                Err(_) => {}
+            }
+        }
+    }
+    (keys, failure)
+}
+
 pub(crate) struct Controls {
     instance: HINSTANCE,
     window: Option<HWND>,
@@ -57,7 +80,6 @@ impl Controls {
         Self::listen(Some(video), audio)
     }
 
-    #[cfg(test)]
     pub(crate) fn notifications_only() -> Result<Self, Error> {
         Self::listen(None, None)
     }
@@ -103,22 +125,55 @@ impl Controls {
             owner.window = Some(window);
             WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)?;
             owner.subscribed = true;
-            for n in [video, audio].into_iter().flatten() {
-                RegisterHotKey(
-                    owner.window,
-                    owner.keys + 1,
-                    MOD_NOREPEAT,
-                    u32::from(VK_F1.0) + u32::from(n) - 1,
-                )
-                .map_err(|e| Error::Shortcut(n, e))?;
-                owner.keys += 1;
+            if let Some(video) = video {
+                owner.bind(video, audio)?;
             }
             Ok(owner)
         }
     }
 
+    pub(crate) fn bind(&mut self, video: u8, audio: Option<u8>) -> Result<(), Error> {
+        if self.keys != 0
+            || ![Some(video), audio]
+                .into_iter()
+                .flatten()
+                .all(|n| (1..=11).contains(&n))
+        {
+            return Err(Error::Usage);
+        }
+        // SAFETY: this owner thread holds the live notification HWND.
+        // Each successful registration is retained until its matching Drop.
+        let (keys, failure) = register_keys(video, audio, |id, n| unsafe {
+            RegisterHotKey(
+                self.window,
+                id,
+                MOD_NOREPEAT,
+                u32::from(VK_F1.0) + u32::from(n) - 1,
+            )
+        });
+        self.keys = keys;
+        failure.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn shortcuts_enabled(&self) -> bool {
         self.keys != 0
+    }
+
+    pub(crate) fn discard_hotkeys(&self) {
+        let mut msg = MSG::default();
+        for n in 0..=16 {
+            // SAFETY: only the notification window's queued shortcuts are
+            // removed. WM_QUIT bypasses the filter and must still stop capture.
+            if !unsafe { PeekMessageW(&mut msg, self.window, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }
+                .as_bool()
+            {
+                return;
+            }
+            if msg.message == WM_QUIT || n == 16 {
+                STOP.store(true, Ordering::Release);
+                return;
+            }
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -167,8 +222,8 @@ impl Controls {
                     #[cfg(test)]
                     self.message_time.set(msg.time);
                     return match msg.wParam.0 {
-                        1 if self.shortcuts_enabled() => Some(Event::Video),
-                        2 if self.keys == 2 => Some(Event::Audio),
+                        1 if self.keys & VIDEO != 0 => Some(Event::Video),
+                        2 if self.keys & AUDIO != 0 => Some(Event::Audio),
                         _ => None,
                     };
                 }
@@ -214,8 +269,10 @@ impl Drop for Controls {
         // callback holds Rust state. The class must outlive its window.
         unsafe {
             if let Some(hwnd) = self.window {
-                for id in 1..=self.keys {
-                    let _ = UnregisterHotKey(Some(hwnd), id);
+                for id in [VIDEO, AUDIO] {
+                    if self.keys & id != 0 {
+                        let _ = UnregisterHotKey(Some(hwnd), id);
+                    }
                 }
                 if self.subscribed {
                     let _ = WTSUnRegisterSessionNotification(hwnd);
@@ -230,6 +287,23 @@ impl Drop for Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conflict_preserves_the_other_command_id() {
+        for failed in [VIDEO, AUDIO] {
+            let mut attempts = Vec::new();
+            let (keys, failure) = register_keys(8, Some(9), |id, n| {
+                attempts.push((id, n));
+                if id == failed {
+                    Err(Native::empty())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(attempts, [(VIDEO, 8), (AUDIO, 9)]);
+            assert_eq!(keys, (VIDEO | AUDIO) & !failed);
+            assert!(matches!(failure, Some(Error::Shortcut(n,_)) if i32::from(n)==failed+7));
+        }
+    }
     #[test]
     fn lock_sleep_and_disconnect_outrank_saves() {
         for id in [
@@ -263,6 +337,10 @@ mod tests {
             Err(Error::Shortcut(8, _))
         ));
         let c = Controls::open(8, Some(9))?;
+        c.press(true)?;
+        c.press(false)?;
+        c.discard_hotkeys();
+        assert_eq!(c.poll(), None);
         c.press(false)?;
         c.press(true)?;
         assert_eq!(c.poll(), Some(Event::Video));

@@ -26,7 +26,8 @@ const KEY: Key = Key::new(1, 1); // A launch owns one selection and never reatta
 const MIB: usize = 1024 * 1024;
 // Withhold the maximum input AU, a possible prefixed AU, AVCC staging,
 // codec configuration and transient AAC, in addition to the worker's reserve.
-const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
+pub(crate) const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
+pub(crate) mod desktop;
 
 struct Options {
     enabled: [bool; 3],
@@ -161,6 +162,9 @@ fn admit(
     duration: i64,
     bytes: &[u8],
 ) -> Result<(), Error> {
+    if stop::cancelled() {
+        return Err(Error::Cancelled);
+    }
     match session.replay.push(Sample::new(
         KEY,
         track,
@@ -201,6 +205,8 @@ impl Video {
 }
 
 struct Session<'a> {
+    desktop: Option<&'a desktop::Bridge>,
+    next_update: Duration,
     options: &'a Options,
     controls: Controls,
     replay: Replay,
@@ -237,6 +243,8 @@ impl<'a> Session<'a> {
             options.policy,
         )?;
         Ok(Self {
+            desktop: None,
+            next_update: Duration::ZERO,
             options,
             controls,
             replay,
@@ -259,6 +267,7 @@ impl<'a> Session<'a> {
 
     fn notify(&mut self, complete: bool) -> Result<(), Error> {
         let mut file = None;
+        let mut failure = None;
         if let Some(worker) = &self.worker {
             if !complete && !worker.is_finished() {
                 return Ok(());
@@ -271,11 +280,30 @@ impl<'a> Session<'a> {
                 .map_err(|_| Error::Writer)?;
             match result {
                 Ok(name) => file = Some(name),
-                Err(e) => eprintln!("Save failed. {e}"),
+                Err(e) => {
+                    eprintln!("Save failed. {e}");
+                    failure = Some(e);
+                }
             }
         }
         if let Some(receipt) = self.replay.take_receipt() {
             self.pending = None;
+            self.next_update = Duration::ZERO;
+            if let Some(ui) = self.desktop {
+                ui.notice(match (&file, receipt.range(), failure) {
+                    (Some(name), Some(range), _) => {
+                        let track = match receipt.kind() {
+                            Save::Video => "video",
+                            Save::Audio(Source::Game) => "game audio",
+                            Save::Audio(Source::Microphone) => "microphone",
+                            Save::Audio(Source::Discord) => "Discord audio",
+                        };
+                        format!("Saved {name} · {track} · {:.3} s", seconds(range.ticks()))
+                    }
+                    (_, _, Some(error)) => format!("Save failed. {error}"),
+                    _ => format!("No file saved ({:?})", receipt.outcome()),
+                });
+            }
             if let (Some(name), Some(range)) = (file, receipt.range()) {
                 println!(
                     "Saved {name} ({:.3} s, {:?}).",
@@ -283,7 +311,9 @@ impl<'a> Session<'a> {
                     receipt.kind()
                 );
                 #[cfg(test)]
-                self.saved.push(name);
+                if self.saved.len() < 128 {
+                    self.saved.push(name);
+                }
             } else {
                 eprintln!(
                     "Request {} ended {:?}. No file saved.",
@@ -326,7 +356,14 @@ impl<'a> Session<'a> {
         if self.replay.state() == State::Idle {
             return Ok(false);
         }
-        if let Some(event) = self.controls.poll() {
+        let event = if self.desktop.is_some() && self.controls.stopped() {
+            Some(Event::Stop)
+        } else {
+            self.desktop
+                .and_then(desktop::Bridge::take)
+                .or_else(|| self.controls.poll())
+        };
+        if let Some(event) = event {
             if event == Event::Stop {
                 self.replay.pause();
                 return Ok(false);
@@ -344,9 +381,14 @@ impl<'a> Session<'a> {
             match request {
                 Ok(id) => {
                     self.pending = Some(h);
+                    if let Some(ui) = self.desktop {
+                        ui.saving(event == Event::Audio);
+                    }
                     println!("Saving {event:?} (request {id}).");
                     #[cfg(test)]
-                    if let Some(start) = self.posted.take() {
+                    if self.acknowledged.len() >= 128 {
+                        self.posted.set(None);
+                    } else if let Some(start) = self.posted.take() {
                         self.acknowledged.push(start.elapsed());
                     } else {
                         // SAFETY: MSG.time and this zero-argument tick counter
@@ -364,6 +406,10 @@ impl<'a> Session<'a> {
                         self.busy += 1;
                     }
                     eprintln!("{event:?} unavailable. {e}");
+                    if let Some(ui) = self.desktop {
+                        ui.notice(format!("{event:?} unavailable. {e}"));
+                        self.next_update = Duration::ZERO;
+                    }
                 }
             }
         }
@@ -373,6 +419,14 @@ impl<'a> Session<'a> {
         }
         self.seal()?;
         let now = self.start.elapsed();
+        if let Some(ui) = self.desktop
+            && now >= self.next_update
+            && self.worker.is_none()
+            && self.pending.is_none()
+        {
+            ui.refresh(self, now, still)?;
+            self.next_update = now + Duration::from_millis(200);
+        }
         if now.saturating_sub(self.last_status) >= Duration::from_secs(1) {
             self.last_status = now;
             if self.drops > 0 {
@@ -423,7 +477,9 @@ impl<'a> Session<'a> {
         if self.controls.stopped() {
             return Err(Error::Cancelled);
         }
-        if self.controls.shortcuts_enabled() {
+        if self.desktop.is_some() {
+            println!("Capture active. Save using the desktop controls.");
+        } else if self.controls.shortcuts_enabled() {
             println!(
                 "Capture active. F{} saves video. Ctrl+C stops and clears history.",
                 opts.video_key
@@ -519,6 +575,9 @@ impl<'a> Session<'a> {
                 still,
             )
         }; // release input clients, AAC transforms, partial blocks and cached pixels
+        if let Some(ui) = self.desktop {
+            ui.end_live();
+        }
         println!("Capture off.");
         if self.controls.stopped() || matches!(result, Err(Error::Cancelled)) {
             return clear_after_stop(&mut self.replay, result);
@@ -547,7 +606,11 @@ impl<'a> Session<'a> {
                 Exit::Discard
             };
             self.replay.exit(KEY, exit, last_live)?;
+            self.next_update = Duration::ZERO;
             if let State::Frozen { .. } = self.replay.state() {
+                // A key pressed before loss or during classification belongs
+                // to the old live interval. Never replay it against Frozen.
+                self.controls.discard_hotkeys();
                 println!("Game crash confirmed. Frozen history only. Ctrl+C discards.");
                 while self.service(false)? {
                     #[cfg(test)]
