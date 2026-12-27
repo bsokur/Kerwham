@@ -9,6 +9,8 @@ mod avc;
 mod capture;
 mod encoder;
 mod gpu;
+#[cfg(test)]
+mod hardware;
 mod mux;
 mod output;
 mod picker;

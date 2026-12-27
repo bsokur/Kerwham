@@ -111,3 +111,44 @@ fn consume(dir: PathBuf, rx: Receiver<Message>) -> Result<Temp, Error> {
     mux::verify(temp.reopen()?, count)?;
     Ok(temp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lost_window_aborts_before_publication() -> Result<(), Error> {
+        let dir = std::env::temp_dir().join(format!("kerwham-loss-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = run(dir.clone(), |input| {
+            input.push(Packet {
+                pts: 0,
+                bytes: vec![0, 0, 1, 101, 1],
+            })?;
+            Err(crate::picker::Error::SourceLost.into())
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Source(crate::picker::Error::SourceLost))
+        ));
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn saturated_writer_rejects_without_waiting() -> Result<(), Error> {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let input = Input(tx);
+        input.push(Packet {
+            pts: 0,
+            bytes: vec![1],
+        })?;
+        assert!(matches!(
+            input.push(Packet {
+                pts: 100,
+                bytes: vec![2]
+            }),
+            Err(Error::Backlog)
+        ));
+        Ok(())
+    }
+}
