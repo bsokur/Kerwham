@@ -3,6 +3,8 @@
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
+#[cfg(test)]
+mod aac;
 #[cfg(feature = "allocation-trace")]
 mod allocations;
 mod avc;
