@@ -1,0 +1,234 @@
+//! Per-input clock and AAC state. No packet, endpoint or partial block is
+//! retained across a privacy stop. All native calls run on the capture MTA.
+use crate::{Error, aac, wasapi::Input};
+use kerwham::{SECOND, Source};
+const RATE: i64 = 48_000;
+const BLOCK: i64 = 1024;
+
+fn validate_age(time: i64, now: i64) -> Result<(), Error> {
+    // Permit a 10 ms scheduling lead and at most the 250 ms scratch horizon.
+    if !(-SECOND / 100..=SECOND / 4).contains(&now.saturating_sub(time)) {
+        return Err(Error::Clock);
+    }
+    Ok(())
+}
+
+fn ticks(frames: i64) -> Result<i64, Error> {
+    i64::try_from(i128::from(frames) * i128::from(SECOND) / i128::from(RATE))
+        .map_err(|_| Error::Clock)
+}
+
+#[derive(Default)]
+struct Clock {
+    origin: Option<i64>,
+    previous: Option<i64>,
+    frames: i64,
+}
+impl Clock {
+    fn align(&mut self, time: i64, frames: usize) -> Result<(i64, usize), Error> {
+        if time <= 0
+            || self.previous.is_some_and(|prev| time <= prev)
+            || !(1..=12_000).contains(&frames)
+        {
+            return Err(Error::Clock);
+        }
+        let origin = *self.origin.get_or_insert(time);
+        let delta = (time - origin) - ticks(self.frames)?;
+        // Beyond 40 ms the source cannot be vouched for. Never pad missing
+        // packets. Ignore sub-millisecond jitter. Slew at most a frame per
+        // ordinary 10 ms packet using both channels on the same timeline.
+        if delta.abs() > SECOND / 25 {
+            return Err(Error::Clock);
+        }
+        let output = if frames >= 3 && delta.abs() > SECOND / 1000 {
+            frames
+                .checked_add_signed(delta.signum() as isize)
+                .ok_or(Error::Clock)?
+        } else {
+            frames
+        };
+        self.previous = Some(time);
+        self.frames = self.frames.checked_add(output as i64).ok_or(Error::Clock)?;
+        Ok((origin, output))
+    }
+}
+
+fn interpolate(pcm: &[[i16; 2]], index: usize, count: usize) -> [i16; 2] {
+    if pcm.len() == count {
+        return pcm[index];
+    }
+    // Both counts are <= 12,001, and endpoints map exactly to endpoints.
+    let numerator = index * (pcm.len() - 1);
+    let base = numerator / (count - 1);
+    let next = (base + 1).min(pcm.len() - 1);
+    let w = (numerator % (count - 1)) as i32;
+    let d = (count - 1) as i32;
+    std::array::from_fn(|ch| {
+        ((i32::from(pcm[base][ch]) * (d - w) + i32::from(pcm[next][ch]) * w) / d) as i16
+    })
+}
+
+pub(crate) struct Stream {
+    source: Source,
+    input: Input,
+    encoder: aac::Encoder,
+    clock: Clock,
+    block: [i16; 2048],
+    used: usize,
+    started: i64,
+}
+
+impl Stream {
+    pub(crate) fn open(source: Source, input: Input) -> Result<Self, Error> {
+        Ok(Self {
+            source,
+            input,
+            encoder: aac::Encoder::new()?,
+            clock: Clock::default(),
+            block: [0; 2048],
+            used: 0,
+            started: 0,
+        })
+    }
+
+    pub(crate) fn start(&mut self) -> Result<(), Error> {
+        self.input.start()?;
+        self.started = crate::qpc()?;
+        Ok(())
+    }
+
+    pub(crate) fn pump(
+        &mut self,
+        scratch: &mut [i16],
+        mut emit: impl FnMut(Source, i64, i64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for _ in 0..8 {
+            if crate::stop::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let Some((time, frames)) = self.input.poll(scratch)? else {
+                let last = self.clock.previous.unwrap_or(self.started);
+                if crate::qpc()?.saturating_sub(last) > SECOND / 2 {
+                    return Err(Error::Clock);
+                }
+                break;
+            };
+            validate_age(time, crate::qpc()?)?;
+            let (origin, count) = self.clock.align(time, frames)?;
+            let pcm = &scratch.as_chunks::<2>().0[..frames];
+            for n in 0..count {
+                self.block[self.used..self.used + 2].copy_from_slice(&interpolate(pcm, n, count));
+                self.used += 2;
+                if self.used == self.block.len() {
+                    let mut result = Ok(());
+                    self.encoder.push(&self.block, |index, unit| {
+                        if result.is_err() {
+                            return;
+                        }
+                        result = (|| {
+                            let frame = i64::from(index) * BLOCK;
+                            let pts = ticks(frame)?;
+                            let duration = ticks(frame + BLOCK)? - pts;
+                            emit(
+                                self.source,
+                                origin.checked_add(pts).ok_or(Error::Clock)?,
+                                duration,
+                                &unit,
+                            )
+                        })();
+                    })?;
+                    result?;
+                    self.used = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gradual_drift_is_bounded_and_clock_jumps_stop_intake() -> Result<(), Error> {
+        for drift in [-20, 20] {
+            let mut clock = Clock::default();
+            for n in 0..180_000 {
+                let t = SECOND + n * (100_000 + drift);
+                let (_, count) = clock.align(t, 480)?;
+                assert!((479..=481).contains(&count));
+                assert!((ticks(clock.frames)? - t + SECOND - 100_000).abs() < 11_000);
+            }
+            assert!(clock.align(SECOND, 480).is_err());
+            assert!(clock.align(2000 * SECOND, 480).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn absolute_offsets_and_small_packets() -> Result<(), Error> {
+        assert!(validate_age(40 * SECOND, 10 * SECOND).is_err());
+        assert!(validate_age(9 * SECOND, 10 * SECOND).is_err());
+        let mut clock = Clock::default();
+        for n in 0..100_000 {
+            let time = SECOND + n * 25_005;
+            clock.align(time, 120)?;
+            assert!((ticks(clock.frames)? - time + SECOND - 25_000).abs() < 11_000);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resampling_preserves_channel_order_and_endpoints() {
+        let data = [[i16::MIN, i16::MAX], [0, 0], [i16::MAX, i16::MIN]];
+        assert_eq!(interpolate(&data, 0, 4), data[0]);
+        assert_eq!(interpolate(&data, 3, 4), data[2]);
+        assert_eq!(interpolate(&data, 1, 5), [-16384, 16383]);
+    }
+
+    #[test]
+    #[ignore = "requires fresh explicit consent for both the default microphone and desktop Discord"]
+    fn private_inputs_in_memory_only() -> Result<(), Error> {
+        use crate::{identity::Process, wasapi};
+        use std::{
+            env,
+            ffi::OsString,
+            thread,
+            time::{Duration, Instant},
+        };
+        if env::var_os("KERWHAM_M2_INPUT_TEST") != Some(OsString::from("allow-mic-and-discord")) {
+            println!("Skipped private input check. No opt-in.");
+            return Ok(());
+        }
+        let _mta = crate::initialize()?;
+        let id = wasapi::default_microphone()?;
+        assert!(wasapi::microphones()?.iter().any(|(item, _)| *item == id));
+        let discord = Process::discord(std::process::id())?;
+        let mut units = [0; 3];
+        let mut scratch = vec![0i16; 24_000];
+        println!("Short local microphone and desktop Discord check active.");
+        let mut streams = [
+            Stream::open(Source::Discord, Input::process(discord.pid())?)?,
+            Stream::open(Source::Microphone, Input::microphone(&id)?)?,
+        ];
+        for stream in &mut streams {
+            stream.start()?;
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if discord.exited()? {
+                return Err(Error::Identity);
+            }
+            for s in &mut streams {
+                s.pump(&mut scratch, |source, _, _, _| {
+                    units[source as usize] += 1;
+                    Ok(())
+                })?;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(streams);
+        println!("Inputs stopped. AAC units by slot {units:?}.");
+        assert!(units[0] == 0 && units[1] >= 110 && units[2] >= 110);
+        Ok(())
+    }
+}

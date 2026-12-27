@@ -8,9 +8,15 @@ mod aac;
 mod allocations;
 mod avc;
 mod capture;
+#[cfg(test)]
+mod controls;
 mod encoder;
 mod gpu;
 mod hardware;
+#[cfg(test)]
+mod identity;
+#[cfg(test)]
+mod live_audio;
 mod m0b;
 mod mux;
 mod output;
@@ -19,6 +25,8 @@ mod picker;
 mod replay_writer;
 mod stop;
 mod timing;
+#[cfg(test)]
+mod wasapi;
 mod writer;
 
 use std::{fmt, process::ExitCode};
@@ -30,6 +38,12 @@ use windows::{
 #[derive(Debug)]
 enum Error {
     Usage,
+    #[cfg(test)]
+    Shortcut(u8, Native),
+    #[cfg(test)]
+    Identity,
+    #[cfg(test)]
+    Input(wasapi::Error),
     Aac(aac::Error),
     NoAudio,
     Cancelled,
@@ -47,6 +61,12 @@ enum Error {
     Encoder(encoder::Error),
     Windows(Native),
     Io(std::io::Error),
+}
+#[cfg(test)]
+impl From<wasapi::Error> for Error {
+    fn from(e: wasapi::Error) -> Self {
+        Self::Input(e)
+    }
 }
 impl From<aac::Error> for Error {
     fn from(e: aac::Error) -> Self {
@@ -85,6 +105,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Windows(e) | Self::Move(e) => Some(e),
+            #[cfg(test)]
+            Self::Shortcut(_, e) => Some(e),
+            #[cfg(test)]
+            Self::Input(e) => Some(e),
             Self::Mux(e) => Some(e),
             Self::Aac(e) => Some(e),
             Self::Encoder(e) => Some(e),
@@ -97,6 +121,12 @@ impl std::error::Error for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(test)]
+            Self::Input(e) => e.fmt(f),
+            #[cfg(test)]
+            Self::Shortcut(key, _) => write!(f, "F{key} unavailable. Choose another shortcut"),
+            #[cfg(test)]
+            Self::Identity => f.write_str("Process identity, signature or audio tree unavailable"),
             Self::Usage => f.write_str(
                 "Use no arguments for M0, --m0b for the offline suite or --m0b-audio for M4A only",
             ),
@@ -148,16 +178,48 @@ impl Drop for Apartment {
     }
 }
 
-fn run() -> Result<(), Error> {
+#[cfg(test)]
+fn qpc() -> Result<i64, Error> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let frequency = match FREQUENCY.get() {
+        Some(&value) => value,
+        None => {
+            let mut raw = 0;
+            // SAFETY: synchronous initialization of a stack integer.
+            unsafe {
+                QueryPerformanceFrequency(&mut raw)?;
+            }
+            let frequency = u64::try_from(raw).map_err(|_| Error::Clock)?;
+            *FREQUENCY.get_or_init(|| frequency)
+        }
+    };
+    let mut count = 0;
+    // SAFETY: QueryPerformanceCounter only writes to the live output slot.
+    unsafe {
+        QueryPerformanceCounter(&mut count)?;
+    }
+    Ok(kerwham::Time::from_counter(count, frequency)
+        .map_err(|_| Error::Clock)?
+        .0)
+}
+
+fn initialize() -> Result<Apartment, Error> {
     // SAFETY: initialize the dedicated owner before any WinRT calls. Guard stays on main.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-    let _mta = Apartment;
-    println!("Kerwham M0. Capture is off. Choose one non-sensitive moving SDR window or cancel.");
-    let source = std::thread::Builder::new()
+    Ok(Apartment)
+}
+fn choose() -> Result<picker::Source, Error> {
+    std::thread::Builder::new()
         .spawn(|| picker::pick(stop::cancelled))?
         .join()
         .map_err(|_| Error::PickerWorker)??
-        .ok_or(Error::Cancelled)?;
+        .ok_or(Error::Cancelled)
+}
+fn run() -> Result<(), Error> {
+    let _mta = initialize()?;
+    println!("Kerwham M0. Capture is off. Choose one non-sensitive moving SDR window or cancel.");
+    let source = choose()?;
     writer::run(std::env::current_dir()?, |input| {
         capture::record(&source, input)
     })
