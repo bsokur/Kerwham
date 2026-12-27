@@ -1,5 +1,10 @@
-//! Hardware-only smoke test. Generated pixels, no WGC. Only the test directory receives media.
-use crate::{Error, capture, encoder::Encoder, gpu::Converter, timing::SECOND};
+//! Hardware-only video fixture. Upload only synthetic pixels, never read back a capture surface.
+use crate::{
+    Error, capture,
+    encoder::{Encoder, Packet},
+    gpu::Converter,
+    timing::SECOND,
+};
 use std::time::{Duration, Instant};
 use windows::{
     Graphics::SizeInt32,
@@ -13,21 +18,12 @@ use windows::{
 #[test]
 #[ignore = "requires a D3D11 video processor and hardware H.264 on one adapter"]
 fn synthetic_video_drains_and_cancels() -> Result<(), Error> {
-    let device = capture::device()?;
-    let dxgi = device.cast::<IDXGIDevice>()?;
-    // SAFETY: Same device for upload, conversion and encoding. The owning
-    // thread keeps the device alive across all test sessions.
-    let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
     let dir = std::env::temp_dir().join(format!("kerwham-hardware-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let clip = dir.join("Kerwham-M0.mp4");
     for cancel in [Some(0), Some(3), Some(16), None] {
         let result = crate::writer::run(dir.clone(), |input| {
-            let mut encoder = Encoder::new(&device, luid)?;
-            let result = generate(&device, &mut encoder, cancel, input);
-            let close = encoder.close();
-            close?;
-            result
+            synthetic(cancel, |packet| input.push(packet))
         });
         if cancel.is_some() {
             assert!(matches!(result, Err(Error::Cancelled)));
@@ -43,11 +39,48 @@ fn synthetic_video_drains_and_cancels() -> Result<(), Error> {
     Ok(())
 }
 
+/// Produce one bounded session in presentation order. No device or texture
+/// escapes the encoder owner. The sink receives only owned Annex B packets.
+pub(crate) fn synthetic(
+    cancel: Option<i64>,
+    sink: impl FnMut(Packet) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let device = capture::device()?;
+    let dxgi = device.cast::<IDXGIDevice>()?;
+    // SAFETY: Same device for upload, conversion and encoding. The owning
+    // thread keeps the device alive across all test sessions.
+    let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
+    let mut encoder = Encoder::new(&device, luid)?;
+    let result = generate(&device, &mut encoder, cancel, sink);
+    let closed = encoder.close().map_err(Error::from);
+    if result.is_err() && closed.is_err() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Synthetic encoder cleanup failed");
+    }
+    result.and(closed)
+}
+
+fn draw(pixels: &mut [u32], frame: i64) {
+    // One moving tile and a separate 100 ms sync flash every five seconds.
+    let x = ((frame * 7) % (1920 - 160)) as usize;
+    let y = 240 + ((frame * 3) % 660) as usize;
+    pixels.fill(0xff182030);
+    let (rows, _) = pixels.as_chunks_mut::<1920>();
+    for row in rows.iter_mut().skip(y).take(160) {
+        row[x..x + 160].fill(0xff40c090);
+    }
+    if (60..66).contains(&(frame % 300)) {
+        for row in rows.iter_mut().take(128) {
+            row[..128].fill(0xffffffff);
+        }
+    }
+}
+
 fn generate(
     device: &ID3D11Device,
     encoder: &mut Encoder,
     cancel: Option<i64>,
-    writer: &crate::writer::Input,
+    mut sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
     const TOTAL: i64 = 1800;
     let mut converter = Converter::new(
@@ -83,34 +116,36 @@ fn generate(
     let (mut last_idr, mut peak_bytes) = (0i64, 0usize);
     let start = Instant::now();
     while !encoder.drained() {
-        if cancel == Some(submitted) {
+        if crate::stop::cancelled() || cancel == Some(submitted) {
             return Err(Error::Cancelled);
         }
         if start.elapsed() > Duration::from_secs(60) {
             return Err(Error::Clock);
         }
         while let Some(packet) = encoder.poll()? {
-            assert_eq!(packet.pts, received * SECOND / 60);
+            if received >= TOTAL || packet.pts != received * SECOND / 60 {
+                return Err(Error::Clock);
+            }
             let idr = packet
                 .bytes
                 .windows(4)
                 .any(|s| matches!(s,[0,0,1,n] if n&31==5));
-            assert!(received != 0 || idr);
-            assert!(packet.pts - last_idr <= 2 * SECOND);
+            if (received == 0 && !idr) || packet.pts - last_idr > 2 * SECOND {
+                return Err(Error::Avc);
+            }
             if idr {
                 last_idr = packet.pts;
+                #[cfg(test)]
                 println!("Synthetic IDR at frame {received}, PTS {}", packet.pts);
             }
             received += 1;
             peak_bytes = peak_bytes.max(packet.bytes.len());
-            writer.push(packet)?;
+            sink(packet)?;
         }
         if submitted < TOTAL
             && let Some(input) = encoder.acquire()?
         {
-            // A changing gray value for each generated frame.
-            let gray = u8::try_from(48 + submitted % 160).map_err(|_| Error::Size)?;
-            pixels.fill(u32::from_le_bytes([gray, gray, gray, 255]));
+            draw(&mut pixels, submitted);
             // SAFETY: The synchronous upload reads exactly the initialized
             // BGRA plane at a pitch of 1920 * 4 bytes. No CPU readback.
             unsafe {
@@ -125,9 +160,9 @@ fn generate(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(submitted, TOTAL);
-    assert_eq!(received, submitted);
-    assert!((1..=3).contains(&encoder.peak()));
+    if submitted != TOTAL || received != TOTAL || !(1..=3).contains(&encoder.peak()) {
+        return Err(Error::Clock);
+    }
     println!(
         "Synthetic frames={received} peak NV12={} largest AU={peak_bytes}",
         encoder.peak()

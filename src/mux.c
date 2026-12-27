@@ -364,6 +364,11 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
         if (!ctx[i]) goto done;
         ret = avcodec_parameters_to_context(ctx[i], par);
         if (ret < 0) goto done;
+        ctx[i]->pkt_timebase = s->time_base;
+        // Verify the entire encoded access unit. The pinned MOV demuxer can
+        // signal a final discard equal to a positive sub-packet empty edit.
+        // Check the signal below instead of silently trimming decoded PCM.
+        ctx[i]->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
         ctx[i]->err_recognition = AV_EF_EXPLODE | AV_EF_BITSTREAM | AV_EF_BUFFER;
         ret = avcodec_open2(ctx[i], codec, NULL);
         if (ret < 0) goto done;
@@ -378,6 +383,11 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
         if (seen[i] >= audio[i].units || p->pts != p->dts || p->duration != 1024
             || p->pts != audio[i].start_sample + 1024*seen[i] || p->size <= 0 || p->size > 8192
             || (p->flags & AV_PKT_FLAG_CORRUPT)) goto invalid;
+        size_t len = 0;
+        const uint8_t *skip = av_packet_get_side_data(p, AV_PKT_DATA_SKIP_SAMPLES, &len);
+        if (skip && (len != 10 || AV_RL32(skip) || !video || seen[i]+1 != audio[i].units
+            || !audio[i].start_sample || audio[i].start_sample >= 1024
+            || AV_RL32(skip+4) != audio[i].start_sample)) goto invalid;
         ret = avcodec_send_packet(ctx[i], p);
         av_packet_unref(p);
         if (ret < 0) goto done;

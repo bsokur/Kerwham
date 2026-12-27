@@ -1,5 +1,5 @@
 //! A fresh sibling on a fixed local drive. Only the owner may remove its temp.
-//! The final name is fixed for M0 so collisions are explicit failures.
+//! Only generated sibling names are accepted. Collisions are explicit failures.
 use crate::Error;
 use std::{
     fs::{self, File, OpenOptions},
@@ -109,10 +109,22 @@ impl Temp {
         Ok(file)
     }
 
-    pub(crate) fn publish(mut self, cancelled: fn() -> bool) -> Result<(), Error> {
+    pub(crate) fn publish(self, cancelled: fn() -> bool) -> Result<(), Error> {
+        self.publish_as("Kerwham-M0.mp4", cancelled)
+    }
+
+    pub(crate) fn publish_as(mut self, name: &str, cancelled: fn() -> bool) -> Result<(), Error> {
+        if !name.starts_with("Kerwham-M0")
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+            || !(name.ends_with(".mp4") || name.ends_with(".m4a"))
+        {
+            return Err(Error::Destination);
+        }
         drop(self.reopen()?);
         let from = wide(&self.path)?;
-        let to = wide(&self.path.with_file_name("Kerwham-M0.mp4"))?;
+        let to = wide(&self.path.with_file_name(name))?;
         // This SeqCst check orders cancellation against the start of the move.
         // From here its result is final, including if Ctrl+C arrives in the call.
         if cancelled() {

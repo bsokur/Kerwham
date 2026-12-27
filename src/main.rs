@@ -1,9 +1,8 @@
-//! Kerwham M0 is a Windows x64 diagnostic for one explicitly selected SDR window.
+//! Windows x64 video capture (M0) and offline multitrack proof (M0b).
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
-#[cfg(test)]
 mod aac;
 #[cfg(feature = "allocation-trace")]
 mod allocations;
@@ -11,8 +10,8 @@ mod avc;
 mod capture;
 mod encoder;
 mod gpu;
-#[cfg(test)]
 mod hardware;
+mod m0b;
 mod mux;
 mod output;
 mod picker;
@@ -28,6 +27,9 @@ use windows::{
 
 #[derive(Debug)]
 enum Error {
+    Usage,
+    Aac(aac::Error),
+    NoAudio,
     Cancelled,
     Source(picker::Error),
     PickerWorker,
@@ -43,6 +45,14 @@ enum Error {
     Encoder(encoder::Error),
     Windows(Native),
     Io(std::io::Error),
+}
+impl From<aac::Error> for Error {
+    fn from(e: aac::Error) -> Self {
+        match e {
+            aac::Error::Cancelled => Self::Cancelled,
+            other => Self::Aac(other),
+        }
+    }
 }
 impl From<encoder::Error> for Error {
     fn from(e: encoder::Error) -> Self {
@@ -74,6 +84,7 @@ impl std::error::Error for Error {
         match self {
             Self::Windows(e) | Self::Move(e) => Some(e),
             Self::Mux(e) => Some(e),
+            Self::Aac(e) => Some(e),
             Self::Encoder(e) => Some(e),
             Self::Source(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -84,6 +95,11 @@ impl std::error::Error for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Usage => f.write_str(
+                "Use no arguments for M0, --m0b for the offline suite or --m0b-audio for M4A only",
+            ),
+            Self::Aac(e) => e.fmt(f),
+            Self::NoAudio => f.write_str("Missing, disabled or incomplete AAC source"),
             Self::Destination => f.write_str("Use a regular folder on a fixed local drive"),
             Self::Move(e) => write!(
                 f,
@@ -131,7 +147,6 @@ impl Drop for Apartment {
 }
 
 fn run() -> Result<(), Error> {
-    let _console = stop::Console::install()?;
     // SAFETY: initialize the dedicated owner before any WinRT calls. Guard stays on main.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _mta = Apartment;
@@ -145,17 +160,33 @@ fn run() -> Result<(), Error> {
         capture::record(&source, input)
     })
 }
+fn dispatch() -> Result<&'static str, Error> {
+    let _console = stop::Console::install()?;
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, None) => {
+            run()?;
+            Ok("Kerwham! Saved Kerwham-M0.mp4. Verified 30 seconds of video only.")
+        }
+        (Some(mode), None) if mode == "--m0b" || mode == "--m0b-audio" => {
+            m0b::run(mode == "--m0b")?;
+            Ok("Kerwham M0b fixtures verified. Check playback and markers separately.")
+        }
+        _ => Err(Error::Usage),
+    }
+}
+
 fn main() -> ExitCode {
-    let outcome = run();
+    let outcome = dispatch();
     #[cfg(feature = "allocation-trace")]
     allocations::mark("shutdown");
     match outcome {
-        Ok(()) => {
-            println!("Kerwham! Saved Kerwham-M0.mp4. Verified 30 seconds of video only.");
+        Ok(message) => {
+            println!("{message}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("Kerwham stopped. {e}. No clip saved.");
+            eprintln!("Kerwham stopped. {e}. No file saved for the failed job.");
             ExitCode::FAILURE
         }
     }
