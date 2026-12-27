@@ -2,6 +2,8 @@
 //! Only source closure is a callback. It never enters D3D or retains a native frame.
 use crate::{
     Error,
+    encoder::Encoder,
+    gpu::Converter,
     picker::{self, Source},
     stop::{self, Gate},
     timing::{Clock, Decision},
@@ -98,19 +100,96 @@ fn surface(frame: &Frame, size: SizeInt32) -> Result<ID3D11Texture2D, Error> {
     Ok(unsafe { access.GetInterface()? })
 }
 
+struct Pipeline {
+    converter: Converter,
+    encoder: Encoder,
+    outputs: u32,
+    submitted: u32,
+    bytes: u64,
+    last_idr: Option<i64>,
+    max_gap: i64,
+}
+
+impl Pipeline {
+    fn new(device: &ID3D11Device, size: SizeInt32) -> Result<Self, Error> {
+        let converter = Converter::new(device, size)?;
+        let dxgi = device.cast::<IDXGIDevice>()?;
+        // SAFETY: the same owned D3D11 device backs WGC, video processing and the manager.
+        let luid = unsafe { dxgi.GetAdapter()?.GetDesc()? }.AdapterLuid;
+        let encoder = Encoder::new(device, luid)?;
+        Ok(Self {
+            converter,
+            encoder,
+            outputs: 0,
+            submitted: 0,
+            bytes: 0,
+            last_idr: None,
+            max_gap: 0,
+        })
+    }
+    fn poll(&mut self) -> Result<(), Error> {
+        while let Some(packet) = self.encoder.poll()? {
+            if stop::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let idr = packet
+                .bytes
+                .windows(4)
+                .any(|s| matches!(s,[0,0,1,n] if n & 31 == 5));
+            if self.last_idr.is_none() && !idr {
+                return Err(Error::Clock);
+            }
+            if idr {
+                let gap = packet.pts - self.last_idr.unwrap_or(0);
+                self.max_gap = self.max_gap.max(gap);
+                self.last_idr = Some(packet.pts);
+            }
+            self.bytes += packet.bytes.len() as u64;
+            self.outputs += 1;
+        }
+        Ok(())
+    }
+    fn drain(&mut self) -> Result<(), Error> {
+        self.encoder.begin_drain()?;
+        let start = Instant::now();
+        while !self.encoder.drained() {
+            if stop::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(Error::Clock);
+            }
+            self.poll()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let tail = crate::timing::END - self.last_idr.ok_or(Error::Clock)?;
+        println!(
+            "Submitted={} output={} bytes={} peak NV12={} max IDR gap={} ticks, tail={} ticks",
+            self.submitted,
+            self.outputs,
+            self.bytes,
+            self.encoder.peak(),
+            self.max_gap,
+            tail
+        );
+        if self.outputs != self.submitted || self.max_gap.max(tail) > 2 * crate::timing::SECOND {
+            return Err(Error::Clock);
+        }
+        Ok(())
+    }
+}
+
 fn frames(
     source: &Source,
     pool: &Direct3D11CaptureFramePool,
     gate: &Gate,
     size: SizeInt32,
-    device: &ID3D11Device,
+    pipeline: &mut Pipeline,
 ) -> Result<(), Error> {
-    let mut converter = crate::gpu::Converter::new(device, size)?;
-    let output = crate::gpu::target(device)?;
     let mut clock = Clock::default();
     let mut received = 0_u64;
     let mut paced = 0_u64;
-    let mut submitted = 0_u64;
+    let mut pressure = 0_u64;
     let mut last = Instant::now();
     let start = last;
     loop {
@@ -118,6 +197,7 @@ fn frames(
         if last.elapsed() > Duration::from_secs(2) || start.elapsed() > Duration::from_secs(35) {
             return Err(Error::Clock);
         }
+        pipeline.poll()?;
         let frame = match pool.TryGetNextFrame() {
             Ok(f) => Frame(f),
             // WinRT success with a null object means the pool is empty.
@@ -130,18 +210,37 @@ fn frames(
         last = Instant::now();
         source.check()?;
         check(gate)?;
+        if frame.0.ContentSize()? != size {
+            return Err(Error::Size);
+        }
         match clock.next(frame.0.SystemRelativeTime()?.Duration)? {
             Decision::End => break,
             Decision::Pace => paced += 1,
-            Decision::Take(_pts) => {
-                let texture = surface(&frame, size)?;
-                converter.blit(&texture, &output, 0)?;
-                submitted += 1;
+            Decision::Take(pts) => {
+                if let Some(input) = pipeline.encoder.acquire()? {
+                    let texture = surface(&frame, size)?;
+                    pipeline
+                        .converter
+                        .blit(&texture, input.texture(), input.subresource())?;
+                    drop(texture);
+                    drop(frame);
+                    check(gate)?;
+                    pipeline.encoder.submit(input, pts.0)?;
+                    pipeline.submitted += 1;
+                } else {
+                    pressure += 1;
+                    if pipeline.submitted == 0 {
+                        clock = Clock::default();
+                    }
+                }
             }
         }
         received += 1;
     }
-    println!("WGC received={received} paced={paced} accepted={submitted}");
+    println!(
+        "WGC received={received} paced={paced} capacity skips={pressure} accepted={}",
+        pipeline.submitted
+    );
     check(gate)
 }
 
@@ -149,7 +248,7 @@ fn session(
     source: &Source,
     device: &IDirect3DDevice,
     size: SizeInt32,
-    d3d: &ID3D11Device,
+    pipeline: &mut Pipeline,
 ) -> Result<(), Error> {
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         device,
@@ -178,7 +277,7 @@ fn session(
                         size.Width, size.Height
                     );
                     session.StartCapture()?;
-                    frames(source, &pool, &gate, size, d3d)
+                    frames(source, &pool, &gate, size, pipeline)
                 })();
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
@@ -209,10 +308,13 @@ pub(crate) fn record(source: &Source) -> Result<(), Error> {
     );
     let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
+    let mut pipeline = Pipeline::new(&device, size)?;
     // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
     // on the MTA and closed after session and frame pool on every return path.
     let wrapped =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
-    let result = session(source, &wrapped, size, &device);
-    result.and(wrapped.Close().map_err(Error::from))
+    let result = session(source, &wrapped, size, &mut pipeline)
+        .and(wrapped.Close().map_err(Error::from))
+        .and_then(|()| pipeline.drain());
+    result.and(pipeline.encoder.close().map_err(Error::from))
 }

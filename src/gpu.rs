@@ -249,7 +249,8 @@ impl Converter {
     }
 }
 
-pub(crate) fn target(device: &ID3D11Device) -> Result<ID3D11Texture2D, Error> {
+#[cfg(test)]
+fn target(device: &ID3D11Device) -> Result<ID3D11Texture2D, Error> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: 1920,
         Height: 1080,

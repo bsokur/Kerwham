@@ -4,6 +4,7 @@
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
 mod capture;
+mod encoder;
 mod gpu;
 mod picker;
 mod stop;
@@ -23,8 +24,14 @@ enum Error {
     Clock,
     Size,
     Device,
+    Encoder(encoder::Error),
     Windows(Native),
     Io(std::io::Error),
+}
+impl From<encoder::Error> for Error {
+    fn from(e: encoder::Error) -> Self {
+        Self::Encoder(e)
+    }
 }
 impl From<Native> for Error {
     fn from(e: Native) -> Self {
@@ -45,6 +52,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Windows(e) => Some(e),
+            Self::Encoder(e) => Some(e),
             Self::Source(e) => Some(e),
             Self::Io(e) => Some(e),
             _ => None,
@@ -63,6 +71,7 @@ impl fmt::Display for Error {
             Self::Size => {
                 f.write_str("Unsupported size or resize. Keep a fixed SDR window up to 1920 × 1080")
             }
+            Self::Encoder(e) => e.fmt(f),
             Self::Device => {
                 f.write_str("D3D11 video unavailable. Check the selected display and driver")
             }
