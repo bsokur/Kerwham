@@ -3,7 +3,7 @@
 use crate::{Error, Format, Key, Packet, Range, Save, Time, Track, index::Packets};
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
     mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
 use std::time::Duration;
@@ -92,6 +92,7 @@ impl View<'_> {
 pub(crate) struct Selection {
     packets: [Packets; 4],
     covered: [bool; 4],
+    bytes: usize,
 }
 
 pub(crate) struct Pending {
@@ -118,6 +119,9 @@ impl Pending {
             && packet.pts() < self.cutoff
             && (slot == 0 || packet.end() <= self.cutoff)
         {
+            // Each selected packet appears once, so the shared pool's
+            // payload limit also bounds this sum.
+            self.selection.bytes += packet.bytes().len();
             self.selection.packets[slot].push_back(Arc::clone(packet));
         }
     }
@@ -151,6 +155,13 @@ impl Pending {
     }
 }
 
+// Share the existing cancellation allocation with a diagnostic counter.
+// Only the writer changes the count. It grants no ownership or quota.
+struct WriterState {
+    gate: AtomicU8,
+    bytes: AtomicUsize,
+}
+
 /// A non-cloneable, ordered snapshot. Move it to a single writer. Dropping it
 /// releases all unread references and reports failure unless cancelled.
 #[must_use]
@@ -160,7 +171,7 @@ pub struct Job {
     format: Arc<Format>,
     range: Range,
     packets: [Packets; 4],
-    gate: Arc<AtomicU8>,
+    writer: Arc<WriterState>,
     result: SyncSender<Outcome>,
     finished: bool,
 }
@@ -183,7 +194,12 @@ impl Job {
     }
     /// Cooperative stop signal. A blocked writer keeps its permits until release.
     pub fn cancelled(&self) -> bool {
-        self.gate.load(Ordering::SeqCst) == CANCELLED
+        self.writer.gate.load(Ordering::SeqCst) == CANCELLED
+    }
+    /// Bytes in unread packets, excluding container metadata. Before writing,
+    /// this is a lower bound on the space required for a direct MP4 or M4A mux.
+    pub fn payload_bytes(&self) -> usize {
+        self.writer.bytes.load(Ordering::Relaxed)
     }
     /// First unread presentation timestamp and remaining packet count for one
     /// selected track. Query before advancing when constructing container metadata.
@@ -198,6 +214,7 @@ impl Job {
     pub fn begin_publication(&self) -> bool {
         self.front().is_none()
             && self
+                .writer
                 .gate
                 .compare_exchange(OPEN, PUBLISHING, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
@@ -219,7 +236,9 @@ impl Job {
     pub fn advance(&mut self) {
         if let Some(view) = self.front() {
             let slot = view.track().slot();
+            let bytes = view.bytes().len();
             self.packets[slot].pop_front();
+            self.writer.bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
     /// Close the consumer. Unread packets or a previous cancellation exclude success.
@@ -232,6 +251,7 @@ impl Drop for Job {
         for q in &mut self.packets {
             q.clear();
         }
+        self.writer.bytes.store(0, Ordering::Relaxed);
         let outcome = if self.cancelled() {
             Outcome::Cancelled
         } else if self.finished {
@@ -248,7 +268,7 @@ impl Drop for Job {
 enum Phase {
     Pending(Pending),
     Writing {
-        cancel: Arc<AtomicU8>,
+        writer: Arc<WriterState>,
         result: Receiver<Outcome>,
     },
     Done(Outcome),
@@ -283,6 +303,13 @@ impl Flight {
             p.observe(packet);
         }
     }
+    pub fn pinned_bytes(&self) -> usize {
+        match &self.phase {
+            Phase::Pending(p) => p.selection.bytes,
+            Phase::Writing { writer, .. } => writer.bytes.load(Ordering::Relaxed),
+            Phase::Done(_) => 0,
+        }
+    }
     pub fn cancel_pending(&mut self, outcome: Outcome) {
         if self.pending().is_some() {
             self.phase = Phase::Done(outcome);
@@ -290,8 +317,11 @@ impl Flight {
     }
     pub fn cancel(&mut self) {
         self.cancel_pending(Outcome::Cancelled);
-        if let Phase::Writing { cancel, .. } = &self.phase {
-            let _ = cancel.compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
+        if let Phase::Writing { writer, .. } = &self.phase {
+            let _ =
+                writer
+                    .gate
+                    .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
     pub fn seal(&mut self, format: &Arc<Format>, range: Range) -> Result<Job, Error> {
@@ -300,19 +330,22 @@ impl Flight {
         };
         let packets = std::mem::take(&mut p.selection.packets);
         let (tx, rx) = mpsc::sync_channel(1);
-        let cancel = Arc::new(AtomicU8::new(OPEN));
+        let writer = Arc::new(WriterState {
+            gate: AtomicU8::new(OPEN),
+            bytes: AtomicUsize::new(p.selection.bytes),
+        });
         let job = Job {
             id: self.id,
             kind: self.kind,
             format: Arc::clone(format),
             range,
             packets,
-            gate: Arc::clone(&cancel),
+            writer: Arc::clone(&writer),
             result: tx,
             finished: false,
         };
         self.range = Some(range);
-        self.phase = Phase::Writing { cancel, result: rx };
+        self.phase = Phase::Writing { writer, result: rx };
         Ok(job)
     }
 
@@ -333,5 +366,38 @@ impl Flight {
             outcome,
             range: self.range,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Source,
+        fixture::{audio, live},
+    };
+
+    #[test]
+    fn pending_and_sealed_bytes_follow_packet_release_without_recharging() -> Result<(), Error> {
+        let mut replay = live(1)?;
+        for i in 0..3 {
+            replay.push(audio(Source::Game, i, 0))?;
+        }
+        let total = replay.usage().bytes();
+        assert_eq!(replay.pinned_bytes(), 0);
+        replay.request(Save::Audio(Source::Game), Time(640_000), Duration::ZERO)?;
+        assert_eq!(replay.pinned_bytes(), total);
+        let mut job = replay.seal(Duration::ZERO)?;
+        assert_eq!(job.payload_bytes(), total);
+        assert_eq!(replay.usage().bytes(), total);
+        job.advance();
+        assert_eq!(job.payload_bytes(), total - 1);
+        assert_eq!(replay.pinned_bytes(), total - 1);
+        replay.pause();
+        assert_eq!(replay.usage().bytes(), total - 1);
+        drop(job);
+        assert_eq!(replay.pinned_bytes(), 0);
+        assert_eq!(replay.usage().bytes(), 0);
+        Ok(())
     }
 }

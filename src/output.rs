@@ -20,7 +20,7 @@ use windows::{
     core::PCWSTR,
 };
 
-fn wide(path: &Path) -> Result<Vec<u16>, Error> {
+pub(crate) fn wide(path: &Path) -> Result<Vec<u16>, Error> {
     let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
     if value.contains(&0) {
         return Err(Error::Destination);
@@ -30,7 +30,7 @@ fn wide(path: &Path) -> Result<Vec<u16>, Error> {
 }
 
 pub(crate) fn local(dir: &Path) -> Result<(), Error> {
-    if !dir.is_absolute() {
+    if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Destination);
     }
     let Some(Component::Prefix(prefix)) = dir.components().next() else {

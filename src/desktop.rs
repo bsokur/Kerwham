@@ -57,8 +57,29 @@ const OPEN: u16 = 113;
 const APPLY: u16 = 114;
 const SETTINGS: u16 = 115;
 const QUIT: u16 = 116;
-const EDITABLE: [u16; 10] = [
-    HISTORY, GRACE, VKEY, AKEY, GAME, DISCORD, MIC, TRACK, BROWSE, APPLY,
+const RECORDING: u16 = 120;
+const STORAGE: u16 = 121;
+const LIMIT: u16 = 130;
+const CHIME: u16 = 131;
+const RESCAN: u16 = 132;
+const USAGE: u16 = 133;
+const PAGES: &[(u16, &[u16])] = &[
+    (
+        RECORDING,
+        &[
+            20, 21, 22, 23, DETAIL, ESTIMATE, HISTORY, GRACE, VKEY, AKEY, HINT, NOTE, GAME,
+            DISCORD, MIC, TRACK,
+        ],
+    ),
+    (
+        STORAGE,
+        &[
+            LIMIT, CHIME, RESCAN, USAGE, 134, 135, 136, 137, 138, 139, 140,
+        ],
+    ),
+];
+const EDITABLE: &[u16] = &[
+    LIMIT, CHIME, HISTORY, GRACE, VKEY, AKEY, GAME, DISCORD, MIC, TRACK, BROWSE, APPLY,
 ];
 const TRACKS: [&str; 3] = ["Game", "Microphone", "Discord"];
 fn scale(value: i32, dpi: i32) -> i32 {
@@ -160,6 +181,8 @@ fn on(value: bool) -> &'static str {
 }
 
 struct App {
+    page: u16,
+    scan: Option<std::thread::JoinHandle<(PathBuf, Result<u64, Error>)>>,
     worker: Option<Recorder>,
     tray: tray::Tray,
     form: Form,
@@ -171,6 +194,12 @@ struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.stop();
+        }
+        if let Some(scan) = self.scan.take() {
+            let _ = scan.join();
+        }
         // SAFETY: remove both borrowed icon slots before the tray drops
         // its HICON, then destroy the form after removing its tray entry.
         unsafe {
@@ -202,6 +231,8 @@ impl App {
         let form = Form::new()?;
         let tray = tray::Tray::new(form.hwnd, "Kerwham · Capture off")?;
         let mut app = Self {
+            page: RECORDING,
+            scan: None,
             form,
             tray,
             file,
@@ -225,6 +256,8 @@ impl App {
         }
         app.form.text(HISTORY, &app.draft.history.to_string())?;
         app.form.text(GRACE, &app.draft.grace.to_string())?;
+        app.form.text(LIMIT, &app.draft.limit_gib.to_string())?;
+        app.form.page(RECORDING)?;
         app.form.text(NOTICE, &notice)?;
         app.preferences()?;
         app.sync()?;
@@ -232,6 +265,7 @@ impl App {
     }
 
     fn read_numbers(&mut self) -> Result<(), Error> {
+        self.draft.limit_gib = self.form.number(LIMIT)?;
         self.draft.history = self.form.number(HISTORY)?;
         self.draft.grace = self
             .form
@@ -249,7 +283,7 @@ impl App {
                 format!("Memory limit   ·   about {n} s of {} s", self.draft.history)
             }
             Ok(n) => format!("Estimated replay   ·   {n} seconds"),
-            Err(_) => "Check history and recovery values.".into(),
+            Err(_) => "Check history, recovery and storage.".into(),
         };
         self.form.text(ESTIMATE, &label)
     }
@@ -264,6 +298,7 @@ impl App {
         };
         let mic = self.mic.as_ref().map_or("Off", |(_, name)| name.as_str());
         for (id, value) in [
+            (CHIME, format!("Success sound    {}", on(s.chime))),
             (VIDEO, format!("Save clip   F{}", s.video_key)),
             (AUDIO, sound),
             (VKEY, format!("Clip key    F{}", s.video_key)),
@@ -294,7 +329,7 @@ impl App {
     }
     fn sync(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
-        for id in EDITABLE {
+        for &id in EDITABLE {
             self.form.enable(id, !active)?
         }
         self.form.text(
@@ -315,10 +350,61 @@ impl App {
         }
         Ok(())
     }
+    fn scan(&mut self) -> Result<(), Error> {
+        if self.scan.is_none() {
+            let dir = self.draft.folder.clone();
+            self.form.timer(true)?;
+            self.scan = Some(
+                std::thread::Builder::new()
+                    .name("folder-usage".into())
+                    .spawn(move || {
+                        let result = crate::storage::usage(&dir);
+                        (dir, result)
+                    })?,
+            );
+            self.form.text(USAGE, "Checking folder…")?;
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> Result<(), Error> {
+        if self
+            .scan
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            let (folder, result) = self
+                .scan
+                .take()
+                .ok_or(Error::Storage)?
+                .join()
+                .map_err(|_| Error::Storage)?;
+            self.form.timer(self.worker.is_some())?;
+            if folder == self.draft.folder {
+                let text = result.map_or_else(
+                    |_| "Scan failed. Check folder access.".into(),
+                    |bytes| {
+                        format!(
+                            "Media usage    {:.3} GiB",
+                            bytes as f64 / crate::storage::GIB as f64
+                        )
+                    },
+                );
+                self.form.text(USAGE, &text)?;
+            } else if self.page == STORAGE {
+                self.scan()?;
+            }
+        }
         let Some(w) = &self.worker else { return Ok(()) };
         let done = w.finished();
         let current = w.status();
+        if current.published > self.status.published && self.draft.chime {
+            // SAFETY: play the user's asynchronous system notification. No
+            // borrowed samples, input device, file path or volume changes.
+            unsafe {
+                let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
+            }
+        }
         if current.notice != self.status.notice && !current.notice.is_empty() {
             self.form.text(NOTICE, &current.notice)?;
             // SAFETY: valid borrowed top-level handle on the window thread.
@@ -338,7 +424,7 @@ impl App {
         }
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
-            self.form.timer(false)?;
+            self.form.timer(self.scan.is_some())?;
             self.sync()?;
             result?;
             let message = if current.notice.is_empty() {
@@ -395,7 +481,7 @@ impl App {
             match Recorder::start(self.draft.clone(), mic) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
-                    self.form.timer(false)?;
+                    self.form.timer(self.scan.is_some())?;
                     return Err(error);
                 }
             }
@@ -467,6 +553,15 @@ impl App {
                 self.tick()
             }
             OPEN => folders::open(self.form.hwnd, &self.draft.folder),
+            RESCAN => self.scan(),
+            page if PAGES.iter().any(|&(id, _)| page == id) => {
+                self.form.page(page)?;
+                self.page = page;
+                if page == STORAGE {
+                    self.scan()?;
+                }
+                Ok(())
+            }
             SETTINGS => {
                 self.form.show();
                 Ok(())
@@ -479,7 +574,7 @@ impl App {
                 Ok(())
             }
             _ if self.worker.is_some() => Ok(()),
-            HISTORY | GRACE => self.estimate(),
+            HISTORY | GRACE | LIMIT => self.estimate(),
             APPLY => {
                 self.read_numbers()?;
                 self.draft.save(&self.file)?;
@@ -506,6 +601,7 @@ impl App {
                 }
             }
             GAME => self.draft.enabled[0] = !self.draft.enabled[0],
+            CHIME => self.draft.chime = !self.draft.chime,
             DISCORD => {
                 if !self.draft.enabled[2] {
                     // SAFETY: this synchronous prompt borrows static text and
@@ -557,6 +653,9 @@ impl App {
             BROWSE => {
                 if let Some(path) = folders::browse(self.form.hwnd, &self.draft.folder)? {
                     self.draft.folder = path;
+                    if self.page == STORAGE {
+                        self.scan()?;
+                    }
                 }
             }
             _ => return Ok(()),

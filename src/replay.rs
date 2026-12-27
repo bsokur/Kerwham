@@ -135,6 +135,15 @@ impl Replay {
         self.pool.usage()
     }
 
+    /// Bytes held by the pending selection or unread by its writer. These
+    /// packets are already charged to [Self::usage]. Sampled independently
+    /// as a diagnostic only, never a signal to release storage.
+    pub fn pinned_bytes(&self) -> usize {
+        self.flight
+            .as_ref()
+            .map_or(0, crate::job::Flight::pinned_bytes)
+    }
+
     /// Current number of charged packets awaiting index admission.
     pub fn queued(&self) -> usize {
         self.queue.len()

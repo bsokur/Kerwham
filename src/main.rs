@@ -26,6 +26,7 @@ mod picker;
 mod replay_writer;
 mod settings;
 mod stop;
+mod storage;
 mod timing;
 mod wasapi;
 mod writer;
@@ -55,6 +56,7 @@ enum Error {
     Size,
     Device,
     Destination,
+    Storage,
     Move(Native),
     Avc,
     Mux(mux::Error),
@@ -136,6 +138,7 @@ impl fmt::Display for Error {
             Self::Aac(e) => e.fmt(f),
             Self::NoAudio => f.write_str("Missing, disabled or incomplete AAC source"),
             Self::Destination => f.write_str("Use a regular folder on a fixed local drive"),
+            Self::Storage => f.write_str("Save blocked. Review folder usage, free space or another write in progress."),
             Self::Move(e) => write!(
                 f,
                 "Cannot publish ({:?}). Choose an empty local directory and retry",

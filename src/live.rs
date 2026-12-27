@@ -212,6 +212,7 @@ struct Session<'a> {
     replay: Replay,
     start: Instant,
     dir: PathBuf,
+    storage: Option<u64>,
     worker: Option<JoinHandle<Result<String, Error>>>,
     pending: Option<Time>,
     last_status: Duration,
@@ -250,6 +251,7 @@ impl<'a> Session<'a> {
             replay,
             start: Instant::now(),
             dir,
+            storage: None,
             worker: None,
             pending: None,
             last_status: Duration::ZERO,
@@ -292,6 +294,7 @@ impl<'a> Session<'a> {
             if let Some(ui) = self.desktop {
                 ui.notice(match (&file, receipt.range(), failure) {
                     (Some(name), Some(range), _) => {
+                        ui.published();
                         let track = match receipt.kind() {
                             Save::Video => "video",
                             Save::Audio(Source::Game) => "game audio",
@@ -340,9 +343,10 @@ impl<'a> Session<'a> {
         };
         self.pending = None;
         let dir = self.dir.clone();
+        let limit = self.storage;
         self.worker = Some(thread::Builder::new().name("replay-writer".into()).spawn(
             move || {
-                let name = replay_writer::save(&dir, &mut job)?;
+                let name = replay_writer::save_limited(&dir, &mut job, limit)?;
                 job.finish();
                 Ok(name)
             },

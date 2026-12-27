@@ -15,6 +15,7 @@ pub(crate) struct Status {
     pub(crate) video: bool,
     pub(crate) audio: bool,
     pub(crate) frozen: bool,
+    pub(crate) published: u64,
 }
 
 #[derive(Default)]
@@ -25,6 +26,11 @@ pub(super) struct Bridge {
 }
 
 impl Bridge {
+    pub(super) fn published(&self) {
+        let mut status = self.status();
+        status.published = status.published.saturating_add(1);
+    }
+
     fn status(&self) -> MutexGuard<'_, Status> {
         self.snapshot.lock().unwrap_or_else(|poison| {
             self.stop.store(true, Ordering::Release);
@@ -226,7 +232,9 @@ impl Recorder {
                         status.line = "Starting capture…".into();
                         status.source = label;
                     }
+                    let limit = settings.limit_bytes();
                     let mut session = Session::with_controls(&options, settings.folder, controls)?;
+                    session.storage = limit;
                     session.desktop = Some(&bridge);
                     // A panic retires this selection permanently. Always join
                     // a sealed writer before returning to the UI thread.

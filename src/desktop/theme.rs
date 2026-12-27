@@ -161,6 +161,7 @@ pub(super) fn paint(hwnd: HWND) -> LRESULT {
                     (412, 168, 372, 252, CARD),
                     (24, 436, 760, 66, CARD),
                 ] {
+                    let y = if y >= 168 { y + window::NAV } else { y };
                     let r = RECT {
                         left: scale(x, d),
                         top: scale(y, d),
@@ -185,7 +186,7 @@ pub(super) fn colors(dc: HDC, child: HWND, edit: bool) -> LRESULT {
         let bg = match id {
             NAME | TAG | NOTICE => BASE,
             STATUS | INPUTS | SOURCE => STRIP,
-            HISTORY | GRACE if edit => FIELD,
+            HISTORY | GRACE | LIMIT if edit => FIELD,
             _ => CARD,
         };
         let fg = match id {
@@ -204,15 +205,19 @@ pub(super) fn button(item: &DRAWITEMSTRUCT) -> LRESULT {
     let id = item.CtlID as u16;
     let dc = item.hDC;
     let mut r = item.rcItem;
-    let active = matches!(id, START | APPLY);
+    // SAFETY: the native control is borrowed for the draw. Page buttons
+    // store a boolean indicating the current section in their user data.
+    let selected = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } == 1;
+    let active = matches!(id, START | APPLY) || selected;
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
     let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-    let back = if matches!(id, START | APPLY | VIDEO | AUDIO) {
-        BASE
-    } else {
-        CARD
-    };
+    let back =
+        if matches!(id, START | APPLY | VIDEO | AUDIO) || PAGES.iter().any(|&(tab, _)| id == tab) {
+            BASE
+        } else {
+            CARD
+        };
     let fill = if disabled {
         CARD
     } else if pressed {

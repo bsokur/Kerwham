@@ -18,6 +18,8 @@ pub(crate) struct Settings {
     pub(crate) enabled: [bool; 3],
     pub(crate) chosen: Source,
     pub(crate) folder: PathBuf,
+    pub(crate) limit_gib: u16,
+    pub(crate) chime: bool,
 }
 
 impl Settings {
@@ -30,10 +32,17 @@ impl Settings {
             enabled: [true, false, false],
             chosen: Source::Game,
             folder,
+            limit_gib: 0,
+            chime: false,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.limit_gib > 999 {
+            return Err(Error::Settings(
+                "Choose a limit of 1–999 GiB or 0 for unlimited.",
+            ));
+        }
         Policy::new(self.history, self.grace).map_err(|_| {
             Error::Settings("Choose 15–300 seconds of history and 0–60 seconds of recovery.")
         })?;
@@ -71,6 +80,10 @@ impl Settings {
         u16::try_from(ticks / SECOND).map_err(|_| INVALID)
     }
 
+    pub(crate) fn limit_bytes(&self) -> Option<u64> {
+        (self.limit_gib != 0).then(|| u64::from(self.limit_gib) * crate::storage::GIB)
+    }
+
     pub(crate) fn save(&self, path: &Path) -> Result<(), Error> {
         self.validate()?;
         let choice = match self.chosen {
@@ -79,14 +92,19 @@ impl Settings {
             Source::Discord => "discord",
         };
         let text = format!(
-            "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\n",
+            "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
             self.history,
             self.grace,
             self.video_key,
             self.audio_key,
             self.enabled[0],
-            self.folder_text()?
+            self.folder_text()?,
+            self.limit_gib,
+            self.chime
         );
+        if text.len() > MAX_BYTES {
+            return Err(INVALID);
+        }
         output::replace_settings(path, text.as_bytes())
     }
 
@@ -110,7 +128,7 @@ impl Settings {
                 .and_then(|s| s.strip_prefix(prefix))
                 .ok_or(INVALID)
         };
-        let settings = Self {
+        let mut settings = Self {
             history: field("history=")?.parse().map_err(|_| INVALID)?,
             grace: field("grace=")?.parse().map_err(|_| INVALID)?,
             video_key: field("video=")?.parse().map_err(|_| INVALID)?,
@@ -123,7 +141,23 @@ impl Settings {
                 _ => return Err(INVALID),
             },
             folder: field("folder=")?.into(),
+            limit_gib: 0,
+            chime: false,
         };
+        // Original v1 files ended at the folder. Never accept a partial group.
+        if let Some(limit) = lines.next() {
+            settings.limit_gib = limit
+                .strip_prefix("limit=")
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+            settings.chime = lines
+                .next()
+                .and_then(|s| s.strip_prefix("chime="))
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+        }
         if lines.next().is_some() {
             return Err(INVALID);
         }
@@ -186,6 +220,14 @@ mod tests {
         let mut s = Settings::load(&path, dir.clone())?;
         assert_eq!(s, Settings::defaults(dir.clone()));
         s.save(&path)?;
+        assert_eq!(s.limit_bytes(), None);
+        let saved = fs::read_to_string(&path)?;
+        let legacy = saved.split_once("limit=").ok_or(INVALID)?.0;
+        fs::write(&path, legacy)?;
+        assert_eq!(Settings::load(&path, dir.clone())?, s);
+        s.chime = true;
+        s.limit_gib = 42;
+        assert_eq!(s.limit_bytes(), Some(42 * crate::storage::GIB));
         s.history = 15;
         s.grace = 60;
         s.video_key = 1;
@@ -227,6 +269,8 @@ mod tests {
         for bytes in [
             valid.replace("Kerwham/1", "Kerwham/2").into_bytes(),
             valid.replace("history=120", "history=301").into_bytes(),
+            valid.replace("limit=0", "limit=1000").into_bytes(),
+            valid.replace("chime=false\n", "").into_bytes(),
             format!("{valid}mic=true\n").into_bytes(),
             valid.trim_end().as_bytes().to_vec(),
             vec![0xff],

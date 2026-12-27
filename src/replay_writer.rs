@@ -5,6 +5,7 @@ use crate::{
     mux::{self, Audio, Mux},
     output::Temp,
     stop,
+    storage::Reservation,
 };
 use kerwham::{Job, SECOND, Save, Source, Time, Track};
 use std::{path::Path, time::SystemTime};
@@ -87,19 +88,30 @@ fn check_cancel(job: &Job) -> Result<(), Error> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn save(dir: &Path, job: &mut Job) -> Result<String, Error> {
+    save_limited(dir, job, None)
+}
+
 /// Return a generated basename only after successful no-replacement publication.
 /// The coordinator finishes the job on success and drops it on any error.
-pub(crate) fn save(dir: &Path, job: &mut Job) -> Result<String, Error> {
+pub(crate) fn save_limited(dir: &Path, job: &mut Job, limit: Option<u64>) -> Result<String, Error> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| Error::Clock)?
         .as_millis();
-    save_at(dir, job, stamp)
+    save_at(dir, job, stamp, limit)
 }
 
-fn save_at(dir: &Path, job: &mut Job, stamp: u128) -> Result<String, Error> {
+fn save_at(dir: &Path, job: &mut Job, stamp: u128, limit: Option<u64>) -> Result<String, Error> {
+    check_cancel(job)?;
+    let payload = u64::try_from(job.payload_bytes()).map_err(|_| Error::Storage)?;
+    let slot = Reservation::acquire(dir, limit, payload)?;
     let output = prepare(dir, job)?;
-    write_and_verify(output, job)?.publish_replay(stamp, job)
+    let temp = write_and_verify(output, job)?;
+    let bytes = temp.reopen()?.metadata()?.len();
+    slot.check_final(bytes)?;
+    temp.publish_replay(stamp, job)
 }
 
 struct Output {
@@ -222,7 +234,7 @@ mod tests {
         let mut job = replay.seal(now)?;
         let original = dir.join(format!("Kerwham-42-{id}-0.m4a"));
         fs::write(&original, b"existing")?;
-        let name = save_at(&dir, &mut job, 42)?;
+        let name = save_at(&dir, &mut job, 42, None)?;
         job.finish();
         assert_eq!(name, format!("Kerwham-42-{id}-1.m4a"));
         assert_eq!(
@@ -244,6 +256,53 @@ mod tests {
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         assert_eq!(fs::read(&original)?, b"existing");
         fs::remove_file(original)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn folder_limit_checks_both_payload_and_muxed_size_and_accepts_exact_fit() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-budget-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = new_replay(CONFIG, 1)?;
+        audio(&mut replay, 1, SECOND)?;
+        let kind = Save::Audio(Source::Game);
+        let now = Duration::ZERO;
+        replay.request(kind, Time(SECOND), now)?;
+        let mut job = replay.seal(now)?;
+        let payload = u64::try_from(job.payload_bytes())?;
+        let name = save(&dir, &mut job)?;
+        job.finish();
+        let file = dir.join(name);
+        let size = fs::metadata(&file)?.len();
+        assert!(size > payload);
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Drained)
+        );
+        for extra in [payload - 1, size - 1] {
+            replay.request(kind, Time(SECOND), now)?;
+            let mut job = replay.seal(now)?;
+            assert!(matches!(
+                save_limited(&dir, &mut job, Some(size + extra)),
+                Err(Error::Storage)
+            ));
+            // Reject on admission before draining or after verification as appropriate.
+            assert_eq!(job.front().is_some(), extra < payload);
+            drop(job);
+            assert_eq!(
+                replay.take_receipt().map(|r| r.outcome()),
+                Some(Outcome::Failed)
+            );
+            assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        }
+        replay.request(kind, Time(SECOND), now)?;
+        let mut job = replay.seal(now)?;
+        let second = save_limited(&dir, &mut job, Some(size * 2))?;
+        job.finish();
+        assert_eq!(crate::storage::usage(&dir)?, size * 2);
+        fs::remove_file(dir.join(second))?;
+        fs::remove_file(file)?;
         fs::remove_dir(dir)?;
         Ok(())
     }
@@ -312,7 +371,10 @@ mod tests {
         for n in 0..32u8 {
             fs::write(name(n), [n])?;
         }
-        assert!(matches!(save_at(&dir, &mut job, 37), Err(Error::Move(_))));
+        assert!(matches!(
+            save_at(&dir, &mut job, 37, None),
+            Err(Error::Move(_))
+        ));
         drop(job);
         assert_eq!(
             replay.take_receipt().map(|r| r.outcome()),

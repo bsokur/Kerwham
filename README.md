@@ -22,7 +22,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset. Automatic game capture, sign-in startup, additional presets, storage limits and the diagnostics view remain future work.
+**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset.
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
@@ -127,6 +127,8 @@ Start-Process .\target\release\kerwham.exe
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
+
+On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
 
 Edit settings while idle. Edits apply to the next selection. **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 

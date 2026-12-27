@@ -57,10 +57,17 @@ fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
     assert!(!app.file.exists());
     app.form.text(HISTORY, "300")?;
     app.form.text(GRACE, "0")?;
+    click(&mut app, STORAGE)?;
+    pump_until(&mut app, |a| a.scan.is_none())?;
+    app.form.text(LIMIT, "2")?;
+    click(&mut app, CHIME)?;
+    assert!(app.draft.chime);
+    click(&mut app, RECORDING)?;
     click(&mut app, GAME)?;
     assert_eq!(app.draft.enabled, [false; 3]);
     click(&mut app, APPLY)?;
     assert_eq!(Settings::load(&app.file, root.clone())?, app.draft);
+    assert_eq!(app.draft.limit_bytes(), Some(2 * crate::storage::GIB));
     app.tray.restore()?;
     // SAFETY: synthesize our own close plus v4 keyboard select, solely for
     // this form. No Explorer restart or global input is required.
@@ -123,6 +130,7 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
             a.status.notice.contains(ext) && a.status.video && a.status.audio
         })?;
         assert!(app.status.notice.starts_with("Saved "));
+        assert_eq!(app.status.published, if id == VIDEO { 1 } else { 2 });
     }
     click(&mut app, START)?;
     pump_until(&mut app, |a| a.worker.is_none())?;

@@ -13,7 +13,8 @@ use windows::Win32::{
 
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
-const HEIGHT: i32 = 580;
+pub(super) const NAV: i32 = 48;
+const HEIGHT: i32 = 580 + NAV;
 pub(super) const CLASS: PCWSTR = w!("Kerwham.Settings.1");
 pub(super) const COMMAND: u32 = WM_APP + 1;
 pub(super) const REOPEN: u32 = WM_APP + 2;
@@ -53,7 +54,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let id = wp.0 as u16;
                 let code = (wp.0 >> 16) as u32;
                 if lp.0 != 0
-                    && (code == BN_CLICKED || (code == EN_CHANGE && matches!(id, HISTORY | GRACE)))
+                    && (code == BN_CLICKED
+                        || (code == EN_CHANGE && matches!(id, HISTORY | GRACE | LIMIT)))
                 {
                     post(COMMAND, usize::from(id));
                 }
@@ -204,6 +206,51 @@ impl Form {
         label(STATUS, "Capture off", 44, 97, 300, 23, 2)?;
         label(SOURCE, "", 353, 99, 410, 23, 0)?;
         label(INPUTS, "", 44, 125, 716, 20, 1)?;
+        button(RECORDING, "Recording", 24, 164, 144, 36)?;
+        button(STORAGE, "Storage", 178, 164, 144, 36)?;
+        label(134, "Folder budget", 44, 185, 330, 26, 2)?;
+        label(135, "Limit in GiB (0 for unlimited)", 44, 229, 247, 22, 0)?;
+        self.child(LIMIT, "", [300, 225, 76, 28], 0, Kind::Number)?;
+        label(
+            136,
+            "Counts MP4, M4A, WAV and MP3 files.",
+            44,
+            267,
+            330,
+            22,
+            1,
+        )?;
+        label(
+            137,
+            "New saves stop at the limit. No auto-delete.",
+            44,
+            291,
+            336,
+            22,
+            1,
+        )?;
+        label(USAGE, "", 44, 330, 330, 24, 0)?;
+        button(RESCAN, "Refresh usage", 44, 367, 332, 36)?;
+        label(138, "Save confirmation", 432, 185, 330, 26, 2)?;
+        button(CHIME, "Success sound", 432, 225, 332, 36)?;
+        label(
+            139,
+            "Play a Windows sound after a verified save.",
+            432,
+            282,
+            332,
+            22,
+            1,
+        )?;
+        label(
+            140,
+            "Open the folder below to review your clips.",
+            432,
+            330,
+            332,
+            22,
+            1,
+        )?;
         label(20, "Replay", 44, 185, 320, 26, 2)?;
         label(
             DETAIL,
@@ -278,7 +325,9 @@ impl Form {
                 WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_NUMBER) as u32),
             ),
         };
-        let [x, y, w, h] = rect.map(|value| scale(value, self.dpi));
+        let [x, y, w, h] = rect;
+        let [x, y, w, h] =
+            [x, if y >= 168 { y + NAV } else { y }, w, h].map(|value| scale(value, self.dpi));
         // SAFETY: system classes copy strings. For child windows HMENU denotes
         // a numeric ID. Owned by the parent with a stable font for its lifetime.
         unsafe {
@@ -299,6 +348,25 @@ impl Form {
             self.fonts.assign(child, font);
             if matches!(kind, Kind::Number) {
                 SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn page(&self, page: u16) -> Result<(), Error> {
+        for &(id, children) in PAGES {
+            let selected = page == id;
+            let tab = self.control(id)?;
+            // SAFETY: only a scalar flag on the owner-drawn child, never a
+            // pointer. Hidden controls are excluded from tab navigation.
+            unsafe {
+                SetWindowLongPtrW(tab, GWLP_USERDATA, isize::from(selected));
+                let _ = InvalidateRect(Some(tab), None, false);
+                for &child in children {
+                    let _ = ShowWindow(
+                        self.control(child)?,
+                        if selected { SW_SHOWNA } else { SW_HIDE },
+                    );
+                }
             }
         }
         Ok(())
@@ -332,7 +400,7 @@ impl Form {
         let len = unsafe { GetWindowTextW(edit, &mut buf) };
         String::from_utf16_lossy(&buf[..len as usize])
             .parse()
-            .map_err(|_| Error::Settings("Enter whole seconds for history and crash recovery."))
+            .map_err(|_| Error::Settings("Enter whole numbers for history, recovery and storage."))
     }
     pub(super) fn show(&self) {
         // SAFETY: Only ever restore and foreground our own form.
@@ -394,7 +462,7 @@ impl Form {
                         && GetParent(msg.hwnd).ok() == Some(self.hwnd)
                     {
                         let id = GetDlgCtrlID(msg.hwnd) as u16;
-                        return Ok(Action::Command(if matches!(id, HISTORY | GRACE) {
+                        return Ok(Action::Command(if matches!(id, HISTORY | GRACE | LIMIT) {
                             APPLY
                         } else {
                             id
