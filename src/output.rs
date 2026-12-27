@@ -1,5 +1,5 @@
 //! A fresh sibling on a fixed local drive. Only the owner may remove its temp.
-//! Only generated sibling names are accepted. Collisions are explicit failures.
+//! M0 names are fixed. Replay can retry collisions with a fresh sibling name.
 use crate::Error;
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,6 +9,11 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
+};
+#[cfg(test)]
+use windows::{
+    Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+    core::HRESULT,
 };
 use windows::{
     Win32::{Foundation::HANDLE, Storage::FileSystem::*},
@@ -122,6 +127,43 @@ impl Temp {
         {
             return Err(Error::Destination);
         }
+        self.move_to(name, cancelled)
+    }
+
+    /// Serialize one publication decision with the writer's cancellation gate.
+    /// A collision can change only the suffix, never the verified input or folder.
+    #[cfg(test)]
+    pub(crate) fn publish_replay(
+        mut self,
+        stamp: u128,
+        job: &kerwham::Job,
+    ) -> Result<String, Error> {
+        let ext = match job.kind() {
+            kerwham::Save::Video => "mp4",
+            kerwham::Save::Audio(_) => "m4a",
+        };
+        for n in 0..32 {
+            let name = format!("Kerwham-{stamp}-{}-{n}.{ext}", job.id());
+            let result = self.move_to(&name, || {
+                n == 0 && (crate::stop::cancelled() || !job.begin_publication())
+            });
+            match result {
+                Ok(()) => return Ok(name),
+                Err(Error::Move(e))
+                    if n < 31
+                        && [ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS]
+                            .iter()
+                            .any(|kind| e.code() == HRESULT::from_win32(kind.0)) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Destination)
+    }
+
+    fn move_to(&mut self, name: &str, cancelled: impl FnOnce() -> bool) -> Result<(), Error> {
         drop(self.reopen()?);
         let from = wide(&self.path)?;
         let to = wide(&self.path.with_file_name(name))?;

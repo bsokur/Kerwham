@@ -1,0 +1,321 @@
+//! One synchronous worker consumes a sealed replay. No duplicate snapshot,
+//! hardware handles, interleave queue, live inputs or publication on failure.
+use crate::{
+    Error,
+    mux::{self, Audio, Mux},
+    output::Temp,
+    stop,
+};
+use kerwham::{Job, SECOND, Save, Source, Time, Track};
+use std::{path::Path, time::SystemTime};
+
+/// Withhold one maximum padded AVC access unit and one AVIO buffer from the
+/// live M2 quota. Muxing and verification are sequential on this worker.
+pub(crate) const RESERVE: usize = 4 * 1024 * 1024 + 64 + 65_536;
+const RATE: i64 = 48_000;
+const UNIT: i64 = 1_024;
+
+fn relative(time: Time, origin: Time) -> Result<i64, Error> {
+    time.0
+        .checked_sub(origin.0)
+        .filter(|t| (0..=302 * SECOND).contains(t))
+        .ok_or(Error::Clock)
+}
+
+fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
+    let origin = job.range().start();
+    let video = match job.kind() {
+        Save::Video => {
+            if job.format().size() != [1920, 1080] {
+                return Err(Error::Size);
+            }
+            let (first, count) = job.track_info(Track::Video).ok_or(Error::Avc)?;
+            if first != origin {
+                return Err(Error::Clock);
+            }
+            u32::try_from(count).map_err(|_| Error::Avc)?
+        }
+        Save::Audio(_) => 0,
+    };
+    let mut tracks = Vec::with_capacity(3);
+    for source in Source::ALL {
+        let asc = job.format().audio(source);
+        let enabled = match job.kind() {
+            Save::Video => asc.is_some(),
+            Save::Audio(chosen) => source == chosen,
+        };
+        let info = job.track_info(Track::Audio(source));
+        if enabled != info.is_some() {
+            return Err(Error::NoAudio);
+        }
+        if let Some((first, count)) = info {
+            let offset = relative(first, origin)?;
+            tracks.push(Audio {
+                source: source as u32,
+                start_sample: u32::try_from((offset * RATE + SECOND / 2) / SECOND)
+                    .map_err(|_| Error::Clock)?,
+                units: u32::try_from(count).map_err(|_| Error::NoAudio)?,
+                asc: asc.ok_or(Error::NoAudio)?,
+            });
+        }
+    }
+    Ok((video, tracks))
+}
+
+// Round the first AAC offset once, then stay on the 1,024-sample grid.
+// Independently rounding 100 ns deltas near a half-sample boundary can
+// introduce spurious 1,023 and 1,025 sample packets. Reject real drift.
+fn audio_time(header: &Audio, index: u32, pts: i64, end: i64) -> Result<(i64, i64), Error> {
+    if index >= header.units {
+        return Err(Error::NoAudio);
+    }
+    let sample = i64::from(header.start_sample) + i64::from(index) * UNIT;
+    let start = sample * SECOND / RATE;
+    let stop = (sample + UNIT) * SECOND / RATE;
+    let tolerance = (SECOND / (2 * RATE) + 2) as u64;
+    if pts.abs_diff(start) > tolerance || end.abs_diff(stop) > tolerance {
+        return Err(Error::Clock);
+    }
+    Ok((start, stop - start))
+}
+
+fn check_cancel(job: &Job) -> Result<(), Error> {
+    if job.cancelled() || stop::cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Return a generated basename only after successful no-replacement publication.
+/// The coordinator finishes the job on success and drops it on any error.
+pub(crate) fn save(dir: &Path, job: &mut Job) -> Result<String, Error> {
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| Error::Clock)?
+        .as_millis();
+    save_at(dir, job, stamp)
+}
+
+fn save_at(dir: &Path, job: &mut Job, stamp: u128) -> Result<String, Error> {
+    check_cancel(job)?;
+    let (video, tracks) = headers(job)?;
+    let avcc = if video > 0 { job.format().avcc() } else { &[] };
+    let origin = job.range().start();
+    let (temp, file) = Temp::create(dir)?;
+    let mut mux = Mux::replay(file, avcc, &tracks)?;
+    let mut sent = [0; 3];
+    while let Some(packet) = job.front() {
+        check_cancel(job)?;
+        let pts = relative(packet.pts(), origin)?;
+        let end = relative(packet.end(), origin)?;
+        match packet.track() {
+            Track::Video => mux.write(0, packet.bytes(), pts, end - pts, packet.idr())?,
+            Track::Audio(source) => {
+                let (i, header) = tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, h)| h.source == source as u32)
+                    .ok_or(Error::NoAudio)?;
+                let stream = u32::from(video > 0) + i as u32;
+                let (start, duration) = audio_time(header, sent[i], pts, end)?;
+                mux.write(stream, packet.bytes(), start, duration, true)?;
+                sent[i] += 1;
+            }
+        }
+        // av_write_frame has returned and the padded staging packet was released.
+        job.advance();
+    }
+    check_cancel(job)?;
+    mux.finish()?;
+    check_cancel(job)?;
+    let checked = mux::verify_replay(temp.reopen()?, video, &tracks, job);
+    check_cancel(job)?;
+    checked?;
+    temp.publish_replay(stamp, job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{avc::Avc, hardware};
+    use kerwham::{Format, Key, Limits, Outcome, Policy, Replay, Sample};
+    use std::{fs, time::Duration};
+
+    type Test = Result<(), Box<dyn std::error::Error>>;
+    const KEY: Key = Key::new(1, 1);
+    const CONFIG: &[u8] = &[
+        1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
+    ];
+    const ASC: [u8; 2] = [0x11, 0x90];
+    const SILENCE: &[u8] = &[0x21, 0x10, 0, 0, 0, 0x1c];
+
+    fn new_replay(avcc: &[u8], mask: u8) -> Result<Replay, kerwham::Error> {
+        let audio = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(ASC));
+        let mut replay = Replay::new(Limits::new(176 * 1024 * 1024 - RESERVE, 65_536)?);
+        replay.start(
+            Format::new(KEY, [1920, 1080], avcc, audio)?,
+            Policy::new(300, 30)?,
+        )?;
+        Ok(replay)
+    }
+
+    fn audio(replay: &mut Replay, mask: u8, end: i64) -> Test {
+        for s in Source::ALL {
+            if mask & (1 << s as u8) == 0 {
+                continue;
+            }
+            let base = [0, 900_104, 1_200_000][s as usize];
+            let tick = |i| base + i * UNIT * SECOND / RATE;
+            for i in 0..=end * RATE / (SECOND * UNIT) {
+                let at = Time(tick(i));
+                replay.push(Sample::new(
+                    KEY,
+                    Track::Audio(s),
+                    at,
+                    at,
+                    tick(i + 1) - at.0,
+                    SILENCE,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_collision_retries_and_cancellation_keeps_the_original() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-save-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = new_replay(CONFIG, 1)?;
+        audio(&mut replay, 1, SECOND)?;
+        let kind = Save::Audio(Source::Game);
+        let now = Duration::ZERO;
+        let id = replay.request(kind, Time(213_333), now)?;
+        let mut job = replay.seal(now)?;
+        let original = dir.join(format!("Kerwham-42-{id}-0.m4a"));
+        fs::write(&original, b"existing")?;
+        let name = save_at(&dir, &mut job, 42)?;
+        job.finish();
+        assert_eq!(name, format!("Kerwham-42-{id}-1.m4a"));
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Drained)
+        );
+        assert!(fs::metadata(dir.join(&name))?.len() > 0);
+        fs::remove_file(dir.join(name))?;
+
+        let id = replay.request(kind, Time(SECOND), now)?;
+        let mut job = replay.seal(now)?;
+        replay.cancel(id);
+        assert!(matches!(save(&dir, &mut job), Err(Error::Cancelled)));
+        drop(job);
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Cancelled)
+        );
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read(&original)?, b"existing");
+        fs::remove_file(original)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    fn trial(replay: &mut Replay, dir: &Path, kind: Save, end: i64) -> Test {
+        let now = Duration::ZERO;
+        let id = replay.request(kind, Time(end), now)?;
+        assert_eq!(
+            replay.request(kind, Time(end), now),
+            Err(kerwham::Error::Busy)
+        );
+        let mut job = replay.seal(now)?;
+        let range = job.range();
+        let name = save(dir, &mut job)?;
+        assert!(job.front().is_none());
+        job.finish();
+        assert_eq!(
+            replay
+                .take_receipt()
+                .map(|r| (r.id(), r.range(), r.outcome())),
+            Some((id, Some(range), Outcome::Drained))
+        );
+        assert!(replay.take_receipt().is_none());
+        assert!(fs::metadata(dir.join(&name))?.len() > 0);
+        fs::remove_file(dir.join(&name))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 on the capture adapter"]
+    fn randomized_saves_from_hardware_video() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-matrix-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut avc = Avc::default();
+        let mut frames = Vec::new();
+        hardware::synthetic(None, |packet| {
+            if frames.len() < 120 {
+                let mut bytes = Vec::new();
+                avc.convert(&packet.bytes, &mut bytes)?;
+                frames.push(bytes);
+            }
+            Ok(())
+        })?;
+        let avcc = avc.config()?;
+        let mut seed = 0x4d32_u32;
+        let mut counts = [0; 2];
+        for mask in 0..8 {
+            let mut replay = new_replay(&avcc, mask)?;
+            let tick = |i: i64| i * SECOND / 60 + (i % 2) * 13_579;
+            for (i, bytes) in frames.iter().enumerate() {
+                let i = i as i64;
+                let at = Time(tick(i));
+                replay.push(Sample::new(
+                    KEY,
+                    Track::Video,
+                    at,
+                    at,
+                    tick(i + 1) - at.0,
+                    bytes,
+                ))?;
+            }
+            audio(&mut replay, mask, 2 * SECOND)?;
+            let sources = Source::ALL
+                .into_iter()
+                .filter(|s| mask & (1 << *s as u8) != 0)
+                .collect::<Vec<_>>();
+            for _ in (mask..100).step_by(8) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let kind = if sources.is_empty() || seed & 1 == 0 {
+                    counts[0] += 1;
+                    Save::Video
+                } else {
+                    counts[1] += 1;
+                    Save::Audio(sources[(seed >> 16) as usize % sources.len()])
+                };
+                let end = SECOND / 5 + i64::from(seed) % (9 * SECOND / 5);
+                trial(&mut replay, &dir, kind, end)?;
+            }
+            replay.pause();
+            assert_eq!(replay.usage().records(), 0);
+        }
+        println!(
+            "Randomized replay saves MP4={} M4A={}",
+            counts[0], counts[1]
+        );
+
+        // A repeating, independently decodable still exercises version-1
+        // MP4 durations and the largest legal window at the tick boundary.
+        let mut long = new_replay(&avcc, 7)?;
+        let end = 302 * SECOND - 1;
+        for i in 0..151 {
+            let at = Time(i * 2 * SECOND);
+            let duration = (end - at.0).min(2 * SECOND);
+            long.push(Sample::new(KEY, Track::Video, at, at, duration, &frames[0]))?;
+        }
+        audio(&mut long, 7, end)?;
+        assert_eq!(long.range(Save::Video, Time(end))?.ticks(), end);
+        trial(&mut long, &dir, Save::Video, end)?;
+        trial(&mut long, &dir, Save::Audio(Source::Discord), end)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+}

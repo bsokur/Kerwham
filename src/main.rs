@@ -15,6 +15,8 @@ mod m0b;
 mod mux;
 mod output;
 mod picker;
+#[cfg(test)]
+mod replay_writer;
 mod stop;
 mod timing;
 mod writer;

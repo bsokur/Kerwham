@@ -35,6 +35,7 @@ unsafe extern "C" {
         size: i32,
         audio: *const Audio,
         tracks: u32,
+        replay: i32,
         out: *mut *mut c_void,
     ) -> i32;
     fn kw_write(
@@ -54,6 +55,9 @@ unsafe extern "C" {
         audio: *const Audio,
         tracks: u32,
         stage: *mut u32,
+        expected_ticks: i64,
+        job: *const c_void,
+        cancelled: Option<unsafe extern "C" fn(*const c_void) -> i32>,
     ) -> i32;
 }
 
@@ -127,6 +131,16 @@ impl Mux {
     /// Begin one synchronous file. An empty AVC configuration selects a
     /// single-track M4A. Otherwise add the AAC tracks after the AVC stream.
     pub(crate) fn new(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
+        Self::open(file, avcc, audio, false)
+    }
+
+    /// Replay uses a movie timescale exact for both 100 ns ticks and 48 kHz audio.
+    #[cfg(test)]
+    pub(crate) fn replay(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
+        Self::open(file, avcc, audio, true)
+    }
+
+    fn open(file: File, avcc: &[u8], audio: &[Audio], replay: bool) -> Result<Self, Error> {
         let size = i32::try_from(avcc.len()).map_err(|_| Error::InvalidSize)?;
         let n = track_count(audio)?;
         let mut raw = ptr::null_mut();
@@ -140,6 +154,7 @@ impl Mux {
                 size,
                 audio.as_ptr(),
                 n,
+                replay.into(),
                 &mut raw,
             )
         };
@@ -192,10 +207,39 @@ impl Mux {
 /// video count also requires AVC duration, IDRs, decode and seeks at 15 and 29 s.
 /// This runs after capture. CPU decoding checks the encoded file only.
 pub(crate) fn verify(file: File, expected_packets: u32, audio: &[Audio]) -> Result<(), Error> {
+    check_output(file, expected_packets, audio, None)
+}
+
+/// Reopen and check a variable-duration replay. The caller retains the job
+/// until all synchronous demuxing, decoding and seeks have completed.
+#[cfg(test)]
+pub(crate) fn verify_replay(
+    file: File,
+    expected_packets: u32,
+    audio: &[Audio],
+    job: &kerwham::Job,
+) -> Result<(), Error> {
+    check_output(file, expected_packets, audio, Some(job))
+}
+
+unsafe extern "C" fn cancelled(job: *const c_void) -> i32 {
+    // SAFETY: only installed alongside the matching shared Job reference
+    // for the duration of kw_verify. Both checks are non-panicking atomic loads.
+    let job = unsafe { &*job.cast::<kerwham::Job>() };
+    (crate::stop::cancelled() || job.cancelled()).into()
+}
+
+fn check_output(
+    file: File,
+    expected_packets: u32,
+    audio: &[Audio],
+    job: Option<&kerwham::Job>,
+) -> Result<(), Error> {
     let n = track_count(audio)?;
     let mut stage = 0;
     // SAFETY: this thread owns the file and stage output. The audio
-    // slice stays valid for all n records throughout this call. The verifier
+    // slice and optional job reference stay valid throughout this call.
+    // C invokes the poll synchronously, retains no pointer and
     // releases all decoder, demuxer and AVIO state before returning.
     let code = unsafe {
         kw_verify(
@@ -204,12 +248,15 @@ pub(crate) fn verify(file: File, expected_packets: u32, audio: &[Audio]) -> Resu
             audio.as_ptr(),
             n,
             &mut stage,
+            job.map_or(0, |j| j.range().ticks()),
+            job.map_or(ptr::null(), |j| ptr::from_ref(j).cast()),
+            job.map(|_| cancelled as unsafe extern "C" fn(*const c_void) -> i32),
         )
     };
     let action = match stage {
         1 => "full H.264 decode or timing",
-        2 => "15 s seek and decode",
-        3 => "29 s seek and decode",
+        2 => "middle seek and decode",
+        3 => "end seek and decode",
         4 => "AAC metadata, timing or decode",
         _ => "container metadata",
     };
