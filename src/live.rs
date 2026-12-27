@@ -444,7 +444,7 @@ impl<'a> Session<'a> {
                         return Ok(false);
                     }
                     if game.exited()? {
-                        return Err(picker::Error::SourceLost.into());
+                        return Err(picker::Error::ProcessExited.into());
                     }
                     if let Some(d) = discord
                         && d.exited()?
@@ -488,7 +488,13 @@ impl<'a> Session<'a> {
             self.replay.pause();
             return Ok(());
         }
-        if matches!(result, Err(Error::Source(picker::Error::SourceLost))) {
+        if let Err(Error::Source(
+            cause @ (picker::Error::SourceLost
+            | picker::Error::ItemClosed
+            | picker::Error::ProcessExited),
+        )) = &result
+        {
+            println!("Capture ended because {cause}.");
             let other_live = match discord {
                 Some(d) => !d.exited()?,
                 None => true,
@@ -510,7 +516,7 @@ impl<'a> Session<'a> {
                 }
                 return Ok(());
             }
-            println!("Source lost. History discarded.");
+            println!("No confirmed crash. History discarded.");
             return Ok(());
         }
         result

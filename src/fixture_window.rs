@@ -120,6 +120,18 @@ impl Window {
         Ok(source)
     }
 
+    pub(crate) fn minimize(&self) -> Result<(), Error> {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+        if !self.owns_window() {
+            return Err(picker::Error::SourceLost.into());
+        }
+        // SAFETY: only ask the verified, live synthetic child to minimize.
+        if !unsafe { ShowWindowAsync(self.handle, SW_MINIMIZE) }.as_bool() {
+            return Err(picker::Error::SourceLost.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn stop(&mut self) -> Result<(), Error> {
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;

@@ -219,3 +219,33 @@ fn frozen_media_saves_without_live_producers() -> Result<(), Error> {
     fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "minimizes an owned synthetic window during live capture"]
+fn minimized_window_is_a_privacy_stop() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let child = Window::start(true)?;
+    let source = child.source()?;
+    let opts = options("--no-game --video-key F5")?;
+    let mut session = Session::new(&opts, env::temp_dir())?;
+    let mut requested = false;
+    let result = session.record(&source, None, |s| {
+        if s.start.elapsed() > Duration::from_secs(10) {
+            return Err(Error::Clock);
+        }
+        if !requested && s.replay.state() == State::Ready {
+            child.minimize()?;
+            requested = true;
+        }
+        Ok(())
+    });
+    session.close()?;
+    assert!(requested);
+    assert!(
+        matches!(result, Err(Error::Source(picker::Error::Minimized))),
+        "{result:?}"
+    );
+    assert!(session.saved.is_empty());
+    assert_eq!(session.replay.usage().bytes(), 0);
+    Ok(())
+}

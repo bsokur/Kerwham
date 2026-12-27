@@ -37,6 +37,12 @@ pub(crate) enum Error {
     Console,
     WindowOnly(Native),
     SourceLost,
+    ItemClosed,
+    ProcessExited,
+    Hidden,
+    Minimized,
+    Cloaked,
+    Changed,
     Protected,
     Display,
     Native(Native),
@@ -61,6 +67,12 @@ impl fmt::Display for Error {
             Self::SourceLost => {
                 f.write_str("source unavailable or changed. Restore the original window and retry")
             }
+            Self::ItemClosed => f.write_str("Windows closed the capture item"),
+            Self::ProcessExited => f.write_str("the selected process exited"),
+            Self::Hidden => f.write_str("the selected window was hidden"),
+            Self::Minimized => f.write_str("the selected window was minimized"),
+            Self::Cloaked => f.write_str("Windows cloaked the selected window"),
+            Self::Changed => f.write_str("the selected window identity or display changed"),
             Self::Protected => f.write_str("protected window. Choose a non-sensitive test window"),
             Self::Display => {
                 f.write_str("select a window on one local SDR display and keep it there")
@@ -131,16 +143,18 @@ impl Identity {
         // No window or monitor ownership passes to the caller.
         unsafe {
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if thread == 0
-                || pid == 0
-                || !IsWindowVisible(hwnd).as_bool()
-                || IsIconic(hwnd).as_bool()
-            {
+            if thread == 0 || pid == 0 {
                 return Err(Error::SourceLost);
+            }
+            if IsIconic(hwnd).as_bool() {
+                return Err(Error::Minimized);
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                return Err(Error::Hidden);
             }
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4)?;
             if cloaked != 0 {
-                return Err(Error::SourceLost);
+                return Err(Error::Cloaked);
             }
             // Not every surface supports this advisory query. WGC retains
             // enforcement even when affinity is unavailable.
@@ -203,20 +217,20 @@ impl Source {
     /// Reject losing the selected window, process or display before taking
     /// any more frames. Never construct another item from a recycled HWND.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        if Identity::read(&self.item)? != self.id {
-            return Err(Error::SourceLost);
-        }
         // SAFETY: self owns the synchronizable handle and DXGI factory
         // for these nonblocking queries. No application locks are held.
         unsafe {
             match WaitForSingleObject(HANDLE(self.process.as_raw_handle()), 0) {
                 WAIT_TIMEOUT => {}
                 WAIT_FAILED => return Err(Native::from_thread().into()),
-                _ => return Err(Error::SourceLost),
+                _ => return Err(Error::ProcessExited),
             }
             if !self.factory.IsCurrent().as_bool() {
                 return Err(Error::Display);
             }
+        }
+        if Identity::read(&self.item)? != self.id {
+            return Err(Error::Changed);
         }
         Ok(())
     }

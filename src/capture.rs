@@ -78,7 +78,7 @@ pub(crate) fn check(gate: &Gate) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     if gate.lost() {
-        return Err(picker::Error::SourceLost.into());
+        return Err(picker::Error::ItemClosed.into());
     }
     Ok(())
 }
