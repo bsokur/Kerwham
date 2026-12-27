@@ -34,7 +34,6 @@ use windows::{
 #[derive(Debug)]
 pub(crate) enum Error {
     Unsupported,
-    Console,
     WindowOnly(Native),
     SourceLost,
     ItemClosed,
@@ -57,9 +56,6 @@ impl From<Native> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Console => {
-                f.write_str("Open Kerwham with conhost.exe for a visible native picker owner")
-            }
             Self::Unsupported => f.write_str("Windows Graphics Capture unavailable on this system"),
             Self::WindowOnly(_) => {
                 f.write_str("select a single window on Windows 11 with window identity support")
@@ -312,6 +308,59 @@ fn pump() -> Result<bool, Error> {
 /// Call on a dedicated fresh thread with a receiving MTA already running.
 /// Cancellation returns None. A display selection cannot open a session.
 pub(crate) fn pick(cancelled: fn() -> bool) -> Result<Option<Source>, Error> {
+    // SAFETY: only borrow our own console if it is a real visible window.
+    let console = unsafe { windows::Win32::System::Console::GetConsoleWindow() };
+    // SAFETY: the system validates the borrowed HWND, including a null handle.
+    if unsafe { IsWindowVisible(console) }.as_bool() {
+        pick_on(cancelled, Some(console))
+    } else {
+        pick_desktop(cancelled)
+    }
+}
+
+// The picker needs a visible client area on its STA. An owned host avoids
+// linking the recorder thread's lifetime to the settings window or terminal.
+struct Host(HWND);
+
+impl Host {
+    fn open() -> Result<Self, Error> {
+        use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+        // SAFETY: predefined system class, static title, no borrowed context.
+        // This STA is the sole owner. No close box can destroy it mid-pick.
+        unsafe {
+            let width = 800.min(GetSystemMetrics(SM_CXSCREEN));
+            let height = 540.min(GetSystemMetrics(SM_CYSCREEN));
+            let host = Self(CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Kerwham   ·   Choose one window"),
+                WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE,
+                (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+                (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+                width,
+                height,
+                None,
+                None,
+                None,
+                None,
+            )?);
+            let _ = SetForegroundWindow(host.0);
+            Ok(host)
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        // SAFETY: only our STA calls this, after the picker releases its owner.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+pub(crate) fn pick_desktop(cancelled: impl Fn() -> bool) -> Result<Option<Source>, Error> {
+    pick_on(cancelled, None)
+}
+
+fn pick_on(cancelled: impl Fn() -> bool, console: Option<HWND>) -> Result<Option<Source>, Error> {
     if cancelled() {
         return Ok(None);
     }
@@ -322,13 +371,14 @@ pub(crate) fn pick(cancelled: fn() -> bool) -> Result<Option<Source>, Error> {
     if !GraphicsCaptureSession::IsSupported()? {
         return Err(Error::Unsupported);
     }
-    // SAFETY: borrow our console host, never destroy it. A pseudoconsole
-    // may return a hidden proxy. The picker needs visible client area.
-    let owner = unsafe { windows::Win32::System::Console::GetConsoleWindow() };
-    // SAFETY: IsWindowVisible accepts a borrowed HWND and verifies it.
-    if owner.is_invalid() || !unsafe { IsWindowVisible(owner) }.as_bool() {
-        return Err(Error::Console);
-    }
+    let host;
+    let owner = match console {
+        Some(hwnd) => hwnd,
+        None => {
+            host = Host::open()?;
+            host.0
+        }
+    };
     let picker = GraphicsCapturePicker::new()?;
     let initialize = picker.cast::<IInitializeWithWindow>()?;
     // SAFETY: the owner is live throughout the picker operation on this STA.
@@ -363,8 +413,23 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "briefly opens an empty desktop picker owner without starting capture"]
+    fn desktop_host_lives_until_release() -> Result<(), Error> {
+        let host = Host::open()?;
+        let window = host.0;
+        // SAFETY: inspect only a host created by this test thread.
+        assert!(unsafe { IsWindowVisible(window) }.as_bool());
+        drop(host);
+        // SAFETY: IsWindow accepts a previously valid handle.
+        let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)) };
+        assert!(!alive.as_bool());
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_before_picker_needs_no_window_or_device() -> Result<(), Error> {
         assert!(pick(|| true)?.is_none());
+        assert!(pick_desktop(|| true)?.is_none());
         Ok(())
     }
 }
