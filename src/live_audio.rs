@@ -69,24 +69,26 @@ fn interpolate(pcm: &[[i16; 2]], index: usize, count: usize) -> [i16; 2] {
 }
 
 pub(crate) struct Stream {
-    source: Source,
     input: Input,
+    pipeline: Pipeline,
+    started: i64,
+}
+
+// Keep packet processing independent of the endpoint. The clock, partial
+// block and AAC transform still have exactly one owner per active input.
+struct Pipeline {
+    source: Source,
     encoder: aac::Encoder,
     clock: Clock,
     block: [i16; 2048],
     used: usize,
-    started: i64,
 }
 
 impl Stream {
     pub(crate) fn open(source: Source, input: Input) -> Result<Self, Error> {
         Ok(Self {
-            source,
             input,
-            encoder: aac::Encoder::new()?,
-            clock: Clock::default(),
-            block: [0; 2048],
-            used: 0,
+            pipeline: Pipeline::new(source)?,
             started: 0,
         })
     }
@@ -107,44 +109,72 @@ impl Stream {
                 return Err(Error::Cancelled);
             }
             let Some((time, frames)) = self.input.poll(scratch)? else {
-                let last = self.clock.previous.unwrap_or(self.started);
+                let last = self.pipeline.clock.previous.unwrap_or(self.started);
                 if crate::qpc()?.saturating_sub(last) > SECOND / 2 {
                     return Err(Error::Clock);
                 }
                 break;
             };
-            validate_age(time, crate::qpc()?)?;
-            let (origin, count) = self.clock.align(time, frames)?;
             let pcm = &scratch.as_chunks::<2>().0[..frames];
-            for n in 0..count {
-                self.block[self.used..self.used + 2].copy_from_slice(&interpolate(pcm, n, count));
-                self.used += 2;
-                if self.used == self.block.len() {
-                    let mut result = Ok(());
-                    self.encoder.push(&self.block, |index, unit| {
-                        if result.is_err() {
-                            return;
-                        }
-                        result = (|| {
-                            let frame = i64::from(index) * BLOCK;
-                            let pts = ticks(frame)?;
-                            let duration = ticks(frame + BLOCK)? - pts;
-                            emit(
-                                self.source,
-                                origin.checked_add(pts).ok_or(Error::Clock)?,
-                                duration,
-                                &unit,
-                            )
-                        })();
-                    })?;
-                    result?;
-                    self.used = 0;
-                }
+            self.pipeline.accept(time, crate::qpc()?, pcm, &mut emit)?;
+        }
+        Ok(())
+    }
+}
+
+impl Pipeline {
+    fn new(source: Source) -> Result<Self, Error> {
+        Ok(Self {
+            source,
+            encoder: aac::Encoder::new()?,
+            clock: Clock::default(),
+            block: [0; 2048],
+            used: 0,
+        })
+    }
+
+    fn accept(
+        &mut self,
+        time: i64,
+        now: i64,
+        pcm: &[[i16; 2]],
+        mut emit: impl FnMut(Source, i64, i64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        validate_age(time, now)?;
+        let (origin, count) = self.clock.align(time, pcm.len())?;
+        for n in 0..count {
+            self.block[self.used..self.used + 2].copy_from_slice(&interpolate(pcm, n, count));
+            self.used += 2;
+            if self.used == self.block.len() {
+                let mut result = Ok(());
+                self.encoder.push(&self.block, |index, unit| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        let frame = i64::from(index) * BLOCK;
+                        let pts = ticks(frame)?;
+                        let duration = ticks(frame + BLOCK)? - pts;
+                        emit(
+                            self.source,
+                            origin.checked_add(pts).ok_or(Error::Clock)?,
+                            duration,
+                            &unit,
+                        )
+                    })();
+                })?;
+                result?;
+                self.used = 0;
             }
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod isolation;
+#[cfg(test)]
+mod sync;
 
 #[cfg(test)]
 mod tests {

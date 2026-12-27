@@ -1,7 +1,8 @@
-// Independent M0b check. No FFmpeg, audio device, media sink or file writes.
+// Independent M0b and M2 check. No FFmpeg, audio device, sink or file writes.
 // From an x64 VS Developer PowerShell, in a scratch directory:
 // cl /nologo /std:c++17 /O2 /W4 /WX /EHsc "$repo\tools\m0b-reader.cpp"
 // .\m0b-reader.exe "$directory"
+// .\m0b-reader.exe "$syncDirectory" --replay   (or --replay-1800)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -10,9 +11,11 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <string>
 
@@ -50,9 +53,8 @@ static BYTE luma(IMFSample* sample) {
     return value;
 }
 
-static bool video(const path& folder, const std::wstring& name) {
+static bool video(const path& file, const std::wstring& name, bool replay) {
     std::printf("%ls NV12", name.c_str());
-    const auto file = folder / (L"Kerwham-M0b-" + name);
     ComPtr<IMFSourceReader> reader;
     check(MFCreateSourceReaderFromURL(file.c_str(), nullptr, &reader));
     constexpr DWORD stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
@@ -64,7 +66,7 @@ static bool video(const path& folder, const std::wstring& name) {
     check(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
     check(reader->SetCurrentMediaType(stream, nullptr, type.Get()));
     bool ok = true;
-    for (int second : {1, 16, 26}) {
+    for (int second : replay ? std::array{1, 6, 11} : std::array{1, 16, 26}) {
         const LONGLONG marker = second * 10000000LL;
         PROPVARIANT start{};
         start.vt = VT_I8;
@@ -195,9 +197,8 @@ static bool pulse(IMFSourceReader* reader, DWORD stream, int tone, int ms) {
     return ok;
 }
 
-static bool inspect(const path& folder, const wchar_t* name, DWORD audioCount, DWORD index,
+static bool inspect(const path& file, const wchar_t* name, DWORD audioCount, DWORD index,
                     int tone, int count, int first) {
-    const path file = folder / (std::wstring(L"Kerwham-M0b-") + name);
     std::printf("%ls expected=%dHz", name, hz[tone]);
     ComPtr<IMFSourceReader> reader;
     check(MFCreateSourceReaderFromURL(file.c_str(), nullptr, &reader));
@@ -232,37 +233,71 @@ static bool inspect(const path& folder, const wchar_t* name, DWORD audioCount, D
     return ok;
 }
 
-static bool verify(const path& folder) {
+// Each M2 save is published under a unique generated name in its own test
+// directory. Never guess which file to inspect after a stale or partial run.
+static path fixture(const path& folder, const std::wstring& name, bool replay) {
+    if (!replay) return folder / (L"Kerwham-M0b-" + name);
+    path file;
+    for (const auto& entry : std::filesystem::directory_iterator(folder / path(name).stem())) {
+        if (!file.empty() || !entry.is_regular_file() || entry.is_symlink() ||
+            entry.path().extension() != path(name).extension()) throw E_INVALIDARG;
+        file = entry.path();
+    }
+    if (file.empty()) throw E_INVALIDARG;
+    return file;
+}
+
+static bool verify(const path& folder, bool replay, bool realtime) {
     if (!folder.is_absolute() || GetDriveTypeW(folder.root_path().c_str()) != DRIVE_FIXED)
         throw E_INVALIDARG;
     bool ok = true;
-    for (int mask = 0; mask < 8; ++mask) {
-        const auto name = std::to_wstring(mask) + L".mp4";
-        ok &= video(folder, name);
+    for (int slot = replay ? -1 : 0; slot < 8; ++slot) {
+        const int mask = slot < 0 ? 7 : slot;
+        const std::wstring name = slot < 0 ? L"warm.mp4" : std::to_wstring(mask) + L".mp4";
+        const auto file = fixture(folder, name, replay);
+        ok &= video(file, name, replay);
         const DWORD tracks = (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1);
         DWORD index = 0;
         for (int f = 0; f < 3; ++f) {
             if (mask & (1 << f))
-                ok &= inspect(folder, name.c_str(), tracks, index++, f, 6, f == 2 ? 1120 : 1000);
+                ok &= inspect(file, name.c_str(), tracks, index++, f, replay ? 3 : 6,
+                              !replay && f == 2 ? 1120 : 1000);
         }
     }
+    if (replay) {
+        const wchar_t* labels[] = {L"Game.m4a", L"Microphone.m4a", L"Discord.m4a"};
+        // First retained whole AU after the 15 s lower bound. The PCM
+        // sources began 0, 3 and 6 ms after the common origin.
+        const int cut = (realtime ? 1785 : 15) * rate;
+        for (int f = 0; f < 3; ++f) {
+            const int offset = ((144*f - cut) % 1024 + 1024) % 1024;
+            const int first = 1000 - (offset + 24) / 48;
+            ok &= inspect(fixture(folder, labels[f], true), labels[f], 1, 0, f, 3, first);
+        }
+        return ok;
+    }
+    const auto single = [&](const wchar_t* name, int tone, int count, int first) {
+        return inspect(fixture(folder, name, false), name, 1, 0, tone, count, first);
+    };
     // F9 origin is the first complete AU at/after 15 s. Subtract offsets
     // of 304, 896 and 512 samples respectively and round to the nearest ms.
-    ok &= inspect(folder, L"Game.m4a", 1, 0, 0, 3, 994);
-    ok &= inspect(folder, L"Microphone.m4a", 1, 0, 1, 3, 981);
-    ok &= inspect(folder, L"Discord.m4a", 1, 0, 2, 3, 1109);
+    ok &= single(L"Game.m4a", 0, 3, 994);
+    ok &= single(L"Microphone.m4a", 1, 3, 981);
+    ok &= single(L"Discord.m4a", 2, 3, 1109);
     // Short retains five confirmed silent blocks before Discord's source.
-    ok &= inspect(folder, L"Short.m4a", 1, 0, 2, 2, 1107);
-    ok &= inspect(folder, L"Early.m4a", 1, 0, 0, 1, 250);
+    ok &= single(L"Short.m4a", 2, 2, 1107);
+    ok &= single(L"Early.m4a", 0, 1, 250);
     return ok;
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
+    const bool realtime = argc == 3 && !std::wcscmp(argv[2], L"--replay-1800");
+    const bool replay = realtime || (argc == 3 && !std::wcscmp(argv[2], L"--replay"));
+    if ((!replay && argc != 2) || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
     int result = 1;
     if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
         try {
-            if (verify(argv[1])) result = 0;
+            if (verify(argv[1], replay, realtime)) result = 0;
         } catch (HRESULT hr) {
             std::printf(" MF error 0x%08lX\n", static_cast<unsigned long>(hr));
         } catch (...) {
