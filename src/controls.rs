@@ -52,6 +52,15 @@ pub(crate) struct Controls {
 
 impl Controls {
     pub(crate) fn open(video: u8, audio: Option<u8>) -> Result<Self, Error> {
+        Self::listen(Some(video), audio)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notifications_only() -> Result<Self, Error> {
+        Self::listen(None, None)
+    }
+
+    fn listen(video: Option<u8>, audio: Option<u8>) -> Result<Self, Error> {
         // SAFETY: the module handle is borrowed for the process lifetime.
         // The registered callback and class name are static. This thread owns
         // the hidden top-level window and reverses each successful step on Drop.
@@ -90,7 +99,7 @@ impl Controls {
             owner.window = Some(window);
             WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)?;
             owner.subscribed = true;
-            for n in [Some(video), audio].into_iter().flatten() {
+            for n in [video, audio].into_iter().flatten() {
                 RegisterHotKey(
                     owner.window,
                     owner.keys + 1,

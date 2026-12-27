@@ -207,6 +207,14 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn new(options: &'a Options, dir: PathBuf) -> Result<Self, Error> {
         let controls = Controls::open(options.video_key, options.audio_key())?;
+        Self::with_controls(options, dir, controls)
+    }
+
+    fn with_controls(
+        options: &'a Options,
+        dir: PathBuf,
+        controls: Controls,
+    ) -> Result<Self, Error> {
         let mut replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
         let audio = options.enabled.map(|on| on.then_some([0x11, 0x90]));
         replay.start(
@@ -538,5 +546,7 @@ fn seconds(ticks: i64) -> f64 {
     ticks as f64 / SECOND as f64
 }
 
+#[cfg(test)]
+mod endurance;
 #[cfg(test)]
 mod tests;

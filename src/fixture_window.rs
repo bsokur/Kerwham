@@ -30,6 +30,19 @@ pub(crate) struct Window {
 
 impl Window {
     pub(crate) fn start(still: bool) -> Result<Self, Error> {
+        let graph = if still {
+            "color=c=0x185534:s=960x540:r=1/600[out0];anullsrc=r=48000:cl=stereo[out1]"
+        } else {
+            "testsrc2=s=960x540:r=60[out0];sine=f=997:r=48000[out1]"
+        };
+        Self::spawn(graph)
+    }
+
+    pub(crate) fn silent_motion() -> Result<Self, Error> {
+        Self::spawn("testsrc2=s=320x180:r=60[out0];anullsrc=r=48000:cl=stereo[out1]")
+    }
+
+    fn spawn(graph: &str) -> Result<Self, Error> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let title = format!(
             "Kerwham-M2-test-{}-{}",
@@ -40,12 +53,6 @@ impl Window {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other("Set the FFmpeg SDK root for the window test"))?;
-        let graph = if still {
-            // Keep the first frame up for the entire three-minute static test.
-            "color=c=0x185534:s=960x540:r=1/600[out0];anullsrc=r=48000:cl=stereo[out1]"
-        } else {
-            "testsrc2=s=960x540:r=60[out0];sine=f=997:r=48000[out1]"
-        };
         let child = Command::new(root.join("bin").join("ffplay.exe"))
             .creation_flags(CREATE_NO_WINDOW.0)
             .env("SDL_RENDER_DRIVER", "direct3d11")
@@ -55,6 +62,10 @@ impl Window {
                 "-loglevel",
                 "error",
                 "-noborder",
+                "-left",
+                "8",
+                "-top",
+                "32",
                 "-window_title",
                 &title,
                 "-volume",

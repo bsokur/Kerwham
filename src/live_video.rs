@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LEASES: Cell<u32> = const {Cell::new(0)};
+}
+
 const QUIET: i64 = SECOND / 10;
 const POLL: Duration = Duration::from_millis(1);
 
@@ -114,10 +119,17 @@ pub(crate) fn run(
         let mut clock = Cadence::new(crate::qpc()?);
         let mut sent: Option<Instant> = None;
         let mut deferred = None;
+        #[cfg(test)]
+        let mut next_sample = 0;
         loop {
             capture::check(gate)?;
             source.check()?;
             let time = crate::qpc()?;
+            #[cfg(test)]
+            if time >= next_sample {
+                LEASES.set(encoder.leased()?);
+                next_sample = time.saturating_add(SECOND);
+            }
             still.set(
                 deferred.is_none()
                     && clock

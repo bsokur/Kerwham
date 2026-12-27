@@ -226,8 +226,9 @@ fn minimized_window_is_a_privacy_stop() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let child = Window::start(true)?;
     let source = child.source()?;
-    let opts = options("--no-game --video-key F5")?;
-    let mut session = Session::new(&opts, env::temp_dir())?;
+    let opts = options("--no-game")?;
+    let mut session =
+        Session::with_controls(&opts, env::temp_dir(), Controls::notifications_only()?)?;
     let mut requested = false;
     let result = session.record(&source, None, |s| {
         if s.start.elapsed() > Duration::from_secs(10) {

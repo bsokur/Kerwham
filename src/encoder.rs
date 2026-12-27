@@ -524,6 +524,11 @@ impl Encoder {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn leased(&self) -> Result<u32> {
+        self.pool.used()
+    }
+
     pub(crate) fn peak(&self) -> u32 {
         self.peak
     }
