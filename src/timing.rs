@@ -6,8 +6,8 @@ pub(crate) const SECOND: i64 = 10_000_000;
 pub(crate) const END: i64 = 30 * SECOND;
 const FPS: i64 = 60;
 
-/// Poll for the second input at most once per millisecond for one frame period.
-pub(crate) fn startup_backoff(elapsed: Duration, credited: bool) -> Option<Duration> {
+/// Allow up to one frame period for the next input credit, in stop-aware steps.
+pub(crate) fn credit_backoff(elapsed: Duration, credited: bool) -> Option<Duration> {
     const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
     if credited || elapsed >= PERIOD {
         return None;
@@ -90,15 +90,15 @@ impl Clock {
 mod tests {
     use super::*;
     #[test]
-    fn startup_wait_stops_at_credit_or_one_frame() {
+    fn credit_wait_stops_at_credit_or_one_frame() {
         let ms = Duration::from_millis;
-        assert_eq!(startup_backoff(ms(0), false), Some(ms(1)));
-        assert_eq!(startup_backoff(ms(3), true), None);
+        assert_eq!(credit_backoff(ms(0), false), Some(ms(1)));
+        assert_eq!(credit_backoff(ms(3), true), None);
         assert_eq!(
-            startup_backoff(ms(16), false),
+            credit_backoff(ms(16), false),
             Some(Duration::from_nanos(666_666))
         );
-        assert_eq!(startup_backoff(ms(17), false), None);
+        assert_eq!(credit_backoff(ms(17), false), None);
     }
 
     fn after_snapshot() -> Result<Clock, Error> {
