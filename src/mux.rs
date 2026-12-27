@@ -73,9 +73,20 @@ pub(crate) enum Error {
     File(&'static str, io::Error),
 }
 
+// Paired with the AVERROR assertions in mux.c.
+const NO_SPACE: i32 = -28;
+const ACCESS_DENIED: i32 = -13;
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Native(stage, NO_SPACE) => write!(
+                f,
+                "{stage} failed. Disk full. Free space or choose another folder"
+            ),
+            Self::Native(stage, ACCESS_DENIED) => {
+                write!(f, "{stage} failed. Choose a folder with write access")
+            }
             Self::Native(stage, code) => write!(f, "{stage} failed (FFmpeg {code})"),
             Self::InvalidSize => f.write_str("invalid media size or track count"),
             Self::File(stage, cause) => write!(f, "{stage} failed ({cause})"),
@@ -128,6 +139,16 @@ pub(crate) struct Mux {
 }
 
 impl Mux {
+    #[cfg(test)]
+    pub(crate) fn simulate_full_disk(&mut self) {
+        unsafe extern "C" {
+            fn kw_test_disk_full(mux: *mut c_void);
+        }
+        // SAFETY: this unique test context owns its live AVIO callback table.
+        // The replacement reports a write error and retains no Rust pointers.
+        unsafe { kw_test_disk_full(self.context.0.as_ptr()) };
+    }
+
     /// Begin one synchronous file. An empty AVC configuration selects a
     /// single-track M4A. Otherwise add the AAC tracks after the AVC stream.
     pub(crate) fn new(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
@@ -302,11 +323,32 @@ mod tests {
     const SILENCE: &[u8] = &[0x21, 0x10, 0, 0, 0, 0x1c];
 
     #[test]
+    fn read_only_windows_handle_rejects_container_writes() -> Result<(), crate::Error> {
+        let dir = env::temp_dir().join(format!("kerwham-denied-{}", process::id()));
+        std::fs::create_dir(&dir)?;
+        let (temp, file) = crate::output::Temp::create(&dir)?;
+        drop(file);
+        // Use the verifier's read-only handle to make the actual WriteFile
+        // call fail. AVIO may buffer writes until the packet or trailer.
+        let file = temp.reopen()?;
+        let result = Mux::replay(file, &[], &[MICROPHONE]).and_then(|mut mux| {
+            mux.write(0, SILENCE, 0, 213333, true)?;
+            mux.write(0, SILENCE, 213333, 213334, true)?;
+            mux.finish()
+        });
+        assert!(
+            matches!(result, Err(Error::Native(_, ACCESS_DENIED))),
+            "{result:?}"
+        );
+        assert_eq!(temp.reopen()?.metadata()?.len(), 0);
+        drop(temp);
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn m4a_checks_label_count_and_trailer_before_publication() -> Result<(), crate::Error> {
         use crate::output::Temp;
-        unsafe extern "C" {
-            fn kw_fail_trailer(mux: *mut c_void);
-        }
         let dir = env::temp_dir().join(format!("kerwham-audio-{}", process::id()));
         std::fs::create_dir(&dir)?;
         for fail in [true, false] {
@@ -315,12 +357,10 @@ mod tests {
             mux.write(0, SILENCE, 0, 213333, true)?;
             mux.write(0, SILENCE, 213333, 213334, true)?;
             if fail {
-                // SAFETY: unique live test context. The callback only returns
-                // an error and retains no pointer beyond synchronous trailer I/O.
-                unsafe { kw_fail_trailer(mux.context.0.as_ptr()) };
+                mux.simulate_full_disk();
                 assert!(matches!(
                     mux.finish(),
-                    Err(Error::Native("container trailer or flush", _))
+                    Err(Error::Native("container trailer or flush", NO_SPACE))
                 ));
             } else {
                 mux.finish()?;

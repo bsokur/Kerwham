@@ -204,6 +204,40 @@ impl Drop for Temp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_violation_at_the_move_preserves_the_original() -> Result<(), Error> {
+        use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let dir = std::env::temp_dir().join(format!("kerwham-blocked-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let original = dir.join("earlier.m4a");
+        fs::write(&original, b"original")?;
+        let (mut temp, file) = Temp::create(&dir)?;
+        drop(file);
+        let path = temp.path.clone();
+        // Acquire a real handle denying delete sharing between the final
+        // identity check and MoveFileExW. Unlock before the cleanup guard.
+        let mut lock = None;
+        let name = "Kerwham-12-1-0.m4a";
+        let result = temp.move_to(name, || {
+            lock = OpenOptions::new().read(true).share_mode(0).open(&path).ok();
+            false
+        });
+        assert!(lock.is_some());
+        drop(lock);
+        assert!(
+            matches!(result, Err(Error::Move(ref e))
+            if e.code() == HRESULT::from_win32(ERROR_SHARING_VIOLATION.0)),
+            "{result:?}"
+        );
+        drop(temp);
+        assert!(!dir.join(name).try_exists()?);
+        assert_eq!(fs::read(&original)?, b"original");
+        fs::remove_file(original)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn cancel_and_collision_preserve_earlier_output() -> Result<(), Error> {
         let dir = std::env::temp_dir().join(format!("kerwham-publish-{}", std::process::id()));

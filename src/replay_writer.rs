@@ -98,28 +98,56 @@ pub(crate) fn save(dir: &Path, job: &mut Job) -> Result<String, Error> {
 }
 
 fn save_at(dir: &Path, job: &mut Job, stamp: u128) -> Result<String, Error> {
+    let output = prepare(dir, job)?;
+    write_and_verify(output, job)?.publish_replay(stamp, job)
+}
+
+struct Output {
+    // Drop in this order on early return. The muxer owns the exclusive
+    // file handle that must close before the cleanup guard can reopen it.
+    mux: Mux,
+    temp: Temp,
+    video: u32,
+    tracks: Vec<Audio>,
+}
+
+fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
     check_cancel(job)?;
     let (video, tracks) = headers(job)?;
     let avcc = if video > 0 { job.format().avcc() } else { &[] };
-    let origin = job.range().start();
     let (temp, file) = Temp::create(dir)?;
-    let mut mux = Mux::replay(file, avcc, &tracks)?;
+    let mux = Mux::replay(file, avcc, &tracks)?;
+    Ok(Output {
+        mux,
+        temp,
+        video,
+        tracks,
+    })
+}
+
+fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
+    let origin = job.range().start();
     let mut sent = [0; 3];
     while let Some(packet) = job.front() {
         check_cancel(job)?;
         let pts = relative(packet.pts(), origin)?;
         let end = relative(packet.end(), origin)?;
         match packet.track() {
-            Track::Video => mux.write(0, packet.bytes(), pts, end - pts, packet.idr())?,
+            Track::Video => output
+                .mux
+                .write(0, packet.bytes(), pts, end - pts, packet.idr())?,
             Track::Audio(source) => {
-                let (i, header) = tracks
+                let (i, header) = output
+                    .tracks
                     .iter()
                     .enumerate()
                     .find(|(_, h)| h.source == source as u32)
                     .ok_or(Error::NoAudio)?;
-                let stream = u32::from(video > 0) + i as u32;
+                let stream = u32::from(output.video > 0) + i as u32;
                 let (start, duration) = audio_time(header, sent[i], pts, end)?;
-                mux.write(stream, packet.bytes(), start, duration, true)?;
+                output
+                    .mux
+                    .write(stream, packet.bytes(), start, duration, true)?;
                 sent[i] += 1;
             }
         }
@@ -127,12 +155,12 @@ fn save_at(dir: &Path, job: &mut Job, stamp: u128) -> Result<String, Error> {
         job.advance();
     }
     check_cancel(job)?;
-    mux.finish()?;
+    output.mux.finish()?;
     check_cancel(job)?;
-    let checked = mux::verify_replay(temp.reopen()?, video, &tracks, job);
+    let checked = mux::verify_replay(output.temp.reopen()?, output.video, &output.tracks, job);
     check_cancel(job)?;
     checked?;
-    temp.publish_replay(stamp, job)
+    Ok(output.temp)
 }
 
 #[cfg(test)]
@@ -216,6 +244,161 @@ mod tests {
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         assert_eq!(fs::read(&original)?, b"existing");
         fs::remove_file(original)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_disk_then_shutdown_after_verification_publish_nothing() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-full-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let original = dir.join("earlier.m4a");
+        fs::write(&original, b"previous")?;
+        let mut replay = new_replay(CONFIG, 1)?;
+        audio(&mut replay, 1, SECOND)?;
+        let usage = replay.usage();
+        let kind = Save::Audio(Source::Game);
+        let now = Duration::ZERO;
+        let id = replay.request(kind, Time(SECOND), now)?;
+        let mut job = replay.seal(now)?;
+        let mut output = prepare(&dir, &job)?;
+        output.mux.simulate_full_disk();
+        assert!(matches!(
+            write_and_verify(output, &mut job),
+            Err(Error::Mux(_))
+        ));
+        drop(job);
+        assert_eq!(
+            replay.take_receipt().map(|r| (r.id(), r.outcome())),
+            Some((id, Outcome::Failed))
+        );
+        assert!(replay.take_receipt().is_none());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(replay.usage(), usage);
+
+        // A retry can still verify the same history. Shut down just before
+        // the move, after the decoder and file handles have both closed.
+        let id = replay.request(kind, Time(SECOND), now)?;
+        let mut job = replay.seal(now)?;
+        let verified = write_and_verify(prepare(&dir, &job)?, &mut job)?;
+        replay.shutdown();
+        assert!(matches!(
+            verified.publish_replay(37, &job),
+            Err(Error::Cancelled)
+        ));
+        drop(job);
+        assert_eq!(
+            replay.take_receipt().map(|r| (r.id(), r.outcome())),
+            Some((id, Outcome::Cancelled))
+        );
+        assert!(replay.take_receipt().is_none());
+        assert_eq!(replay.usage(), kerwham::Usage::default());
+        assert_eq!(fs::read(&original)?, b"previous");
+        fs::remove_file(original)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exhausting_all_final_names_leaves_every_file_intact() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-collisions-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = new_replay(CONFIG, 1)?;
+        audio(&mut replay, 1, SECOND)?;
+        let kind = Save::Audio(Source::Game);
+        let id = replay.request(kind, Time(SECOND), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let name = |n| dir.join(format!("Kerwham-37-{id}-{n}.m4a"));
+        for n in 0..32u8 {
+            fs::write(name(n), [n])?;
+        }
+        assert!(matches!(save_at(&dir, &mut job, 37), Err(Error::Move(_))));
+        drop(job);
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Failed)
+        );
+        assert!(replay.take_receipt().is_none());
+        for n in 0..32u8 {
+            assert_eq!(fs::read(name(n))?, [n]);
+            fs::remove_file(name(n))?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_writer_retains_pins_until_its_owner_returns() -> Test {
+        use std::sync::mpsc::sync_channel;
+        const LIMIT: usize = 4 * SILENCE.len();
+        let dir = std::env::temp_dir().join(format!("kerwham-stall-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = Replay::new(Limits::new(LIMIT, 4)?);
+        replay.start(
+            Format::new(KEY, [1920, 1080], CONFIG, [Some(ASC), None, None])?,
+            Policy::default(),
+        )?;
+        let kind = Save::Audio(Source::Game);
+        audio(&mut replay, 1, 426_666)?;
+        let pinned = replay.usage();
+        let id = replay.request(kind, Time(426_666), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let (opened, ready) = sync_channel(1);
+        let (resume, blocked) = sync_channel(1);
+        let folder = dir.clone();
+        let writer = std::thread::spawn(move || -> Result<(), Error> {
+            let output = prepare(&folder, &job)?;
+            // Hold a real open muxer and file on the writer thread, without
+            // depending on scheduler timing or an actually unresponsive disk.
+            opened.send(()).map_err(|_| Error::Writer)?;
+            blocked
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| Error::Writer)?;
+            let temp = write_and_verify(output, &mut job)?;
+            temp.publish_replay(37, &job)?;
+            job.finish();
+            Ok(())
+        });
+        ready.recv_timeout(Duration::from_secs(10))?;
+        let later = Duration::from_secs(1);
+        replay.tick(later)?; // past the pending deadline, but already sealed
+        assert_eq!(
+            replay.request(kind, Time(426_666), later),
+            Err(kerwham::Error::Busy)
+        );
+        let sample = |at, duration, bytes| {
+            Sample::new(
+                KEY,
+                Track::Audio(Source::Game),
+                Time(at),
+                Time(at),
+                duration,
+                bytes,
+            )
+        };
+        replay.push(sample(426_666, 213_334, SILENCE))?;
+        replay.push(sample(640_000, 213_333, SILENCE))?;
+        assert_eq!(replay.usage().bytes(), LIMIT);
+        // Even after eviction there is one byte too little for the burst.
+        assert_eq!(
+            replay.push(sample(853_333, 213_333, &[0; 13])),
+            Err(kerwham::Error::Bytes)
+        );
+        assert_eq!(replay.usage(), pinned);
+        replay.shutdown();
+        assert_eq!(replay.usage(), pinned);
+        assert!(replay.take_receipt().is_none());
+        resume.send(())?;
+        assert!(matches!(
+            writer.join().map_err(|_| Error::Writer)?,
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(replay.usage(), kerwham::Usage::default());
+        assert_eq!(
+            replay.take_receipt().map(|r| (r.id(), r.outcome())),
+            Some((id, Outcome::Cancelled))
+        );
+        assert!(replay.take_receipt().is_none());
         fs::remove_dir(dir)?;
         Ok(())
     }

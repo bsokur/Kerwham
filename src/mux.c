@@ -48,11 +48,20 @@ static int read_buf(void *file, uint8_t *dst, int size) {
     return n ? (int)n : AVERROR_EOF;
 }
 
+// Preserve actionable failure classes across libavformat's AVIO boundary.
+// mux.rs interprets these two errno values from the pinned Windows SDK build.
+_Static_assert(AVERROR(ENOSPC) == -28 && AVERROR(EACCES) == -13, "write error codes");
+static int write_error(DWORD code) {
+    if (code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL) return AVERROR(ENOSPC);
+    if (code == ERROR_ACCESS_DENIED) return AVERROR(EACCES);
+    return AVERROR(EIO);
+}
+
 static int write_buf(void *file, const uint8_t *src, int size) {
     DWORD n;
-    if (size <= 0 || !WriteFile(file, src, (DWORD)size, &n, NULL) || n != (DWORD)size)
-        return AVERROR(EIO);
-    return size;
+    if (size <= 0) return AVERROR(EIO);
+    if (!WriteFile(file, src, (DWORD)size, &n, NULL)) return write_error(GetLastError());
+    return n == (DWORD)size ? size : AVERROR(EIO);
 }
 
 static int64_t seek_buf(void *file, int64_t offset, int whence) {
@@ -537,13 +546,13 @@ done:
     return ret;
 }
 
-// Only linked from Rust tests. Flush prior content, then fail actual AVIO
-// writes during av_write_trailer without closing a borrowed file handle.
+// Only linked from Rust tests. Flush prior content and report a full disk
+// on subsequent AVIO writes without filling a drive or closing the handle.
 static int reject_write(void *file, const uint8_t *src, int size) {
     (void)file; (void)src; (void)size;
-    return AVERROR(EIO);
+    return write_error(ERROR_DISK_FULL);
 }
-void kw_fail_trailer(Mux *m) {
+void kw_test_disk_full(Mux *m) {
     avio_flush(m->io);
     m->io->write_packet = reject_write;
 }
