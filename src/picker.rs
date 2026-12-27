@@ -22,19 +22,19 @@ use windows::{
         UI::{
             Shell::IInitializeWithWindow,
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowDisplayAffinity,
-                GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
-                MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-                TranslateMessage, WM_QUIT, WS_POPUP,
+                DispatchMessageW, GetWindowDisplayAffinity, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+                PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
             },
         },
     },
-    core::{Error as Native, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, w},
+    core::{Error as Native, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface},
 };
 
 #[derive(Debug)]
 pub(crate) enum Error {
     Unsupported,
+    Console,
     WindowOnly(Native),
     SourceLost,
     Protected,
@@ -51,6 +51,9 @@ impl From<Native> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Console => {
+                f.write_str("Open Kerwham with conhost.exe for a visible native picker owner")
+            }
             Self::Unsupported => f.write_str("Windows Graphics Capture unavailable on this system"),
             Self::WindowOnly(_) => {
                 f.write_str("select a single window on Windows 11 with window identity support")
@@ -260,16 +263,6 @@ impl Drop for Sta {
     }
 }
 
-struct Owner(HWND);
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        // SAFETY: the hidden owner was created on this thread and outlives
-        // all references from the picker. No borrowed HWND is destroyed.
-        let _ = unsafe { DestroyWindow(self.0) };
-    }
-}
-
 /// Pump the picker STA without blocking the cancellation check on GetMessage.
 fn pump() -> Result<bool, Error> {
     let mut msg = MSG::default();
@@ -306,29 +299,17 @@ pub(crate) fn pick(cancelled: fn() -> bool) -> Result<Option<Source>, Error> {
     if !GraphicsCaptureSession::IsSupported()? {
         return Err(Error::Unsupported);
     }
-    // SAFETY: system STATIC supplies its own window procedure. Both strings
-    // are static UTF-16. No borrowed user data, parent or menu is installed.
-    // A private hidden owner avoids relying on a pseudoconsole's HWND.
-    let owner = Owner(unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            w!("Kerwham"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            None,
-            None,
-        )?
-    });
+    // SAFETY: borrow our console host, never destroy it. A pseudoconsole
+    // may return a hidden proxy. The picker needs visible client area.
+    let owner = unsafe { windows::Win32::System::Console::GetConsoleWindow() };
+    // SAFETY: IsWindowVisible accepts a borrowed HWND and verifies it.
+    if owner.is_invalid() || !unsafe { IsWindowVisible(owner) }.as_bool() {
+        return Err(Error::Console);
+    }
     let picker = GraphicsCapturePicker::new()?;
     let initialize = picker.cast::<IInitializeWithWindow>()?;
     // SAFETY: the owner is live throughout the picker operation on this STA.
-    unsafe { initialize.Initialize(owner.0)? };
+    unsafe { initialize.Initialize(owner)? };
     let operation = picker.PickSingleItemAsync()?;
     let mut stopping = false;
     // Windows.Foundation.AsyncStatus ABI discriminants.
