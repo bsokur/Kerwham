@@ -121,7 +121,7 @@ Start-Process .\target\release\kerwham.exe
 
 1. Choose a history length from 15 to 300 seconds. Standard uses hardware H.264 at 1080p60 and 10 Mb/s. The estimate reflects the memory cap. The live status shows playable history.
 2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Turn off every track for video only. **Save sound from** chooses one track. If it is off, sound saving is disabled.
-3. Select **Choose window** to start the Windows picker. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
+3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 

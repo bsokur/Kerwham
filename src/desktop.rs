@@ -399,8 +399,10 @@ impl App {
                     return Err(error);
                 }
             }
-            self.form
-                .text(NOTICE, "Choose one SDR window. Cancel to keep capture off.")?;
+            self.form.text(
+                NOTICE,
+                "Choose one SDR window. If prompted, click the picker window first.",
+            )?;
             self.sync()?;
         }
         self.tick()

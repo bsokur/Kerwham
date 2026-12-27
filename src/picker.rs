@@ -331,9 +331,9 @@ impl Host {
             let width = 800.min(GetSystemMetrics(SM_CXSCREEN));
             let height = 540.min(GetSystemMetrics(SM_CYSCREEN));
             let host = Self(CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_APPWINDOW,
                 w!("STATIC"),
-                w!("Kerwham   ·   Choose one window"),
+                w!("Kerwham   ·   Click this window to open the picker"),
                 WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE,
                 (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
                 (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
@@ -347,6 +347,29 @@ impl Host {
             let _ = SetForegroundWindow(host.0);
             Ok(host)
         }
+    }
+
+    // When another app owns foreground input, Windows can decline activation.
+    // Let the user bring this host forward instead of opening a picker that
+    // cancels immediately. Do not retry SetForegroundWindow or force focus.
+    fn ready(&self, cancelled: &impl Fn() -> bool) -> Result<bool, Error> {
+        let start = std::time::Instant::now();
+        while !cancelled() && start.elapsed() < std::time::Duration::from_secs(30) {
+            // SAFETY: inspect only whether this STA's host is still visible
+            // and owns the foreground. Never inspect another window's content.
+            unsafe {
+                if !IsWindowVisible(self.0).as_bool() {
+                    return Ok(false);
+                }
+                if windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.0 {
+                    return Ok(true);
+                }
+            }
+            if !pump()? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
 }
 impl Drop for Host {
@@ -376,6 +399,9 @@ fn pick_on(cancelled: impl Fn() -> bool, console: Option<HWND>) -> Result<Option
         Some(hwnd) => hwnd,
         None => {
             host = Host::open()?;
+            if !host.ready(&cancelled)? {
+                return Ok(None);
+            }
             host.0
         }
     };
@@ -423,6 +449,17 @@ mod tests {
         // SAFETY: IsWindow accepts a previously valid handle.
         let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)) };
         assert!(!alive.as_bool());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opens the picker host and cancels without selecting any source"]
+    fn desktop_selection_waits_for_cancel() -> Result<(), Error> {
+        let start = std::time::Instant::now();
+        let delay = std::time::Duration::from_millis(900);
+        let selected = pick_desktop(|| start.elapsed() >= delay)?;
+        assert!(selected.is_none());
+        assert!(start.elapsed() >= delay);
         Ok(())
     }
 
