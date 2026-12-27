@@ -77,3 +77,45 @@ fn live_history_under_byte_pressure() -> Result<(), Error> {
     assert!(session.saved.is_empty() && session.worker.is_none());
     Ok(())
 }
+
+#[test]
+#[ignore = "withholds all native NV12 slots twice on a generated moving window"]
+fn busy_encoder_skips_raw_frames_and_resumes() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let child = Window::silent_motion()?;
+    let source = child.source()?;
+    let options = Options::parse(std::iter::empty())?;
+    let mut session = Session::with_controls(
+        &options,
+        std::env::temp_dir(),
+        Controls::notifications_only()?,
+    )?;
+    let mut start = None;
+    let mut before = Vec::with_capacity(2);
+    let mut recovered = false;
+    let result = session.record(&source, None, |s| {
+        let elapsed = start.get_or_insert_with(Instant::now).elapsed();
+        if before.len() < 2 && elapsed.as_secs() >= [2, 7][before.len()] {
+            assert!(!live_video::HOLD_SLOTS.get());
+            before.push(s.replay.coverage(Save::Video)?.end());
+            live_video::HOLD_SLOTS.set(true);
+        }
+        if elapsed >= Duration::from_secs(12) {
+            assert!(!live_video::HOLD_SLOTS.get());
+            let after = s.replay.coverage(Save::Video)?;
+            assert!(after.start() < before[0]);
+            assert!(after.end().0 - before[1].0 > 4 * SECOND);
+            assert_eq!(s.replay.last_fault(), None);
+            recovered = true;
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    });
+    session.close()?;
+    result?;
+    assert!(recovered);
+    let (skipped, notified) = live_video::PRESSURE_RESULT.get();
+    assert!(skipped > 30 && notified, "{skipped}, {notified}");
+    assert_eq!(session.replay.usage(), kerwham::Usage::default());
+    Ok(())
+}

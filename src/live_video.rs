@@ -15,6 +15,8 @@ use std::{
 #[cfg(test)]
 thread_local! {
     pub(crate) static LEASES: Cell<u32> = const {Cell::new(0)};
+    pub(crate) static HOLD_SLOTS: Cell<bool> = const {Cell::new(false)};
+    pub(crate) static PRESSURE_RESULT: Cell<(u64, bool)> = const {Cell::new((0, false))};
 }
 
 const QUIET: i64 = SECOND / 10;
@@ -27,6 +29,35 @@ fn scheduled(pts: i64, now: i64) -> Result<bool, Error> {
         return Err(Error::Clock);
     }
     Ok(pts > now)
+}
+
+// Count eligible raw updates only. Pacing drops and static heartbeats
+// are not failed attempts to submit a new image.
+#[derive(Default)]
+struct Pressure {
+    interval: i64,
+    accepted: u64,
+    skipped: u64,
+    previous_high: bool,
+    notified: bool,
+}
+
+impl Pressure {
+    fn advance(&mut self, elapsed: i64, accepted: u64, skipped: u64) -> bool {
+        let interval = elapsed / (5 * SECOND);
+        if self.notified || interval <= self.interval {
+            return false;
+        }
+        let sent = u128::from(accepted - self.accepted);
+        let lost = u128::from(skipped - self.skipped);
+        let high = interval == self.interval + 1 && lost * 20 > sent + lost;
+        self.notified = self.previous_high && high;
+        self.previous_high = high;
+        self.interval = interval;
+        self.accepted = accepted;
+        self.skipped = skipped;
+        self.notified
+    }
 }
 
 struct Cadence {
@@ -111,6 +142,7 @@ pub(crate) fn run(
     let mut accepted = 0_u64;
     let mut paced = 0_u64;
     let mut pressure = 0_u64;
+    let mut load = Pressure::default();
     let mut repeats = 0_u64;
     let result = capture.stream(source, Mode::Replay, |pool, gate| {
         // Own the input closure inside the pump. Every return path stops
@@ -121,10 +153,26 @@ pub(crate) fn run(
         let mut deferred = None;
         #[cfg(test)]
         let mut next_sample = 0;
+        #[cfg(test)]
+        let mut stall: Option<(Instant, Vec<_>)> = None;
         loop {
             capture::check(gate)?;
             source.check()?;
             let time = crate::qpc()?;
+            #[cfg(test)]
+            {
+                if stall.as_ref().is_some_and(|(until, _)| Instant::now() >= *until) {
+                    stall = None;
+                }
+                if HOLD_SLOTS.get() && stall.is_none() && encoder.leased()? == 0 {
+                    let held = encoder.hold_free_slots()?;
+                    HOLD_SLOTS.set(false);
+                    stall = Some((Instant::now() + Duration::from_millis(420), held));
+                }
+            }
+            if load.advance(time - clock.started, accepted - repeats, pressure) {
+                eprintln!("Encoder busy. More than 5% of eligible frames skipped in each of the last two 5 s intervals. Capture continues at the requested rate.");
+            }
             #[cfg(test)]
             if time >= next_sample {
                 LEASES.set(encoder.leased()?);
@@ -207,6 +255,8 @@ pub(crate) fn run(
             sent = Some(Instant::now());
         }
     });
+    #[cfg(test)]
+    PRESSURE_RESULT.set((pressure, load.notified));
     let peak = encoder.peak();
     // No more callbacks, WGC frames or coordinator handoffs. Never submit the
     // cached image after the stop decision or deliver a late transform output.
@@ -220,6 +270,19 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_requires_two_consecutive_full_intervals_above_five_percent() {
+        let mut load = Pressure::default();
+        let step = 5 * SECOND;
+        assert!(!load.advance(step, 95, 5)); // exactly five percent
+        assert!(!load.advance(2 * step, 189, 11));
+        assert!(!load.advance(3 * step, 189, 11)); // quiet
+        assert!(!load.advance(4 * step, 283, 17));
+        assert!(!load.advance(5 * step - 1, 377, 23));
+        assert!(load.advance(5 * step, 377, 23));
+        assert!(!load.advance(6 * step, 471, 29));
+    }
 
     #[test]
     fn early_compositor_delivery_preserves_scheduled_pts() -> Result<(), Error> {

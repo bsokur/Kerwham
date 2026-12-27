@@ -529,6 +529,25 @@ impl Encoder {
         self.pool.used()
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_free_slots(&self) -> Result<Vec<IMFSample>> {
+        let mut held = Vec::with_capacity(SLOTS as usize);
+        for _ in 0..SLOTS {
+            // SAFETY: this test runs on the allocator's MTA. Each successful
+            // checkout transfers one reference to the loop-local guard, which
+            // releases all samples before encoder shutdown, even on error.
+            match unsafe { self.pool.allocator.AllocateSample() } {
+                Ok(sample) => held.push(sample),
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => break,
+                Err(e) => return Err(Error::Native("Test NV12 exhaustion", e)),
+            }
+        }
+        if held.len() != SLOTS as usize || self.pool.used()? != SLOTS {
+            return Err(Error::Invalid("Test requires a fully available NV12 pool"));
+        }
+        Ok(held)
+    }
+
     pub(crate) fn peak(&self) -> u32 {
         self.peak
     }
@@ -547,6 +566,13 @@ impl Encoder {
             || self.pending.len() >= MAX_PENDING
             || Rc::strong_count(&self.pool) != 1
         {
+            return Ok(None);
+        }
+        // AllocateSample can wait about a second before reporting an empty
+        // pool. This MTA is the only borrower. A concurrent final release
+        // can only add capacity, so skip the frame before a blocking call.
+        if self.pool.used()? == SLOTS {
+            self.peak = SLOTS;
             return Ok(None);
         }
         // SAFETY: Each allocator checkout owns one sample. The DXGI buffer owns
