@@ -3,6 +3,7 @@
 mod diagnostics;
 mod folders;
 mod games;
+mod palette;
 #[cfg(test)]
 mod tests;
 mod theme;
