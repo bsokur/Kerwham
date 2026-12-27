@@ -1,108 +1,107 @@
-# Kerwham
+<h1 align="center">Kerwham</h1>
 
-**Keep the chaos.** A local gameplay recorder for Windows, designed in Rust.
+<p align="center">
+  <strong>Keep the chaos.</strong><br>
+  Local gameplay recording for Windows, built in Rust.
+</p>
 
-**Engineering foundation 0.5 · 27 December 2026 · Design only**
+<p align="center">
+  <a href="#m0-status">Status</a> ·
+  <a href="#build">Build</a> ·
+  <a href="#record-a-test-clip">Record</a> ·
+  <a href="#verification">Verify</a> ·
+  <a href="evidence/M0.md">Hardware report</a>
+</p>
 
-In the planned app, F8 saves recent gameplay. F9 saves up to 15 seconds from one selected audio source. The editor opens only when requested. This kit contains the design, instructions and brand references. It contains no application, active workflow, benchmark results or public release.
+Kerwham's first milestone tests a single recording path. Pick a moving window, record 30 seconds of video, and get a local H.264 MP4. The console shows when capture is active. You can cancel with **Ctrl+C**.
 
-## Start here
+This build is a diagnostic tool. Audio, instant replay, hotkeys and editing are [planned for later milestones](docs/15-delivery.md).
 
-1. Read the [M0 brief](FIRST-TASK.md) and [contributing guide](CONTRIBUTING.md).
-2. Review the 30-second window capture results before starting M0b.
+## M0 status
+
+> [!WARNING]
+> **M0 failed the frame-loss check.** Both recordings decoded successfully. Each exceeded the [1% limit for unexplained frame loss](templates/acceptance.md#verification-measurements).
+
+| Windows 11 · Radeon RX 6800M | Release | Allocation tracing enabled |
+| :--- | ---: | ---: |
+| Duration | 30.000 s | 30.000 s |
+| Average frame rate | 58.00 fps | 59.17 fps |
+| Missing source frames | 58 of 1,798 (3.23%) | 23 of 1,798 (1.28%) |
+| Frames decoded / submitted | 1,740 of 1,740 | 1,775 of 1,775 |
+| Decode errors | 0 | 0 |
+
+Every missing frame number coincided with a gap in capture timestamps. The next step is to compare frame presentation times with Windows Graphics Capture delivery times to locate the loss. See the [M0 evidence](evidence/M0.md) for the hardware configuration, test procedure and limitations.
+
+## Build
+
+Use **Windows 11 x64** with Git and PowerShell 7. Install the following prerequisites before building.
+
+| Component | Requirement |
+| :--- | :--- |
+| Rust | Rustup with the [pinned Rust 1.101.0 toolchain](rust-toolchain.toml) for `x86_64-pc-windows-msvc` |
+| Native tools | Visual Studio's **Desktop development with C++** workload, x64 MSVC and the Windows SDK. Tested with SDK 10.0.26100.0. |
+| FFmpeg | Gyan FFmpeg **9.1 full shared** for Windows x64, build `9.1-full_build-www.gyan.dev`. Use the matching headers, import libraries and DLLs from one SDK. |
+
+Open PowerShell 7 in an x64 Visual Studio developer environment. When prompted, enter the extracted FFmpeg directory containing `include`, `lib` and `bin`. A standalone `ffmpeg.exe` lacks the development files the build needs.
+
+```powershell
+git clone https://github.com/bsokur/Kerwham.git
+Set-Location Kerwham
+$env:KERWHAM_FFMPEG = (Resolve-Path -LiteralPath (Read-Host 'FFmpeg SDK root')).Path
+cargo build --release --locked
+```
+
+The [build script](build.rs) copies four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
+
+## Record a test clip
+
+Use a standard Windows account, a local SDR display and a GPU that supports D3D11 video processing and hardware H.264 encoding through Media Foundation. Kerwham requires both operations on the capture adapter. There is no software encoder fallback.
+
+From the same shell, start the included moving test pattern. It needs `ffplay.exe` in the SDK's `bin` directory.
+
+```powershell
+Start-Process pwsh -WorkingDirectory $PWD.Path -ArgumentList '-NoProfile -File .\tools\M0-Motion.ps1 -Play'
+```
+
+Once the pattern appears, return to PowerShell. Run the following from a checkout on a fixed local drive. Each run gets a fresh output directory. The visible console hosts the Windows picker.
+
+```powershell
+$exe = (Resolve-Path .\target\release\kerwham.exe).Path
+$run = New-Item -ItemType Directory -Path (Join-Path .\M0-output ([guid]::NewGuid()))
+Start-Process conhost.exe -WorkingDirectory $run.FullName -ArgumentList ('"' + $exe + '"') -Wait
+$clip = Join-Path $run.FullName 'Kerwham-M0.mp4'
+if (Test-Path -LiteralPath $clip) { Get-Item -LiteralPath $clip }
+```
+
+1. In the picker, select **Kerwham-M0-motion**. Kerwham accepts one window up to 1920 × 1080 and rejects whole displays.
+2. Keep the window visible, at a fixed size, on the same display. Wait for recording and verification to finish.
+3. Focus the test pattern and press **Q** to close it.
+
+Kerwham requests 1080p at 60 fps and 10 Mb/s. It converts captured frames to limited-range Rec. 709 NV12 on the GPU, encodes H.264 and writes the MP4 through libavformat. It closes and verifies the temporary file before saving `Kerwham-M0.mp4`. An existing file is never replaced.
+
+## Verification
+
+Inspect the clip from the same PowerShell session. The first command checks the video stream, timestamps, keyframes, full decode and seeks at 15 and 29 seconds. The second reads frame numbers from the test pattern and only applies to that source.
+
+```powershell
+.\tools\Verify-M0.ps1 -Path $clip
+.\tools\M0-Motion.ps1 -Path $clip
+```
+
+Run the device-independent tests with the same SDK configuration.
+
+```powershell
+cargo test --locked
+```
+
+Run the two hardware tests separately on a compatible GPU.
+
+```powershell
+cargo test --release --locked -- --ignored --test-threads=1
+```
+
+See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the [M0 brief](FIRST-TASK.md) for acceptance criteria.
 
 ## License
 
-Kerwham's original source code is available under the [MIT License](LICENSE).
-The [Space Grotesk fonts](brand/fonts/OFL.txt) use the SIL Open Font License 1.1.
-See [BRAND.md](BRAND.md) for artwork and font details. Third-party dependencies, including FFmpeg, retain their own licenses.
-
-## Kerwham identity in 0.5
-
-Use [BRAND.md](BRAND.md) for the name, mascot guidelines, electric mint and charcoal palette, Space Grotesk and voice. The [design tokens](brand/identity.json) are editable references. The assets stay outside the M0 binary. Keep the package and planned repository name lowercase as **kerwham**. Review rights and naming availability before publication.
-
-## Git commit policy in 0.4
-
-Follow [the commit policy](GIT.md) and [CONTRIBUTING.md](CONTRIBUTING.md). Plan a series of focused, buildable changes and review each staged diff. Use the M0 example as a guide. A single task can produce several commits.
-
-## Product decisions in 0.3
-
-- Optional startup at login and automatic capture for approved games, with manual selection and immediate privacy stops.
-- Separate game, microphone and Discord tracks. The proposed multitrack muxer replaces the single-audio sink and needs an early playback test. New F9 sound-only saves and optional confirmation sound.
-- Two presets and custom quality. Ask for 15 seconds to five minutes with visible estimates and a hard memory cap. Confirmed game crashes can leave a short frozen window to save.
-- On-demand gallery and diagnostics. Optional storage limit, precise or fast edits, middle cut, per-track levels, mixed MP4, M4A, WAV and MP3.
-- Five regression signals and explicit overload policy. Windows 11 first, later Windows 10 qualification. Open-source GitHub release planning with separate approval for any actual publication.
-
-## How to navigate
-
-1. Read [the decisions](DECISIONS.md), [core requirements](docs/02-requirements.md), [approved workflows](docs/30-workflows.md) and [controls](docs/31-controls.md).
-2. Use [CONTRIBUTING.md](CONTRIBUTING.md) and [CONTRACTS.md](CONTRACTS.md) as implementation guidance once work is requested. The numbered Markdown chapters are the source of the PDF reading edition.
-3. The future [first task](FIRST-TASK.md) ends after the M0 video proof. The separate [M0b proof](templates/multitrack-proof.md) validates three tracks before M1. See [milestones](docs/15-delivery.md).
-4. Check [all 20 tests](templates/acceptance.md), [benchmarks](templates/benchmark.md) and [publication readiness](templates/open-source-review.md). Nothing in the kit pushes or publishes anything.
-
-## Chapter index
-
-- [01 · Save a play or just the sound](docs/01-product.md)
-- [02 · Core recording requirements](docs/02-requirements.md)
-- [03 · Two processes, one file boundary](docs/03-architecture.md)
-- [04 · State, threads and backpressure](docs/04-lifecycle.md)
-- [05 · Keep pixels on the GPU](docs/05-windows.md)
-- [06 · One clock for video and every audio track](docs/06-time-and-audio.md)
-- [07 · A replay buffer with a hard limit](docs/07-buffer.md)
-- [08 · Save without interrupting play](docs/08-save.md)
-- [09 · Preview the cut you will export](docs/09-editor.md)
-- [10 · Define lightweight in numbers](docs/10-budgets.md)
-- [11 · Rust rules for a small codebase](docs/11-rust.md)
-- [12 · Trust and failure recovery](docs/12-privacy-and-failures.md)
-- [13 · Core acceptance suite](docs/13-verification.md)
-- [14 · A fair comparison with Medal](docs/14-benchmark.md)
-- [15 · Prove the recorder before the editor](docs/15-delivery.md)
-- [16 · A release that can be reproduced](docs/16-release.md)
-- [17 · Design the smallest useful API](docs/17-idioms.md)
-- [18 · Follow each allocation](docs/18-ownership.md)
-- [19 · Make failures actionable](docs/19-errors.md)
-- [20 · One owner per mutable resource](docs/20-concurrency.md)
-- [21 · Contain unsafe Windows calls](docs/21-native-safety.md)
-- [22 · Enforce the rules in review and CI](docs/22-enforcement.md)
-- [23 · Test sequences, failures and races](docs/23-testing.md)
-- [24 · Automate checks, protect releases](docs/24-automation.md)
-- [25 · Start, pause and recover a session](docs/25-session.md)
-- [26 · Keep each sound source separate](docs/26-voice-tracks.md)
-- [27 · Keep recording under pressure](docs/27-performance.md)
-- [28 · Browse clips only on demand](docs/28-library.md)
-- [29 · Prepare for open-source release](docs/29-open-source.md)
-- [30 · Approved workflow requirements](docs/30-workflows.md)
-- [31 · Settings that explain the tradeoffs](docs/31-controls.md)
-- [32 · Verify the new workflows](docs/32-workflow-tests.md)
-
-- [Primary sources](docs/sources.md)
-- [Initial decisions and when to revisit them](DECISIONS.md)
-- [Implementation guardrails](CONTRIBUTING.md)
-- [Data contracts, handoffs and shutdown](CONTRACTS.md)
-
-## Rust review and verification
-
-- [Package lint fragment](templates/rust-lints.example.toml) and [Clippy settings](templates/clippy.example.toml)
-- [Windows CI and advisory job](templates/windows-ci.example.yml) with [activation and exception policy](templates/quality-gates.md)
-- [Allocation, concurrency and dependency evidence](templates/rust-evidence.md)
-
-## Reusable project material
-
-- [Proposed configuration](templates/settings.example.toml) and [validation policy](templates/settings-policy.md)
-- [Test cases and the first evidence register](templates/acceptance.md)
-- [Hardware and benchmark report](templates/benchmark.md)
-- [Change review](templates/review.md) and [decision template](templates/decision.md)
-
-## Future code layout
-
-| Path | Responsibility |
-| --- | --- |
-| src/lib.rs and src/replay_core/ | Portable media types, state, indexing and selection. No operating system imports in core. |
-| src/main.rs and later src/recorder/ | kerwham.exe starts as the M0 diagnostic. Introduce session coordination when needed. |
-| src/win_media/ and src/writer/ | Native media adapters and the bounded save job. |
-| src/bin/kerwham-editor.rs and src/editor/ | M4 only. kerwham-editor.exe owns the on-demand gallery, playback, mixing and export. |
-| src/output/ and src/settings/ | Safe publication and typed settings shared where necessary. |
-| tests/ and testdata/ | Reference model, fixture manifests and opt-in device tests. Never commit private clips. |
-| evidence/ | Future redacted run records and compatibility decisions. |
-
-These are suggested paths. Create them only as the implementation needs them. The recorder depends on its reviewed native mux libraries. It must run without the editor or its export executable.
+Kerwham's original source code is available under the [MIT License](LICENSE). The bundled Space Grotesk fonts use the [SIL Open Font License 1.1](brand/fonts/OFL.txt). FFmpeg and other third-party dependencies retain their own licenses.
