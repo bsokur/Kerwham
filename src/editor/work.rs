@@ -183,7 +183,7 @@ pub(super) enum Task {
     Delete(Entry),
 }
 pub(super) enum Reply {
-    Rows(Vec<Entry>, u64, Option<u64>),
+    Rows(Vec<Entry>, Result<(u64, Option<u64>)>),
     Image(usize, Option<Vec<u8>>),
     Opened(Arc<Clip>),
     Published(PathBuf),
@@ -197,9 +197,12 @@ impl Task {
             Self::Scan(folder) => {
                 let rows = gallery::scan(&folder, job)?;
                 job.check()?;
-                let used = gallery::usage(&folder)?;
-                let limit = gallery::limit(&folder)?;
-                Ok(Reply::Rows(rows, used, limit))
+                // A broken settings file blocks writing. Still allow an
+                // already successful scan to be reviewed and cleaned up.
+                let budget = gallery::usage(&folder)
+                    .and_then(|used| gallery::limit(&folder).map(|limit| (used, limit)));
+                job.check()?;
+                Ok(Reply::Rows(rows, budget))
             }
             Self::Image(index, entry) => {
                 let result = thumbnail(&entry, job);
@@ -227,6 +230,9 @@ pub(super) struct Worker {
 impl Worker {
     pub fn busy(&self) -> bool {
         self.handle.is_some()
+    }
+    pub fn images_only(&self) -> bool {
+        self.imaging && matches!(self.pending, None | Some(Task::Image(..)))
     }
     pub fn progress(&self) -> u8 {
         self.job.percent()
@@ -257,6 +263,14 @@ impl Worker {
     pub fn cancel(&mut self) {
         self.pending = None;
         self.job.cancel();
+    }
+    pub fn hide_images(&mut self) {
+        if matches!(self.pending, Some(Task::Image(..))) {
+            self.pending = None;
+        }
+        if self.imaging {
+            self.job.cancel();
+        }
     }
     pub fn poll(&mut self) -> Result<Option<Reply>> {
         if !self.handle.as_ref().is_some_and(JoinHandle::is_finished) {

@@ -127,6 +127,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         };
         match msg {
             WM_CLOSE => post(CLOSE),
+            WM_SIZE => post(VISIBILITY),
             WM_COMMAND if lp.0 != 0 => {
                 let code = (wp.0 >> 16) as u32;
                 if code == BN_CLICKED || code == EN_CHANGE {

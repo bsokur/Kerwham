@@ -14,6 +14,7 @@ const NOTICE: u16 = 4;
 const TITLE: u16 = 5;
 const SUB: u16 = 6;
 const BACK: u16 = 7;
+const VISIBILITY: u16 = 8;
 const REFRESH: u16 = 10;
 const SORT: u16 = 11;
 const DIRECTION: u16 = 12;
@@ -87,6 +88,7 @@ struct App {
     mode: Mode,
     enabled: [bool; 3],
     preview: bool,
+    minimized: bool,
 }
 impl App {
     fn submit(&mut self, task: Task, notice: &str) -> Result<()> {
@@ -111,9 +113,7 @@ impl App {
     }
     fn page_view(&mut self) -> Result<()> {
         let f = &self.form;
-        if self.worker.imaging {
-            self.worker.cancel();
-        }
+        self.worker.hide_images();
         PICTURES.replace(Default::default());
         f.text(SORT, &format!("Sort by {}", SORTS[self.sort].1))?;
         f.text(
@@ -156,6 +156,9 @@ impl App {
         self.image(0)
     }
     fn image(&mut self, start: usize) -> Result<()> {
+        if self.minimized {
+            return Ok(());
+        }
         for i in start..COUNT {
             if let Some(row) = self.rows.get(self.page * COUNT + i)
                 && row
@@ -412,20 +415,28 @@ impl App {
             self.lock(false)?;
             self.edit(TICK)?;
         }
+        if self.minimized && matches!(done, Err(Error::Cancelled)) && !was_saving {
+            return Ok(());
+        }
         match done? {
-            Some(Reply::Rows(rows, used, limit)) => {
+            Some(Reply::Rows(rows, budget)) => {
                 self.rows = rows;
                 gallery::sort(&mut self.rows, SORTS[self.sort].0, self.descending);
-                let budget =
-                    limit.map_or_else(|| "Unlimited".into(), |n| format!("{} GiB limit", n >> 30));
-                self.form.text(
-                    BUDGET,
-                    &format!(
-                        "{} clips    /    {:.3} GiB    /    {budget}",
-                        self.rows.len(),
-                        used as f64 / 1073741824.
-                    ),
-                )?;
+                let label = match budget {
+                    Ok((used, limit)) => {
+                        let cap = limit.map_or_else(
+                            || "Unlimited".into(),
+                            |n| format!("{} GiB limit", n >> 30),
+                        );
+                        format!(
+                            "{} clips    /    {:.3} GiB    /    {cap}",
+                            self.rows.len(),
+                            used as f64 / 1073741824.
+                        )
+                    }
+                    Err(_) => format!("{} clips    /    Check storage settings", self.rows.len()),
+                };
+                self.form.text(BUDGET, &label)?;
                 self.form.text(
                     NOTICE,
                     if self.rows.is_empty() {
@@ -465,6 +476,21 @@ impl App {
         Ok(())
     }
     fn action(&mut self, id: u16) -> Result<()> {
+        if id == VISIBILITY {
+            // SAFETY: query only this form, which outlives dispatch.
+            let hidden = unsafe { IsIconic(self.form.hwnd) }.as_bool();
+            if self.minimized != hidden {
+                self.minimized = hidden;
+                if hidden {
+                    self.worker.hide_images();
+                    PICTURES.replace(Default::default());
+                } else if self.clip.is_none() && (!self.worker.busy() || self.worker.images_only())
+                {
+                    self.page_view()?;
+                }
+            }
+            return Ok(());
+        }
         if id == TICK {
             return self.tick();
         }
@@ -495,6 +521,7 @@ fn create(folder: PathBuf, clip: Option<Entry>) -> Result<App> {
         mode: Mode::Fast,
         enabled: [true; 3],
         preview: false,
+        minimized: false,
     };
     if let Some(entry) = clip {
         app.form.switch(false)?;

@@ -97,6 +97,17 @@ fn page_change_preview_cancel_and_publish() -> Result<()> {
         let _ = ShowWindow(app.form.hwnd, SW_SHOWNOACTIVATE);
     }
     pump(&mut app, |a| a.worker.imaging)?;
+    // SAFETY: minimize and restore only this test window.
+    unsafe {
+        let _ = ShowWindow(app.form.hwnd, SW_SHOWMINNOACTIVE);
+    }
+    pump(&mut app, |a| a.minimized && !a.worker.busy())?;
+    assert_eq!(PICTURES.with_borrow(|p| p.iter().flatten().count()), 0);
+    // SAFETY: restore the same live parent window.
+    unsafe {
+        let _ = ShowWindow(app.form.hwnd, SW_RESTORE);
+    }
+    pump(&mut app, |a| !a.minimized && a.worker.imaging)?;
     click(&mut app, SORT)?;
     click(&mut app, DIRECTION)?;
     click(&mut app, NEXT)?;
@@ -123,6 +134,26 @@ fn page_change_preview_cancel_and_publish() -> Result<()> {
         Err(Error::Cancelled)
     ));
     assert_eq!(fs::read_dir(&folder)?.count(), 6);
+    // Wait until the real muxer opens its partial destination, cancel
+    // from the form, then require the writer slot and staging area back.
+    click(&mut app, EXPORT)?;
+    let start = Instant::now();
+    while !fs::read_dir(&folder)?.flatten().any(|e| {
+        e.file_name().to_string_lossy().starts_with(".kerwham-")
+            && e.path().join("render.mp4").is_file()
+    }) {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(Error::Worker);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    click(&mut app, CANCEL)?;
+    assert!(matches!(
+        pump(&mut app, |a| !a.worker.busy()),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read_dir(&folder)?.count(), 6);
+    assert_eq!(fs::read(&source)?, bytes);
     // Run the muted player through normal EOF too. FFplay can emit a
     // status newline even when the child and the media are both healthy.
     click(&mut app, PREVIEW)?;
