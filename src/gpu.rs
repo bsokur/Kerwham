@@ -1,0 +1,354 @@
+//! BGRA to limited-range NV12 on the capture device's video processor.
+//! Only the MTA owner issues immediate-context work.
+use crate::Error;
+use std::mem::ManuallyDrop;
+use windows::{
+    Graphics::SizeInt32,
+    Win32::{
+        Foundation::RECT,
+        Graphics::{Direct3D11::*, Dxgi::Common::*},
+    },
+    core::Interface,
+};
+
+const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+const FULL: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 1920,
+    bottom: 1080,
+};
+
+fn fit(size: SizeInt32) -> Result<RECT, Error> {
+    let (w, h) = (size.Width, size.Height);
+    if !(2..=1920).contains(&w) || !(2..=1080).contains(&h) {
+        return Err(Error::Size);
+    }
+    let width = (1080 * w / h).min(1920) & !1;
+    let height = (1920 * h / w).min(1080) & !1;
+    if width == 0 || height == 0 {
+        return Err(Error::Size);
+    }
+    let left = ((1920 - width) / 2) & !1;
+    let top = ((1080 - height) / 2) & !1;
+    Ok(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+pub(crate) struct Converter {
+    video: ID3D11VideoDevice,
+    context: ID3D11VideoContext1,
+    processor: ID3D11VideoProcessor,
+    formats: ID3D11VideoProcessorEnumerator,
+    input: (u32, u32),
+    immediate: ID3D11DeviceContext,
+    bgra: ID3D11Texture2D,
+}
+impl Converter {
+    pub(crate) fn new(device: &ID3D11Device, size: SizeInt32) -> Result<Self, Error> {
+        let dest = fit(size)?;
+        let src = RECT {
+            right: size.Width,
+            bottom: size.Height,
+            ..Default::default()
+        };
+        let input = (
+            u32::try_from(src.right).map_err(|_| Error::Size)?,
+            u32::try_from(src.bottom).map_err(|_| Error::Size)?,
+        );
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputWidth: input.0,
+            InputHeight: input.1,
+            InputFrameRate: rate,
+            OutputWidth: 1920,
+            OutputHeight: 1080,
+            OutputFrameRate: rate,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let video = device.cast::<ID3D11VideoDevice>()?;
+        let black = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA {
+                    A: 1.0,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: descriptors, progressive stream zero and nonempty rectangles
+        // are local to this call. All COM references come from the same live
+        // device, remain on the owner and release automatically on any failure.
+        unsafe {
+            let immediate = device.GetImmediateContext()?;
+            let context = immediate.cast::<ID3D11VideoContext1>()?;
+            // WGC can return shader-only textures. A single reusable render
+            // target provides a supported processor view without CPU staging.
+            let mut bgra = None;
+            let texture = D3D11_TEXTURE2D_DESC {
+                Width: input.0,
+                Height: input.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            device.CreateTexture2D(&texture, None, Some(&mut bgra))?;
+            let bgra = bgra.ok_or(Error::Device)?;
+            let formats = video.CreateVideoProcessorEnumerator(&desc)?;
+            if !formats
+                .cast::<ID3D11VideoProcessorEnumerator1>()?
+                .CheckVideoProcessorFormatConversion(
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    RGB,
+                    DXGI_FORMAT_NV12,
+                    YUV,
+                )?
+                .as_bool()
+            {
+                return Err(Error::Device);
+            }
+            let processor = video.CreateVideoProcessor(&formats, 0)?;
+            context.VideoProcessorSetStreamFrameFormat(&processor, 0, desc.InputFrameFormat);
+            context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
+            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest));
+            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&FULL));
+            context.VideoProcessorSetStreamColorSpace1(&processor, 0, RGB);
+            context.VideoProcessorSetOutputColorSpace1(&processor, YUV);
+            context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            println!(
+                "D3D11 BGRA to NV12 1920 × 1080, Rec.709 limited. Active {} × {}",
+                dest.right - dest.left,
+                dest.bottom - dest.top
+            );
+            Ok(Self {
+                video,
+                context,
+                processor,
+                formats,
+                input,
+                immediate,
+                bgra,
+            })
+        }
+    }
+
+    /// Write one complete frame to a free NV12 array slice. Never retain the WGC input.
+    pub(crate) fn blit(
+        &mut self,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        slice: u32,
+    ) -> Result<(), Error> {
+        let mut a = D3D11_TEXTURE2D_DESC::default();
+        let mut b = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: exclusive descriptors, borrowed live textures and owned
+        // processor. GetDevice returns owned COM references released here.
+        unsafe {
+            src.GetDesc(&mut a);
+            dst.GetDesc(&mut b);
+            if src.GetDevice()? != self.processor.GetDevice()?
+                || dst.GetDevice()? != self.processor.GetDevice()?
+            {
+                return Err(Error::Device);
+            }
+        }
+        if a.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || a.SampleDesc.Count != 1
+            || a.Width < self.input.0
+            || a.Height < self.input.1
+            || b.Format != DXGI_FORMAT_NV12
+            || b.Width != 1920
+            || b.Height != 1080
+            || b.MipLevels != 1
+            || slice >= b.ArraySize
+        {
+            return Err(Error::Size);
+        }
+        let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let write = if b.ArraySize == 1 {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }
+        } else {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_VPOV {
+                        MipSlice: 0,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                    },
+                },
+            }
+        };
+        let mut input = None;
+        let mut output = None;
+        // SAFETY: checked dimensions, devices and subresources above. Both
+        // texture owners live through the synchronous command submission. D3D
+        // orders GPU use on this context. These out-slots own their references.
+        unsafe {
+            let rect = D3D11_BOX {
+                right: self.input.0,
+                bottom: self.input.1,
+                back: 1,
+                ..Default::default()
+            };
+            self.immediate
+                .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, src, 0, Some(&rect));
+            self.video.CreateVideoProcessorInputView(
+                &self.bgra,
+                &self.formats,
+                &read,
+                Some(&mut input),
+            )?;
+            self.video.CreateVideoProcessorOutputView(
+                dst,
+                &self.formats,
+                &write,
+                Some(&mut output),
+            )?;
+        }
+        let output = output.ok_or(Error::Device)?;
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(input.ok_or(Error::Device)?)),
+            ..Default::default()
+        };
+        // SAFETY: exactly one initialized stream with no temporal references.
+        // The binding models the view as ManuallyDrop. Reclaim it exactly once
+        // after Blt, including on HRESULT failure, before the frame can close.
+        let result = unsafe {
+            self.context.VideoProcessorBlt(
+                &self.processor,
+                &output,
+                0,
+                std::slice::from_ref(&stream),
+            )
+        };
+        drop(ManuallyDrop::into_inner(stream.pInputSurface));
+        Ok(result?)
+    }
+}
+
+pub(crate) fn target(device: &ID3D11Device) -> Result<ID3D11Texture2D, Error> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1920,
+        Height: 1080,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    // SAFETY: one GPU-only texture, no initial pointer. First use overwrites
+    // the entire output including the black border. Owner releases after blits.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.ok_or(Error::Device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a hardware D3D11 video processor"]
+    fn hardware_blit_uses_one_device() -> Result<(), Error> {
+        let device = crate::capture::device()?;
+        let mut converter = Converter::new(
+            &device,
+            SizeInt32 {
+                Width: 640,
+                Height: 480,
+            },
+        )?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 480,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let pixels = vec![0xff55aa55u32; 640 * 480];
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: 640 * 4,
+            SysMemSlicePitch: 0,
+        };
+        // SAFETY: single initialized BGRA plane with matching dimensions and pitch.
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
+        converter.blit(&texture.ok_or(Error::Device)?, &target(&device)?, 0)
+    }
+
+    #[test]
+    fn aspect_fit_centers_even_letterbox_and_pillarbox() -> Result<(), Error> {
+        assert_eq!(
+            fit(SizeInt32 {
+                Width: 1920,
+                Height: 1080
+            })?,
+            FULL
+        );
+        assert_eq!(
+            fit(SizeInt32 {
+                Width: 800,
+                Height: 600
+            })?,
+            RECT {
+                left: 240,
+                top: 0,
+                right: 1680,
+                bottom: 1080
+            }
+        );
+        assert_eq!(
+            fit(SizeInt32 {
+                Width: 1920,
+                Height: 800
+            })?,
+            RECT {
+                left: 0,
+                top: 140,
+                right: 1920,
+                bottom: 940
+            }
+        );
+        assert!(
+            fit(SizeInt32 {
+                Width: 0,
+                Height: i32::MAX
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+}

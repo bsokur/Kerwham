@@ -4,6 +4,7 @@
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
 mod capture;
+mod gpu;
 mod picker;
 mod stop;
 mod timing;

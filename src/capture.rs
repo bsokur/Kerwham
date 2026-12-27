@@ -26,8 +26,20 @@ use windows::{
     core::{HRESULT, Interface},
 };
 
-fn device(source: &Source) -> Result<ID3D11Device, Error> {
-    let adapter = source.adapter()?;
+pub(crate) fn device() -> Result<ID3D11Device, Error> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+    };
+    // SAFETY: each typed query returns one owned reference. Never select WARP.
+    let adapter: IDXGIAdapter1 = unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+        if adapter.GetDesc1()?.Flags != 0 {
+            return Err(Error::Device);
+        }
+        adapter
+    };
     let mut output = None;
     // SAFETY: factory supplied a live, non-software adapter. Explicit adapter
     // requires UNKNOWN. Only the local Option receives a new device reference.
@@ -91,7 +103,10 @@ fn frames(
     pool: &Direct3D11CaptureFramePool,
     gate: &Gate,
     size: SizeInt32,
+    device: &ID3D11Device,
 ) -> Result<(), Error> {
+    let mut converter = crate::gpu::Converter::new(device, size)?;
+    let output = crate::gpu::target(device)?;
     let mut clock = Clock::default();
     let mut received = 0_u64;
     let mut paced = 0_u64;
@@ -119,7 +134,8 @@ fn frames(
             Decision::End => break,
             Decision::Pace => paced += 1,
             Decision::Take(_pts) => {
-                let _texture = surface(&frame, size)?;
+                let texture = surface(&frame, size)?;
+                converter.blit(&texture, &output, 0)?;
                 submitted += 1;
             }
         }
@@ -129,7 +145,12 @@ fn frames(
     check(gate)
 }
 
-fn session(source: &Source, device: &IDirect3DDevice, size: SizeInt32) -> Result<(), Error> {
+fn session(
+    source: &Source,
+    device: &IDirect3DDevice,
+    size: SizeInt32,
+    d3d: &ID3D11Device,
+) -> Result<(), Error> {
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -157,7 +178,7 @@ fn session(source: &Source, device: &IDirect3DDevice, size: SizeInt32) -> Result
                         size.Width, size.Height
                     );
                     session.StartCapture()?;
-                    frames(source, &pool, &gate, size)
+                    frames(source, &pool, &gate, size, d3d)
                 })();
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
@@ -177,12 +198,21 @@ pub(crate) fn record(source: &Source) -> Result<(), Error> {
     if !(2..=1920).contains(&size.Width) || !(2..=1080).contains(&size.Height) {
         return Err(Error::Size);
     }
-    let device = device(source)?;
+    // Hybrid desktops can be composed on a different GPU. Bind all three
+    // application stages to the same high-performance device from the start.
+    let display = source.adapter()?;
+    // SAFETY: source validation returned an owned adapter, no pointers escape.
+    let display_id = unsafe { display.GetDesc1()? }.AdapterLuid;
+    println!(
+        "SDR display LUID {:08x}:{:08x}",
+        display_id.HighPart, display_id.LowPart
+    );
+    let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
     // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
     // on the MTA and closed after session and frame pool on every return path.
     let wrapped =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
-    let result = session(source, &wrapped, size);
+    let result = session(source, &wrapped, size, &device);
     result.and(wrapped.Close().map_err(Error::from))
 }
