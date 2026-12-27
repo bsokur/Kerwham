@@ -14,14 +14,15 @@
   <a href="evidence/M0.md">Video report</a> ·
   <a href="evidence/M0b.md">Audio report</a> ·
   <a href="evidence/M1.md">Replay core</a> ·
-  <a href="evidence/M2.md">M2 report</a>
+  <a href="evidence/M2.md">M2 report</a> ·
+  <a href="evidence/M3.md">M3 report</a>
 </p>
 
 Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with separate audio tracks or **F9** to save one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
-**M3 is in progress.** Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset. Automatic game capture, sign-in startup, additional presets, storage limits and the diagnostics view remain future work.
+**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset. Automatic game capture, sign-in startup, additional presets, storage limits and the diagnostics view remain future work.
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
