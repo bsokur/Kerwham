@@ -1,4 +1,4 @@
-//! Portable, single-coordinator replay engine. No devices, file I/O or implicit clock.
+//! Portable replay engine and clip editing rules. No devices, file I/O or implicit clock.
 //! Build with `--no-default-features` to omit the native diagnostic and SDK.
 //!
 //! Times share a signed session origin. Payloads use one pool per recorder.
@@ -43,6 +43,7 @@
 #![deny(missing_docs)]
 
 mod avc_sample;
+pub mod edit;
 #[cfg(test)]
 mod fixture;
 mod index;
