@@ -48,6 +48,8 @@ pub(crate) struct Controls {
     window: Option<HWND>,
     subscribed: bool,
     keys: i32,
+    #[cfg(test)]
+    pub(crate) message_time: std::cell::Cell<u32>,
 }
 
 impl Controls {
@@ -81,6 +83,8 @@ impl Controls {
                 window: None,
                 subscribed: false,
                 keys: 0,
+                #[cfg(test)]
+                message_time: std::cell::Cell::new(0),
             };
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -111,6 +115,10 @@ impl Controls {
             }
             Ok(owner)
         }
+    }
+
+    pub(crate) fn shortcuts_enabled(&self) -> bool {
+        self.keys != 0
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -156,8 +164,10 @@ impl Controls {
                     return Some(Event::Stop);
                 }
                 if Some(msg.hwnd) == self.window && msg.message == WM_HOTKEY {
+                    #[cfg(test)]
+                    self.message_time.set(msg.time);
                     return match msg.wParam.0 {
-                        1 => Some(Event::Video),
+                        1 if self.shortcuts_enabled() => Some(Event::Video),
                         2 if self.keys == 2 => Some(Event::Audio),
                         _ => None,
                     };
@@ -219,6 +229,17 @@ mod tests {
         }
         assert!(privacy(WM_POWERBROADCAST, SUSPEND));
         assert!(!privacy(WM_HOTKEY, 1));
+    }
+
+    #[test]
+    #[ignore = "uses an interactive Windows notification window without shortcut registration"]
+    fn notifications_alone_cannot_start_a_save() -> Result<(), Error> {
+        let c = Controls::notifications_only()?;
+        for audio in [false, true] {
+            c.press(audio)?;
+            assert_eq!(c.poll(), None);
+        }
+        Ok(())
     }
 
     #[test]

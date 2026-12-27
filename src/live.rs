@@ -333,6 +333,14 @@ impl<'a> Session<'a> {
                     #[cfg(test)]
                     if let Some(start) = self.posted.take() {
                         self.acknowledged.push(start.elapsed());
+                    } else {
+                        // SAFETY: MSG.time and this zero-argument tick counter
+                        // share a wrapping millisecond time base. Only the
+                        // registered command's timestamp is inspected.
+                        let now =
+                            unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+                        let ms = now.wrapping_sub(self.controls.message_time.get());
+                        self.acknowledged.push(Duration::from_millis(u64::from(ms)));
                     }
                 }
                 Err(e) => {
@@ -400,14 +408,18 @@ impl<'a> Session<'a> {
         if self.controls.stopped() {
             return Err(Error::Cancelled);
         }
-        println!(
-            "Capture active. F{} saves video. Ctrl+C stops and clears history.",
-            opts.video_key
-        );
-        if let Some(k) = opts.audio_key() {
-            println!("F{k} saves up to 15 s of {:?}.", opts.chosen);
+        if self.controls.shortcuts_enabled() {
+            println!(
+                "Capture active. F{} saves video. Ctrl+C stops and clears history.",
+                opts.video_key
+            );
+            if let Some(k) = opts.audio_key() {
+                println!("F{k} saves up to 15 s of {:?}.", opts.chosen);
+            } else {
+                println!("Audio shortcut disabled. {:?} is off.", opts.chosen);
+            }
         } else {
-            println!("Audio shortcut disabled. {:?} is off.", opts.chosen);
+            println!("Capture active. Saving disabled.");
         }
         let heartbeat = Cell::new(None);
         let still = Cell::new(false);
@@ -548,5 +560,9 @@ fn seconds(ticks: i64) -> f64 {
 
 #[cfg(test)]
 mod endurance;
+#[cfg(test)]
+mod keyboard;
+#[cfg(test)]
+mod real_inputs;
 #[cfg(test)]
 mod tests;

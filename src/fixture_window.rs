@@ -42,6 +42,13 @@ impl Window {
         Self::spawn("testsrc2=s=320x180:r=60[out0];anullsrc=r=48000:cl=stereo[out1]")
     }
 
+    pub(crate) fn marker_window() -> Result<Self, Error> {
+        // Flash and a quiet 100 ms, 997 Hz pulse every five seconds.
+        Self::spawn(
+            "color=c=black:s=320x180:r=30,drawbox=c=white:t=fill:enable='lt(mod(t,5),0.1)'[out0];aevalsrc='if(lt(mod(t,5),0.1),0.125*sin(2*PI*997*t),0)':s=48000[out1]",
+        )
+    }
+
     fn spawn(graph: &str) -> Result<Self, Error> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let title = format!(
@@ -65,7 +72,11 @@ impl Window {
                 "-left",
                 "8",
                 "-top",
-                "32",
+                if graph.contains("drawbox") {
+                    "240"
+                } else {
+                    "32"
+                },
                 "-window_title",
                 &title,
                 "-volume",
