@@ -211,6 +211,8 @@ fn frames(
     let mut pressure = 0_u64;
     let mut last = Instant::now();
     let start = last;
+    #[cfg(feature = "allocation-trace")]
+    crate::allocations::mark("start");
     loop {
         check(gate)?;
         if last.elapsed() > Duration::from_secs(2) || start.elapsed() > Duration::from_secs(35) {
@@ -271,6 +273,8 @@ fn frames(
         }
         received += 1;
     }
+    #[cfg(feature = "allocation-trace")]
+    crate::allocations::mark("cutoff");
     cadence.report();
     println!(
         "WGC received={received} paced={paced} capacity skips={pressure} accepted={}",
@@ -316,7 +320,6 @@ fn session(
                 })();
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
-
                 gate.retire();
                 active.and(revoked.map_err(Error::from)).and(check(&gate))
             }

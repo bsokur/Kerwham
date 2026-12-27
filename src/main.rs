@@ -3,6 +3,8 @@
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
+#[cfg(feature = "allocation-trace")]
+mod allocations;
 mod avc;
 mod capture;
 mod encoder;
@@ -140,7 +142,10 @@ fn run() -> Result<(), Error> {
     })
 }
 fn main() -> ExitCode {
-    match run() {
+    let outcome = run();
+    #[cfg(feature = "allocation-trace")]
+    allocations::mark("shutdown");
+    match outcome {
         Ok(()) => {
             println!("Kerwham! Saved Kerwham-M0.mp4. Verified 30 seconds of video only.");
             ExitCode::SUCCESS
