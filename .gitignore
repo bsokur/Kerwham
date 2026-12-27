@@ -1,0 +1,8 @@
+/target/
+*.mp4
+*.h264
+*.part
+*.etl
+*.pdb
+*.dll
+*.exe
