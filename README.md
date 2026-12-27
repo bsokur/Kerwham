@@ -8,26 +8,28 @@
 <p align="center">
   <a href="#status">Status</a> ·
   <a href="#build">Build</a> ·
-  <a href="#record-a-test-clip">Record</a> ·
+  <a href="#live-replay">Live replay</a> ·
   <a href="#verification">Verify</a> ·
   <a href="evidence/M0.md">Video report</a> ·
   <a href="evidence/M0b.md">Audio report</a> ·
-  <a href="evidence/M1.md">Replay report</a>
+  <a href="evidence/M1.md">Replay core</a> ·
+  <a href="evidence/M2.md">M2 report</a>
 </p>
 
-Kerwham is a Windows recording prototype. The console records 30 seconds of video from a window you choose. A portable Rust library keeps encoded video and audio in memory and selects a playable clip from recent history.
+Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with separate audio tracks or **F9** to save one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
-**M1 passed the replay core tests.** M0 and M0b passed on Windows 11 with a Radeon RX 6800M. The console remains a diagnostic tool. Connecting the replay library to live capture and the save shortcuts is [planned for M2](docs/15-delivery.md).
+**M2 is a working console prototype. Hardware verification is incomplete.** The [M2 report](evidence/M2.md) covers live window capture, process audio, shortcut handling and recovery tests on a Radeon RX 6800M. M0, M0b and the portable M1 core passed their earlier checks. Live three-source synchronization and recovery from a real game crash still need verification.
 
 | Run | What it does |
 | :--- | :--- |
+| [`kerwham.exe --m2`](#live-replay) | Starts a manual replay session. Game audio is on by default. Microphone and desktop Discord are separate opt-ins. |
 | [`kerwham.exe`](#record-a-test-clip) | Opens the Windows picker and records one selected window. The console shows when recording is active. Press **Ctrl+C** to cancel. |
 | [`kerwham.exe --m0b`](#test-multitrack-audio) | Generates eight MP4s covering every combination of Game, Microphone and Discord, plus five single-source M4As. |
 | `kerwham.exe --m0b-audio` | Generates only the M4As. No video device is needed. |
 
-**The audio sources are synthetic.** None of these modes records your microphone, game audio or Discord conversations.
+Only `--m2` records live sound. The M0 video test and M0b generated clips never open a microphone or a process audio stream.
 
 ### M1 · Replay core
 
@@ -98,6 +100,41 @@ cargo build --release --locked
 ```
 
 The [build script](build.rs) copies four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
+
+## Live replay
+
+Build the Windows diagnostic, then run these commands in PowerShell 7 from the checkout. The new console uses a fresh local folder for clips. Keep that console focused until the Windows picker appears. Select one non-sensitive, visible SDR window up to 1920 × 1080. Keep its size and display fixed.
+
+```powershell
+$exe = (Resolve-Path .\target\release\kerwham.exe).Path
+$clips = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "Kerwham\Clips\$([guid]::NewGuid())") -Force
+$clips.FullName
+Start-Process conhost.exe -WorkingDirectory $clips.FullName -ArgumentList ('"{0}" --m2' -f $exe) -Wait
+```
+
+| Control | Result |
+| :--- | :--- |
+| **F8** | Save the available history as H.264 MP4, starting at an independent frame. Each enabled source gets a labeled AAC track. |
+| **F9** | Save up to 15 seconds of complete AAC packets from the chosen source as M4A. This works during warm-up and on a static picture. |
+| **Ctrl+C** | Stop inputs, clear history and cancel unfinished work before publication. A new session requires a new selection. |
+
+The console shows actual history. One save runs at a time. Wait for **Saved** before leaving. A Busy request creates no second job. Saves go to the working directory and never replace an existing clip.
+
+### Choose sources and shortcuts
+
+Append options after `--m2` inside the quoted command above. For example, `--m2 --mic --discord --audio mic --history 60` enables all three sources and assigns F9 to the microphone.
+
+| Option | Scope |
+| :--- | :--- |
+| `--no-game` | Disable game process audio, including in-game voice. With no other sources this gives video only. |
+| `--mic` | Choose a numbered microphone in the console. It can record nearby people. |
+| `--discord` | Include one verified desktop Discord process tree. This can record calls, alerts and other sounds. Browser tabs and ambiguous or overlapping process trees are refused. |
+| `--audio game`, `--audio mic` or `--audio discord` | Choose the F9 source. Game is the default. A disabled source leaves that shortcut unbound. |
+| `--history 15` through `--history 300` | Request seconds of history. Default 120. Memory limits can shorten it. |
+| `--video-key F6 --audio-key F7` | Change bindings independently within F1–F11. A conflict stops setup. |
+| `--grace 0` through `--grace 60` | Set the recovery window in seconds. Default 30. Zero disables it. |
+
+Lock, sleep, a changed source or an ordinary exit ends the session and clears history. If Windows confirms a game crash, Kerwham stops every input and lets you save already buffered media during a countdown. Saving never extends it. **Ctrl+C** discards the remaining history. Missing or late crash evidence means the history is discarded.
 
 ## Record a test clip
 
@@ -181,10 +218,10 @@ Run the device-independent tests with the same SDK configuration.
 cargo test --locked
 ```
 
-Run the Windows AAC encoder test and the two GPU tests separately on a compatible system.
+The following opt-in tests open generated windows, play a quiet test tone and register F8/F9 temporarily. Keep the windows visible for the full run. These commands omit the private input and installed Discord checks. See the [M2 test procedure](evidence/M2.md#reproduce-the-checks) for those and independent file verification.
 
 ```powershell
-cargo test --release --locked -- --ignored --test-threads=1
+cargo test --release --locked --bin kerwham -- --ignored --test-threads=1 --skip private_inputs_in_memory_only --skip signed_discord_is_distinct_and_live
 ```
 
 See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the acceptance criteria for [M0](FIRST-TASK.md), [M0b](templates/multitrack-proof.md) and [M1](templates/acceptance.md#reusable-deterministic-test-cases).

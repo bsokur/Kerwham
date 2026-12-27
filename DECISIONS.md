@@ -34,10 +34,12 @@ The owner approved all seven product decisions and related recommendations. The 
 | D14 | Update detailed diagnostics only while visible. Compare paired resource traces, startup and publication times. Adaptive 60 to 30 fps is opt-in and event-driven. | Repeatable data warrants a different threshold or recovery behavior. |
 | D15 | Follow [the Git policy](GIT.md). Keep each logical change buildable, tested and separately reviewable throughout the history. | If a split breaks intermediate revisions, regroup the coupled edits. If a merge would flatten independent work, split the review. |
 | D16 | Use [Kerwham](BRAND.md) for the product, kerwham for the package and intended repository, and kerwham.exe for the M0 diagnostic. Add kerwham-editor.exe at M4. | Revisit the public name if rights or distribution checks uncover a conflict. The design kit grants no release approval. |
+| D17 | [M2](evidence/M2.md) binds one manual selection per launch. Pin the game and optional Discord process objects. Require a matching local Application Error record and signaled game handle before freezing. Missing evidence discards history. | Revisit when measured crash coverage warrants another independent Windows signal. |
+| D18 | Keep a fixed allowance within the 176 MiB ceiling for synchronous encoder conversion and writer staging. Charge every retained replay packet to the remaining shared pool. | Change the allowance only with measured bounds on the largest simultaneously live buffers. |
 
 ## Verification still needed
 
-- Exercise the [M1 replay core](evidence/M1.md) with live encoder callbacks, source permission changes and a real stalled file writer in M2. The portable tests inject time and source termination decisions.
+- Extend the [live replay checks](evidence/M2.md) to physical endpoint revocation, a stalled disk writer and independently marked, simultaneous live sources.
 - Repeat the [video](evidence/M0.md) and [multitrack](evidence/M0b.md) proofs on other Windows configurations. Check reader support for track labels, defaults and delayed starts before relying on those behaviors for live audio. Native redistribution review remains open.
 - Verify how well the OS signals distinguish a crash from a normal exit, process replacement or a window that merely closed. When evidence is inconclusive, discard history.
 - Confirm editor playback and output accuracy with actual track labels, gain controls, middle cuts and common players.
