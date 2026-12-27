@@ -23,6 +23,8 @@ Compare against the last accepted release on the same machine. Investigate incre
 
 Repeat matched trials when noise overlaps a threshold. Mark unresolved results inconclusive. Investigate regressions inside absolute budgets and retain evidence.
 
+Use [Test-M3Regression.ps1](../tools/Test-M3Regression.ps1) with `-SelfTest` to check each review trigger. Pass the rows from [Measure-M2.ps1](../tools/Measure-M2.ps1) with `-Trace $rows` to compare the common recorder workload. This fixture measures process private bytes, console startup and receipt times. Tray readiness, private working set and in-game performance require separate measurements.
+
 ---
 
 References · [S19](sources.md#s19) · [S20](sources.md#s20) · [S21](sources.md#s21) · [S48](sources.md#s48)
