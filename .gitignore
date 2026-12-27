@@ -1,8 +1,54 @@
+# Cargo and native build outputs. Keep Cargo.lock under version control.
 /target/
+*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+
+# Local recordings, raw frames, sidecars and partial writes
+/M0-output/
 *.mp4
 *.h264
+*.mkv
+*.mov
+*.webm
+*.nv12
+*.yuv
+*.aac
+*.m4a
+*.mp3
+*.wav
 *.part
+kerwham-mux-*.tmp
+
+# Raw diagnostics. Keep sanitized reports in evidence/.
+*.log
 *.etl
-*.pdb
-*.dll
-*.exe
+*.dmp
+*.mdmp
+
+# Local configuration, Cargo credentials and signing keys
+.env
+.env.*
+!.env.example
+.cargo/credentials
+.cargo/credentials.toml
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local editor and OS state
+.vs/
+.idea/
+.vscode/settings.json
+.vscode/launch.json
+*.user
+*.suo
+Desktop.ini
+Thumbs.db
+.DS_Store
