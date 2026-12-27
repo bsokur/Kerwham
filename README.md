@@ -20,7 +20,11 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M2 is a working console prototype. Hardware verification is incomplete.** The [M2 report](evidence/M2.md) covers live window capture, process audio, shortcut handling and recovery tests on a Radeon RX 6800M. M0, M0b and the portable M1 core passed their earlier checks. Live three-source synchronization and recovery from a real game crash still need verification.
+**M2 is a working Windows console prototype. It has not passed verification.** The two-hour test completed, but the median Windows handle count rose from 1,417 to 1,420. Replay memory was released on stop. The handle increase remains unexplained.
+
+On a Radeon RX 6800M, Kerwham saved 100 consecutive clips that decoded and passed seek checks. Held F8 and F9 each produced one save in a controlled retest. Recovery worked when a disposable Windows application crashed.
+
+The [M2 report](evidence/M2.md) separates hardware results from generated signals. The 30-minute sync test used distinct test tones. Timing and isolation with a real microphone and a remote Discord speaker still need verification. M0, M0b and the portable M1 core passed their earlier checks.
 
 | Run | What it does |
 | :--- | :--- |
@@ -118,7 +122,7 @@ Start-Process conhost.exe -WorkingDirectory $clips.FullName -ArgumentList ('"{0}
 | **F9** | Save up to 15 seconds of complete AAC packets from the chosen source as M4A. This works during warm-up and on a static picture. |
 | **Ctrl+C** | Stop inputs, clear history and cancel unfinished work before publication. A new session requires a new selection. |
 
-The console shows actual history. One save runs at a time. Wait for **Saved** before leaving. A Busy request creates no second job. Saves go to the working directory and never replace an existing clip.
+Keep the selected window open and unminimized. Minimizing it ends capture and clears the buffer. The console shows how much history is available and warns when a long request is likely to exceed memory. One save runs at a time. Wait for **Saved** before leaving. A Busy request creates no second job. Saves go to the working directory and never replace an existing clip.
 
 ### Choose sources and shortcuts
 
@@ -130,11 +134,11 @@ Append options after `--m2` inside the quoted command above. For example, `--m2 
 | `--mic` | Choose a numbered microphone in the console. It can record nearby people. |
 | `--discord` | Include one verified desktop Discord process tree. This can record calls, alerts and other sounds. Browser tabs and ambiguous or overlapping process trees are refused. |
 | `--audio game`, `--audio mic` or `--audio discord` | Choose the F9 source. Game is the default. A disabled source leaves that shortcut unbound. |
-| `--history 15` through `--history 300` | Request seconds of history. Default 120. Memory limits can shorten it. |
+| `--history 15` through `--history 300` | Request seconds of history. Default 120. A 300-second request retained about 131 seconds in the moving-window test. |
 | `--video-key F6 --audio-key F7` | Change bindings independently within F1–F11. A conflict stops setup. |
 | `--grace 0` through `--grace 60` | Set the recovery window in seconds. Default 30. Zero disables it. |
 
-Lock, sleep, a changed source or an ordinary exit ends the session and clears history. If Windows confirms a game crash, Kerwham stops every input and lets you save already buffered media during a countdown. Saving never extends it. **Ctrl+C** discards the remaining history. Missing or late crash evidence means the history is discarded.
+Lock, sleep, a changed source or an ordinary exit ends the session and clears history. On a game crash, Kerwham stops every input. A matching Windows error report and confirmation that the original process exited let you save buffered clips during a countdown. Saving never extends it. **Ctrl+C** discards the remaining history. Missing or late crash evidence means the history is discarded.
 
 ## Record a test clip
 
@@ -218,10 +222,11 @@ Run the device-independent tests with the same SDK configuration.
 cargo test --locked
 ```
 
-The following opt-in tests open generated windows, play a quiet test tone and register F8/F9 temporarily. Keep the windows visible for the full run. These commands omit the private input and installed Discord checks. See the [M2 test procedure](evidence/M2.md#reproduce-the-checks) for those and independent file verification.
+The following opt-in tests use a generated window, a quiet test tone and temporary F8/F9 registrations. Leave the windows open and avoid those keys during the tests. See the [M2 test procedure](evidence/M2.md#reproduce-the-checks) for the 100-save run, long tests, independent decoders and consent-sensitive checks.
 
 ```powershell
-cargo test --release --locked --bin kerwham -- --ignored --test-threads=1 --skip private_inputs_in_memory_only --skip signed_discord_is_distinct_and_live
+cargo test --release --locked --bin kerwham replay_and_source_loss -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked --bin kerwham busy_encoder_skips_raw_frames_and_resumes -- --ignored --test-threads=1 --nocapture
 ```
 
 See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the acceptance criteria for [M0](FIRST-TASK.md), [M0b](templates/multitrack-proof.md) and [M1](templates/acceptance.md#reusable-deterministic-test-cases).
