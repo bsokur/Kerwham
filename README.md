@@ -9,20 +9,24 @@
   <a href="#status">Status</a> ·
   <a href="#build">Build</a> ·
   <a href="#desktop-controls">Desktop</a> ·
+  <a href="#gallery-and-clip-editor">Editor</a> ·
   <a href="#live-replay">Console</a> ·
   <a href="#verification">Verify</a> ·
   <a href="evidence/M0.md">Video report</a> ·
   <a href="evidence/M0b.md">Audio report</a> ·
   <a href="evidence/M1.md">Replay core</a> ·
   <a href="evidence/M2.md">M2 report</a> ·
-  <a href="evidence/M3.md">M3 report</a>
+  <a href="evidence/M3.md">M3 report</a> ·
+  <a href="evidence/M4.md">M4 report</a>
 </p>
 
 Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with separate audio tracks or **F9** to save one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
-**M3 recording controls are implemented.** Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, Discord, rate reduction, storage limits and save sounds are all opt-in.
+**M4 adds a local [gallery and clip editor](#gallery-and-clip-editor).** Trim a replay, cut out a middle section, adjust each audio track and preview the result. Export a new MP4, M4A, WAV or MP3. The [focused M4 checks](evidence/M4.md) covered generated markers, cancellation and a live recording on a Radeon RX 6800M. Preview renders the selection before playback, so long edits take time to open.
+
+Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, Discord, rate reduction, storage limits and save sounds are all opt-in.
 
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
@@ -37,6 +41,7 @@ The [M2 report](evidence/M2.md) separates hardware results from generated signal
 | Run | What it does |
 | :--- | :--- |
 | [`kerwham.exe` or `kerwham.exe --m3`](#desktop-controls) | Opens settings and the system tray. A second launch shows the existing window. |
+| [`kerwham-editor.exe`](#gallery-and-clip-editor) | Opens a local clip by absolute path or a folder with `--gallery`. The recorder launches it on demand. |
 | [`kerwham.exe --m2`](#live-replay) | Starts a manual replay session. Game audio is on by default. Microphone and desktop Discord are separate opt-ins. |
 | [`kerwham.exe --m0`](#record-a-test-clip) | Opens the Windows picker and records one selected window. The console shows when recording is active. Press **Ctrl+C** to cancel. |
 | [`kerwham.exe --m0b`](#test-multitrack-audio) | Generates eight MP4s covering every combination of Game, Microphone and Discord, plus five single-source M4As. |
@@ -114,6 +119,8 @@ cargo build --release --locked
 
 The [build script](build.rs) copies the Space Grotesk license and four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
 
+The same command builds `target\release\kerwham-editor.exe`. Keep both executables side by side. Leave the full SDK in place after building. The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe, FFplay and their seven DLLs in the SDK's original `bin` directory. Rebuild after moving the SDK.
+
 ## Desktop controls
 
 After the [Windows build](#windows-diagnostic), launch `target\release\kerwham.exe` or run the following in PowerShell.
@@ -143,6 +150,25 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 **Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+
+## Gallery and clip editor
+
+Choose **Open gallery** in settings or the tray. The gallery lists completed files in your clips folder, newest first. Cycle the sort button through date, name, size and type. Switch direction independently. Use **Page Up**, **Page Down** or the mouse wheel to browse, **F5** to refresh, and **Tab** and **Enter** to select an action. **Delete** asks for confirmation and permanently removes the named file. Closing the editor leaves replay running.
+
+1. Choose **Edit**. Enter start and end times in seconds or click the timeline to move the nearest handle. Fill in **Remove from** and **Resume at** to cut out the middle. The **Keep** line shows the actual ranges.
+2. For MP4, **Fast** copies video and moves each start forward to an independent frame. **Precise** keeps complete frames and re-encodes H.264 on the CPU. Recording stays on the GPU. Audio-only cuts use 48 kHz sample boundaries.
+3. Toggle each recorded track and set its level from 0 to 200%. MP4 combines enabled sources into one stereo AAC track. Mute everything for video only. With sound enabled, choose M4A, WAV or MP3 to extract audio. M4A copies unchanged AAC when one continuous selection fits whole packets.
+4. **Preview** renders and verifies a temporary copy using the same settings as export. In the player, press **Space** to pause, **Left** or **Right** to seek and **Q** to close. Use **Cancel** or **Escape** in the editor to stop work.
+5. **Export copy** creates a new `Kerwham-edit-…` file alongside the original after verification. The recorder and editor share one writer slot per folder. Wait for a busy write to finish before saving another clip. Save changes to the folder limit in **Storage** before exporting.
+
+To open a folder or clip directly from PowerShell, use one of these commands.
+
+```powershell
+& .\target\release\kerwham-editor.exe --gallery (Resolve-Path -LiteralPath (Read-Host 'Clips folder')).Path
+& .\target\release\kerwham-editor.exe (Resolve-Path -LiteralPath (Read-Host 'Clip file')).Path
+```
+
+The editor targets local Kerwham recordings up to ten minutes long. It supports H.264 without B-frames, AAC, 16-bit PCM WAV and MP3. [Input and resource limits](evidence/M4.md#limits-and-open-checks) also apply. Use **Open folder** to reach files in Explorer if the editor is unavailable.
 
 ## Live replay
 
@@ -254,6 +280,8 @@ Inspect the clip from the same PowerShell session. The first command checks the 
 ```
 
 ### Development checks
+
+The [M4 reproduction guide](evidence/M4.md#reproduce-the-checks) includes the editor tests, a recorder-to-gallery hardware check and the second-launch test.
 
 Run the device-independent tests with the same SDK configuration.
 
