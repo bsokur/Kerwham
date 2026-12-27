@@ -19,18 +19,19 @@ This build is a diagnostic tool. Audio, instant replay, hotkeys and editing are 
 
 ## M0 status
 
-> [!WARNING]
-> **M0 failed the frame-loss check.** Both recordings decoded successfully. Each exceeded the [1% limit for unexplained frame loss](templates/acceptance.md#verification-measurements).
+**Passed on the tested Windows 11 system with a Radeon RX 6800M.** All three 30-second recordings decoded in full and passed seeks at 15 and 29 seconds. Every source frame number between the first and last appeared exactly once.
 
-| Windows 11 · Radeon RX 6800M | Release | Allocation tracing enabled |
-| :--- | ---: | ---: |
-| Duration | 30.000 s | 30.000 s |
-| Average frame rate | 58.00 fps | 59.17 fps |
-| Missing source frames | 58 of 1,798 (3.23%) | 23 of 1,798 (1.28%) |
-| Frames decoded / submitted | 1,740 of 1,740 | 1,775 of 1,775 |
-| Decode errors | 0 | 0 |
+| Measurement | Release | Allocation trace | Independent D3D11 source |
+| :--- | ---: | ---: | ---: |
+| Duration | 30.000 s | 30.000 s | 30.000 s |
+| Frames decoded / submitted | 1,799 / 1,799 | 1,799 / 1,799 | 1,799 / 1,799 |
+| Missing IDs within the recorded span | 0 | 0 | 0 |
+| Longest frame interval | 16.690 ms | 16.692 ms | 16.693 ms |
+| Decode errors | 0 | 0 | 0 |
 
-Every missing frame number coincided with a gap in capture timestamps. The next step is to compare frame presentation times with Windows Graphics Capture delivery times to locate the loss. See the [M0 evidence](evidence/M0.md) for the hardware configuration, test procedure and limitations.
+The original runs missed 58 and 23 frames. Kerwham now requests updates without the extra Windows Graphics Capture interval, paces frames from their timestamps and checks hardware encoder readiness before taking the next frame. On the 59.94 Hz display, 1,799 frames fit in the recording window. Kerwham keeps their original timing.
+
+The [M0 hardware report](evidence/M0.md) includes the before-and-after tests, the independent presentation log comparison and the [1% frame-loss criterion](templates/acceptance.md#verification-measurements). Other GPUs and drivers remain unverified.
 
 ## Build
 
@@ -63,12 +64,13 @@ From the same shell, start the included moving test pattern. It needs `ffplay.ex
 Start-Process pwsh -WorkingDirectory $PWD.Path -ArgumentList '-NoProfile -File .\tools\M0-Motion.ps1 -Play'
 ```
 
-Once the pattern appears, return to PowerShell. Run the following from a checkout on a fixed local drive. Each run gets a fresh output directory. The visible console hosts the Windows picker.
+Once the pattern appears, return to PowerShell. Run the following from a checkout on a fixed local drive. Each run gets a fresh output directory. Press Enter in the new console to open the Windows picker. Keeping the console focused helps prevent the picker from closing immediately.
 
 ```powershell
-$exe = (Resolve-Path .\target\release\kerwham.exe).Path
+$env:KERWHAM_PROBE = (Resolve-Path .\target\release\kerwham.exe).Path
 $run = New-Item -ItemType Directory -Path (Join-Path .\M0-output ([guid]::NewGuid()))
-Start-Process conhost.exe -WorkingDirectory $run.FullName -ArgumentList ('"' + $exe + '"') -Wait
+$command = 'pwsh.exe -NoProfile -Command "Read-Host ''Press Enter to open the picker'' | Out-Null; & $env:KERWHAM_PROBE 2>&1 | Tee-Object probe.log"'
+Start-Process conhost.exe -WorkingDirectory $run.FullName -ArgumentList $command -Wait
 $clip = Join-Path $run.FullName 'Kerwham-M0.mp4'
 if (Test-Path -LiteralPath $clip) { Get-Item -LiteralPath $clip }
 ```
@@ -81,7 +83,7 @@ Kerwham requests 1080p at 60 fps and 10 Mb/s. It converts captured frames to lim
 
 ## Verification
 
-Inspect the clip from the same PowerShell session. The first command checks the video stream, timestamps, keyframes, full decode and seeks at 15 and 29 seconds. The second reads frame numbers from the test pattern and only applies to that source.
+Inspect the clip from the same PowerShell session. The first command checks the video stream, timestamps, keyframes, full decode and seeks at 15 and 29 seconds. The second reads the numbered strip on the test pattern. Check `MissingIds`, `Duplicates` and `UnmatchedTimeSteps` separately. For a source with its own timestamps, see the [D3D11 test procedure](evidence/M0.md#independent-presentation-check).
 
 ```powershell
 .\tools\Verify-M0.ps1 -Path $clip
