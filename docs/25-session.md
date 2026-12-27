@@ -1,0 +1,27 @@
+# Start, pause and recover a session
+
+At M3, the Kerwham tray provides settings, game selection and both save commands. Start idle on first launch. Running at login and recording approved games are independent switches, both off by default.
+
+## Pick a game once
+
+Offer eligible windows with recognizable application names. A manual choice authorizes this session only. A separate Remember this game action records an approval the user can inspect or revoke. Revalidate executable identity, owning process and current window before attaching. A title or recycled process ID alone cannot prove identity.
+
+| Event | Expected behavior | Acceptance check |
+| --- | --- | --- |
+| Login startup enabled | Launch one tray instance. Apply capture permissions separately. | A second launch activates existing controls. |
+| One approved match | Auto-start only when enabled and idle. | Disabling automatic capture leaves manual selection available. |
+| Uncertain or multiple candidates | Ask which game to capture. | Cancel leaves capture off. Another game never replaces an active source. |
+| F8 or F9 | F8 saves MP4. F9 saves up to 15 seconds of one track as M4A, defaulting to game audio. | Holding a key triggers once. A second request returns Busy. An unavailable chosen source disables F9. |
+| Save completed | Show the file, actual duration and Open folder. | Optional success sound defaults off. Play it only after publication. |
+
+Keep status, commands and errors keyboard accessible with visible focus and screen reader names. Provide text independent of sound and icon color. Allow rebinding. Pair “Ready for chaos.” with actual capture status, including Buffering when applicable.
+
+## When the game crashes
+
+Require a terminated process handle and a corroborating abnormal termination signal. A missing window or nonzero exit code alone is insufficient. Stop all inputs, cancel pending requests and freeze existing playable history. Show a countdown using a monotonic clock. Choose 0-60 seconds. Default to 30. Zero disables recovery.
+
+Never extend the deadline when saving. Expiry, dismissal, lock, sleep, pause or source change clears history. An ordinary exit or ambiguous window loss clears immediately. Test delayed callbacks, process ID reuse, saves just before expiry and a restart during recovery. Require a new session before accepting more media.
+
+---
+
+References · [S13](sources.md#s13) · [S58](sources.md#s58) · [S63](sources.md#s63) · [S64](sources.md#s64)

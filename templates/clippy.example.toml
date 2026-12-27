@@ -1,0 +1,4 @@
+# Copy or merge into clippy.toml when M0 starts. Levels live in Cargo.toml.
+allow-unwrap-in-tests = false
+allow-expect-in-tests = false
+allow-panic-in-tests = false

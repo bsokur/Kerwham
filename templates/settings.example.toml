@@ -1,0 +1,31 @@
+# Kerwham proposed schema 2. Settings only. This file does not grant any permission.
+schema_version = 2
+destination = "known_videos_folder"
+history_seconds = 120
+preset = "standard"
+automatic_fps_reduction = false
+crash_grace_seconds = 30
+storage_limit_gib = 0
+success_sound = false
+
+[startup]
+at_sign_in = false
+auto_capture = false
+approved_games = []
+
+[custom]
+height = 1080
+fps = 60
+video_mbps = 10
+
+[audio]
+game = true
+microphone = false
+discord = false
+microphone_device_id = ""
+discord_identity = ""
+shortcut_source = "game"
+
+[hotkeys]
+save_clip = "F8"
+save_audio = "F9"

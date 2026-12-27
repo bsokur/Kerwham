@@ -1,0 +1,43 @@
+# Kerwham decision record · Foundation 0.5
+
+The owner approved all seven product decisions and related recommendations. The design below replaces earlier conflicting defaults. Existing chapter numbers and R01 to R10 are retained. New workflows are R11 to R20. Numerical budgets remain hypotheses until measured.
+
+## Owner decisions
+
+| Request | Implementation decision | Stage and proof |
+| --- | --- | --- |
+| 1. Automatically capture games | Optional sign-in startup and separate automatic capture of explicitly approved games. Manual selection remains available. | M3 · T11 |
+| 2. Independent microphone, game and Discord | Three optional AAC sources, each with its own clock mapping, consent boundary and label. Original MP4 keeps sources separate. | M0b and M2 · T02, T05, T12 |
+| 3. Audio-only shortcut | F9 saves up to the last 15 s of the selected enabled source to M4A. No video required. F8 and F9 share the writer. | M2 · T04, T13 |
+| 4. Minimal gallery | Same process as editor. Sort local media, generate visible thumbnails on demand and confirm any removal. | M4 · T16 |
+| 5. Custom recording settings | Two presets and a custom choice of dimensions, fps, target bitrate and replay duration. Preview memory-limited duration. | M3 · T15 |
+| 6. Precise trim | Provide fast and frame-accurate video options. Audio-only precision is sample-based. Support a middle cut, per-track gain, mute and mixed export. | M4 · T08, T09, T17 |
+| 7. Open source on GitHub | Plan a public project after license, ownership, privacy, reproducibility and publication review. No GitHub activity in this task. | M5 · T20 |
+
+## Design tradeoffs
+
+| ID | Current choice and rationale | Reconsider when |
+| --- | --- | --- |
+| D01 | Windows 11 x64, SDR windowed or borderless first. Separate later Windows 10 qualification, with support status and per-process audio verified. | A second configuration passes its own full device matrix. |
+| D02 | One Rust package, portable core, native recorder and on-demand editor. No browser, always-on gallery, media database or plugin system. | Measurements show deployment or feature isolation needs separate packages. |
+| D03 | Windows capture, same-adapter D3D11 and hardware H.264. No injection or automatic CPU encoding. | A named driver failure warrants an isolated alternative proof. |
+| D04 | Shared encoded storage with one quota, one writer, immutable snapshots and bounded metadata. Evict whole old groups and display the actual coverage. | An independently measured design can extend history within the same resource budget. |
+| D05 | Replace the one-audio Windows MP4 sink with a pinned libavformat adapter. Keep Windows Media Foundation encoders. Preserve stream identity and separate AAC configuration. | M0b fails in supported readers. Fix timing and container details before considering another muxer. |
+| D06 | F8 and F9 reject overlap with Busy. A confirmed game crash stops all inputs and retains a temporary frozen view. Privacy invalidation overrides recovery. | Missing moments justify additional bounded concurrency or tests reveal stale capture. |
+| D07 | Fast copy uses valid boundaries. Precise export can re-encode in the editor. Explicitly render a selected mix for sharing. Allow WAV or MP3 alongside M4A. | Export accuracy, latency or distribution tests fail. |
+| D08 | One owner per mutable resource, bounded communication and deterministic shutdown. Avoid a general async runtime. | A workload shows a measurable reason to change coordination. |
+| D09 | Manual and automatic modes coexist. Confirm new game identity, microphone, Discord and startup separately. Fail closed on ambiguity. | Device testing identifies a reliable, narrower identity mechanism. |
+| D10 | Enforce a safe portable module. Document and lint native wrappers. Keep stable verification separate from optional development tools. | A package split allows stricter crate-level enforcement. |
+| D11 | Keep generated replay cases, barrier-controlled races and bounded synthetic validation. Use actual Windows hardware for media and resource claims. | Reproducible evidence identifies a gap in the coverage. |
+| D12 | Read-only PR checks. Candidate creation, public source and binary distribution remain separate decisions. | The owner designates a trusted release procedure. |
+| D13 | An optional folder quota blocks new files without automatic deletion. Two processes coordinate output reservations. Feedback is visual, with optional sound after success. | A separately approved retention policy is needed. |
+| D14 | Update detailed diagnostics only while visible. Compare paired resource traces, startup and publication times. Adaptive 60 to 30 fps is opt-in and event-driven. | Repeatable data warrants a different threshold or recovery behavior. |
+| D15 | Follow [the Git policy](GIT.md). Keep each logical change buildable, tested and separately reviewable throughout the history. | If a split breaks intermediate revisions, regroup the coupled edits. If a merge would flatten independent work, split the review. |
+| D16 | Use [Kerwham](BRAND.md) for the product, kerwham for the package and intended repository, and kerwham.exe for the M0 diagnostic. Add kerwham-editor.exe at M4. | Revisit the public name if rights or distribution checks uncover a conflict. The design kit grants no release approval. |
+
+## Verification still needed
+
+- Test the reference GPU path, multitrack muxing and native dependencies on a real Windows machine.
+- Verify how well the OS signals distinguish a crash from a normal exit, process replacement or a window that merely closed. When evidence is inconclusive, discard history.
+- Confirm editor playback and output accuracy with actual track labels, gain controls, middle cuts and common players.
+- Kerwham is selected. Check trademarks, domain and repository availability, confirm the public owner and choose the license and channel before publishing. MIT is proposed only for original source code.

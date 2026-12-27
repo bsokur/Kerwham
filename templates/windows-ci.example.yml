@@ -1,0 +1,58 @@
+# Inactive example. Read quality-gates.md before adapting this file for GitHub Actions.
+# Assumes the future repo has a pinned rust-toolchain.toml (including rustfmt and clippy),
+# a reviewed package manifest with the proposed lint policy, and a committed Cargo.lock.
+name: Kerwham Rust verification
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.event_name != 'schedule'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tracked build inputs
+        run: git ls-files --error-unmatch Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml
+      - name: Record the selected toolchain
+        run: rustup show active-toolchain
+      - name: Record the compiler and host
+        run: rustc --version --verbose
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint production and test targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit, integration and applicable documentation tests
+        run: cargo test --workspace --locked
+      - name: Documentation links and warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Optimized compilation only
+        run: cargo build --workspace --release --locked
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a tracked lockfile
+        run: git ls-files --error-unmatch Cargo.lock
+      - name: Install the audit tool outside the project
+        working-directory: ${{ runner.temp }}
+        run: cargo +stable install cargo-audit --version '=0.23.0' --locked
+      - name: Check the lockfile without building the project
+        working-directory: ${{ runner.temp }}
+        run: cargo +stable audit --file "$GITHUB_WORKSPACE/Cargo.lock"

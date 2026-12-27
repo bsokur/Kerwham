@@ -1,0 +1,28 @@
+{
+  "product": "Kerwham",
+  "pronunciation": "ker-WHAM",
+  "tagline": "Keep the chaos.",
+  "cargo_package": "kerwham",
+  "repository_name": "kerwham",
+  "windows_executable": "kerwham.exe",
+  "editor_from_m4": "kerwham-editor.exe",
+  "palette": {
+    "electric_mint": "#58F5B5",
+    "deep_charcoal": "#15171C"
+  },
+  "type": {
+    "family": "Space Grotesk",
+    "title_weight": 700,
+    "label_weight": 400
+  },
+  "mascot": {
+    "description": "A mischievous raccoon"
+  },
+  "optional_headlines": {
+    "capture_started": "Ready for chaos.",
+    "clip_published": "Kerwham!",
+    "audio_published": "Heard that.",
+    "pause_cleared": "Keeping it quiet.",
+    "gallery_loaded_empty": "Suspiciously quiet in here."
+  }
+}

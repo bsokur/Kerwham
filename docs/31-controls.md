@@ -1,0 +1,26 @@
+# Settings that explain the tradeoffs
+
+Keep a short first-run path. The Kerwham tray shows status, available history, Save clip, Save sound, Pause and clear, Open gallery, Settings and Quit. Put custom controls behind Advanced.
+
+## Proposed defaults
+
+| Setting | Default | Options and feedback |
+| --- | --- | --- |
+| Startup | Both switches off | Start at Windows sign-in and automatically record approved games independently. Show remembered games and Revoke. |
+| Quality | Standard | Standard uses 1080p60 at 10 Mb/s. Economy uses 720p30 at 4 Mb/s. Both require hardware H.264. |
+| Custom | Inactive | Choose 720p or 1080p, 30 or 60 fps and a target of 1 to 20 Mb/s in whole steps. Validate against the actual encoder. |
+| History | 120 seconds | Accept 15 to 300 whole seconds. Show estimated seconds before applying, plus the measured playable window while recording. |
+| Audio | Game only | Independently opt into a selected microphone and desktop Discord. Choose one enabled source for F9. No extra mixed track in the original. |
+| Controls | F8 and F9 | Rebind separately. Show conflicts. Optional short success sound is off. Text confirms the file and duration. |
+| Recovery | 30 seconds | Choose 0 to 60 seconds after confirmed game crash. Zero discards immediately. Show countdown and Discard. |
+| Resource limits | Conservative | Automatic 60 to 30 fps change is off. Storage cap is off. When set, show folder consumption in GiB and provide manual review. |
+
+## Changes during recording
+
+Confirm settings that invalidate history before applying. Reset once for a change in source, enabled tracks, dimensions, rate or bitrate. An in-progress sealed save retains its own settings. Lower history by evicting complete old groups and grow it by recording forward.
+
+A larger requested duration does not allocate more memory automatically. At 4 Mb/s, five minutes plus one AAC track needs about 154.8 MB before overhead. At 10 Mb/s the same request needs about 379.8 MB. Explain the difference and offer Economy. Never silently change the preset.
+
+---
+
+References · [S09](sources.md#s09) · [S13](sources.md#s13) · [S58](sources.md#s58)
