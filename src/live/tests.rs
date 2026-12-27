@@ -164,3 +164,58 @@ fn randomized_live_shortcuts() -> Result<(), Error> {
     assert!(session.acknowledged[94] <= Duration::from_millis(100));
     Ok(())
 }
+
+#[test]
+#[ignore = "uses real hardware codecs and local saves with a simulated confirmed game crash"]
+fn frozen_media_saves_without_live_producers() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let opts = options("--grace 30")?;
+    let dir = env::temp_dir().join(format!("kerwham-recovery-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let mut session = Session::new(&opts, dir.clone())?;
+    let mut video = Video::default();
+    // Interrupt a disposable fixture. Only finalized durations are eligible.
+    let stop = crate::hardware::synthetic(Some(90), |packet| video.push(&mut session, packet));
+    assert!(matches!(stop, Err(Error::Cancelled)));
+    drop(video);
+    let audio = crate::aac::encode(76, |_, block| block.fill(0))?;
+    for (i, unit) in audio.units.iter().enumerate() {
+        let ticks = |n: i64| n * 1024 * SECOND / 48_000;
+        let t = ticks(i as i64);
+        admit(
+            &mut session,
+            Track::Audio(Source::Game),
+            t,
+            ticks(i as i64 + 1) - t,
+            unit,
+        )?;
+    }
+    drop(audio);
+    assert_eq!(session.replay.state(), State::Ready);
+    // No real application is crashed. Inject only the decision at the
+    // identity boundary after all producers have closed.
+    let now = session.start.elapsed();
+    session.replay.exit(KEY, Exit::ConfirmedCrash, now)?;
+    let until = now + Duration::from_secs(30);
+    let bytes = session.replay.usage().bytes();
+    for audio in [false, true] {
+        assert_eq!(session.replay.state(), State::Frozen { until });
+        session.controls.press(audio)?;
+        assert!(session.service(false)?);
+        session.notify(true)?;
+        assert_eq!(session.replay.deadline(), Some(until));
+        assert_eq!(session.replay.usage().bytes(), bytes);
+    }
+    assert_eq!(session.saved.len(), 2);
+    assert!(session.saved[0].ends_with(".mp4"));
+    assert!(session.saved[1].ends_with(".m4a"));
+    session.replay.tick(until)?;
+    assert_eq!(session.replay.state(), State::Idle);
+    assert_eq!(session.replay.usage().bytes(), 0);
+    session.close()?;
+    for name in session.saved {
+        fs::remove_file(dir.join(name))?;
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
