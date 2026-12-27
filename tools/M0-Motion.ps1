@@ -42,6 +42,10 @@ $start.UseShellExecute = $false
 $start.RedirectStandardOutput = $true
 $start.CreateNoWindow = $true
 $source = @('-protocol_whitelist','file','-f','mov','-i',(Get-Item -LiteralPath $Path).FullName)
+$times = @(& (Join-Path $bin 'ffprobe.exe') -v error -show_entries packet=pts_time -of csv=p=0 @source)
+if ($LASTEXITCODE -ne 0 -or $times.Count -gt 65536) { throw 'Invalid timestamp stream.' }
+$unmatched = 0
+$longest = 0.0
 $filters = 'crop=1024:64:64:96,scale=16:1:flags=area,format=gray'
 $arguments = @('-nostdin','-v','error','-xerror','-err_detect','explode') + $source +
     @('-map','0:v:0','-vf',$filters,'-fps_mode','passthrough','-f','rawvideo','pipe:1')
@@ -54,6 +58,7 @@ try {
         $bytes = $reader.ReadBytes(16)
         if (!$bytes.Length) { break }
         if ($bytes.Length -ne 16 -or $frames -ge 65536) { throw 'Invalid marker stream.' }
+        if ($frames -ge $times.Count) { throw 'No packet time for a decoded frame.' }
         $id = 0
         foreach ($bit in 0..15) {
             $luma = $bytes[$bit]
@@ -64,6 +69,11 @@ try {
             $first = $id
         } else {
             $delta = ($id - $previous) -band 65535
+            $seconds = [double]$times[$frames] - [double]$times[$frames - 1]
+            $longest = [Math]::Max($longest,$seconds)
+            # Check each interval at the fixture's nominal cadence. A match
+            # localizes the missing ID to a time gap, not a specific cause.
+            if ($delta -ne [Math]::Round(60 * $seconds)) { $unmatched++ }
             if (!$delta) { $duplicates++ }
             if ($delta -gt 32767) { throw "Reversed frame IDs at frame $frames." }
             if ($delta -gt 1) {
@@ -76,7 +86,7 @@ try {
         $frames++
     }
     $decoder.WaitForExit()
-    if ($decoder.ExitCode -ne 0 -or $frames -lt 2 -or $duplicates -eq $frames - 1) {
+    if ($decoder.ExitCode -ne 0 -or $frames -ne $times.Count -or $frames -lt 2 -or $duplicates -eq $frames - 1) {
         throw 'No valid moving frame sequence.'
     }
     [pscustomobject]@{
@@ -85,6 +95,8 @@ try {
         LastId = $previous
         SourceFrameSpan = $frames + $missed - $duplicates
         MissingIds = $missed
+        UnmatchedTimeSteps = $unmatched
+        LongestStepMs = [Math]::Round(1000 * $longest, 3)
         Duplicates = $duplicates
         GapCount = $gaps
         LargestMissingRun = $maxMissed
