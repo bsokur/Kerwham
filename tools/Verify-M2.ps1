@@ -1,9 +1,10 @@
 #requires -Version 7.0
-# Read-only check of a retained synthetic replay_and_source_loss fixture.
+# Read-only check of the retained synthetic live replay fixtures.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)] [string] $Directory,
-    [switch] $Still
+    [switch] $Still,
+    [switch] $Randomized
 )
 
 Set-StrictMode -Version Latest
@@ -12,7 +13,13 @@ $bin = Join-Path $env:KERWHAM_FFMPEG 'bin'
 $folder = (Get-Item -LiteralPath $Directory).FullName
 if ($folder.StartsWith('\\')) { throw 'Choose a local synthetic test directory.' }
 $files = @(Get-ChildItem -LiteralPath $folder -File | Sort-Object Name)
-if ($files.Count -ne 3) { throw 'Expected exactly three clips.' }
+if ($Randomized) {
+    if ($files.Count -ne 100) { throw 'Expected exactly 100 clips.' }
+    $Still = [switch]::Present
+    # Sort by request number. A wall clock change cannot reorder the jobs.
+    $files = @($files | Sort-Object { [int]$_.BaseName.Split('-')[2] })
+    $seed = 0x27b18f1bL
+} elseif ($files.Count -ne 3) { throw 'Expected exactly three clips.' }
 
 function Invoke-Inspection([string] $Command, [string[]] $Arguments) {
     $result = & (Join-Path $bin "$Command.exe") @Arguments 2>&1
@@ -67,9 +74,15 @@ function Test-AccessUnits($File, $Packets) {
     }
 }
 
-for ($i = 0; $i -lt 3; ++$i) {
-    $video = $i -eq 1
+for ($i = 0; $i -lt $files.Count; ++$i) {
     $file = $files[$i]
+    $video = $i -eq 1
+    if ($Randomized) {
+        # Replay the seeded test commands independently of file extensions.
+        if ([int]$file.BaseName.Split('-')[2] -ne $i + 1) { throw 'Missing or duplicate request.' }
+        $seed = (1664525L * $seed + 1013904223L) -band 4294967295L
+        $video = $seed -lt 2147483648L
+    }
     $ext = if ($video) { '.mp4' } else { '.m4a' }
     if ($file.Extension -ne $ext) { throw 'Unexpected save order.' }
     $metadata = Invoke-Inspection ffprobe @('-v','error','-show_streams','-show_packets','-of','json',$file.FullName) | ConvertFrom-Json

@@ -175,10 +175,14 @@ fn randomized_live_shortcuts() -> Result<(), Error> {
         session.acknowledged[94],
         session.acknowledged[99]
     );
-    for file in session.saved {
-        fs::remove_file(dir.join(file))?;
+    if env::var_os("KERWHAM_KEEP_SYNTHETIC").is_some() {
+        println!("Synthetic test directory {}", dir.display());
+    } else {
+        for file in session.saved {
+            fs::remove_file(dir.join(file))?;
+        }
+        fs::remove_dir(dir)?;
     }
-    fs::remove_dir(dir)?;
     assert!(session.acknowledged[94] <= Duration::from_millis(100));
     Ok(())
 }
