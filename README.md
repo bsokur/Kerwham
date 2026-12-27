@@ -11,14 +11,15 @@
   <a href="#record-a-test-clip">Record</a> ·
   <a href="#verification">Verify</a> ·
   <a href="evidence/M0.md">Video report</a> ·
-  <a href="evidence/M0b.md">Audio report</a>
+  <a href="evidence/M0b.md">Audio report</a> ·
+  <a href="evidence/M1.md">Replay report</a>
 </p>
 
-Kerwham is a Windows recording prototype. The console can record a moving SDR window for 30 seconds and save a verified, video-only H.264 MP4. A separate offline mode tests three independent AAC tracks with generated video and audio.
+Kerwham is a Windows recording prototype. The console records 30 seconds of video from a window you choose. A portable Rust library keeps encoded video and audio in memory and selects a playable clip from recent history.
 
 ## Status
 
-**M0 and M0b passed on the tested Windows 11 system with a Radeon RX 6800M.** The current build is a diagnostic tool.
+**M1 passed the replay core tests.** M0 and M0b passed on Windows 11 with a Radeon RX 6800M. The console remains a diagnostic tool. Connecting the replay library to live capture and the save shortcuts is [planned for M2](docs/15-delivery.md).
 
 | Run | What it does |
 | :--- | :--- |
@@ -26,7 +27,20 @@ Kerwham is a Windows recording prototype. The console can record a moving SDR wi
 | [`kerwham.exe --m0b`](#test-multitrack-audio) | Generates eight MP4s covering every combination of Game, Microphone and Discord, plus five single-source M4As. |
 | `kerwham.exe --m0b-audio` | Generates only the M4As. No video device is needed. |
 
-**The audio sources are synthetic.** None of these modes records your microphone, game audio or Discord conversations. Live inputs, replay and the F8/F9 shortcuts are [planned for M2](docs/15-delivery.md).
+**The audio sources are synthetic.** None of these modes records your microphone, game audio or Discord conversations.
+
+### M1 · Replay core
+
+The [replay library](src/lib.rs) indexes H.264 groups and separate AAC tracks. A video selection begins on a verified independent frame and includes all enabled audio sources. An audio-only selection takes up to 15 seconds from one source, even before video is ready.
+
+| Replay test | Result |
+| :--- | :--- |
+| Generated traces | All 32,768 events matched the reference model |
+| 120 seconds requested at 183.4 s | Selected 63.0–183.4 s, starting on an IDR |
+| 300 seconds requested at 20 Mb/s plus three AAC tracks | Retained the last 72 seconds under the 176 MiB payload limit |
+| Writer stalled at the byte or packet limit | Cancellation requested, no early release, zero outstanding permits after cleanup |
+
+The [M1 report](evidence/M1.md) covers the 65,536-packet limit, privacy stops, crash recovery and measurements. These tests use a simulated clock. They do not measure game performance or live capture latency.
 
 ### M0b · Multitrack audio
 
@@ -52,6 +66,19 @@ The original runs missed 58 and 23 frames. Kerwham now requests updates without 
 The [M0 hardware report](evidence/M0.md) includes the before-and-after tests, the independent presentation log comparison and the [1% frame-loss criterion](templates/acceptance.md#verification-measurements). Other GPUs and drivers remain unverified.
 
 ## Build
+
+### Replay library only
+
+From a checkout with the [pinned Rust toolchain](rust-toolchain.toml), run the library and its tests without the Windows recorder, FFmpeg SDK or capture hardware.
+
+```powershell
+cargo build --release --no-default-features --locked
+cargo test --no-default-features --locked
+```
+
+See the [executable Rust examples](src/lib.rs) for a complete request, seal and release sequence. The library has no third-party dependencies with default features disabled.
+
+### Windows diagnostic
 
 Use **Windows 11 x64** with Git and PowerShell 7. Install the following prerequisites before building.
 
@@ -119,6 +146,15 @@ Open `Kerwham-M0b-7.mp4` in the new directory to try switching tracks. It contai
 
 ## Verification
 
+### Replay suite
+
+Run the [reference model](tests/model.rs) and the [memory pressure tests](tests/pressure.rs) in an optimized build. The second command exercises the full allocation limits.
+
+```powershell
+cargo test --release --no-default-features --locked --test model
+cargo test --release --no-default-features --locked --test pressure -- --nocapture --test-threads=1
+```
+
 ### Multitrack suite
 
 Run these checks on the full set in the same shell. The first command fully decodes the files, compares packet hashes and measures sync and isolation. The second tests Windows playback with the player muted. The [independent Windows decoder check](evidence/M0b.md#reproduce-the-trial) also measures video and audio marker times.
@@ -151,7 +187,7 @@ Run the Windows AAC encoder test and the two GPU tests separately on a compatibl
 cargo test --release --locked -- --ignored --test-threads=1
 ```
 
-See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the [M0](FIRST-TASK.md) and [M0b](templates/multitrack-proof.md) acceptance criteria.
+See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the acceptance criteria for [M0](FIRST-TASK.md), [M0b](templates/multitrack-proof.md) and [M1](templates/acceptance.md#reusable-deterministic-test-cases).
 
 ## License
 
