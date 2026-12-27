@@ -19,7 +19,13 @@ mod fixture;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod job;
 mod packet;
+#[cfg(test)]
+mod save_tests;
+mod saves;
+pub use job::{Job, Outcome, Receipt, View};
+pub use saves::Exit;
 mod policy;
 mod replay;
 pub use packet::{Format, Key, Limits, Packet, Pool, Sample, Source, Track, Usage};
@@ -57,6 +63,8 @@ pub enum Error {
     QueueFull,
     /// Explicitly end the current session or drain queued packets first.
     Busy,
+    /// A pending save is still catching up to its immutable cutoff.
+    Pending,
     /// Invalid policy or quota.
     Settings,
     /// Invalid timestamps, duration or arithmetic overflow.

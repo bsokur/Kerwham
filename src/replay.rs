@@ -14,6 +14,13 @@ pub enum State {
     Buffering,
     /// At least one complete video selection is available.
     Ready,
+    /// Immutable history with an exclusive deadline on the coordinator clock.
+    Frozen {
+        /// Absolute monotonic expiry.
+        until: std::time::Duration,
+    },
+    /// Shutdown has permanently closed intake.
+    Stopping,
     /// Privacy stop. Only a new explicit session can resume intake.
     Paused,
     /// Retired after an incompatible format or bad clock.
@@ -31,6 +38,9 @@ pub struct Replay {
     pub(crate) queue: Packets,
     pub(crate) state: State,
     fault: Option<Error>,
+    pub(crate) now: std::time::Duration,
+    pub(crate) serial: u64,
+    pub(crate) flight: Option<crate::job::Flight>,
 }
 
 impl Replay {
@@ -45,6 +55,9 @@ impl Replay {
             queue: Packets::new(),
             state: State::Idle,
             fault: None,
+            now: std::time::Duration::ZERO,
+            serial: 0,
+            flight: None,
         }
     }
 
@@ -53,7 +66,7 @@ impl Replay {
     /// # Errors
     /// Refuses implicit replacement or reuse of any past generation.
     pub fn start(&mut self, format: Format, policy: Policy) -> Result<(), Error> {
-        if self.format.is_some() {
+        if self.format.is_some() || self.state == State::Stopping {
             return Err(Error::Busy);
         }
         let generation = format.key().generation();
@@ -74,6 +87,10 @@ impl Replay {
     }
 
     pub(crate) fn clear(&mut self, state: State) {
+        if self.state == State::Stopping {
+            return;
+        }
+        self.cancel_pending();
         self.state = state;
         self.format = None;
         self.queue.clear();
@@ -116,18 +133,24 @@ impl Replay {
         Ok(())
     }
 
-    fn accepting(&self) -> bool {
+    pub(crate) fn accepting(&self) -> bool {
         self.state == State::Buffering
     }
 
     fn invalidate(&mut self, error: Error) -> Error {
         match error {
-            Error::Stale | Error::Disabled | Error::Waiting | Error::Busy | Error::Settings => {
+            Error::Pending
+            | Error::Stale
+            | Error::Disabled
+            | Error::Waiting
+            | Error::Busy
+            | Error::Settings => {
                 return error;
             }
             Error::Format | Error::Clock => self.clear(State::Faulted),
             Error::Gap | Error::QueueFull | Error::Bytes | Error::Records | Error::Packet => {
                 self.queue.clear();
+                self.cancel_pending();
                 self.index.reset();
             }
         }
@@ -161,8 +184,27 @@ impl Replay {
         {
             return Err(self.invalidate(Error::QueueFull));
         }
+        if self.pool.fits(sample.bytes.len()).is_err() {
+            // Format validation above checked this exact end for overflow.
+            self.index.expire_for(
+                sample.track,
+                sample.pts,
+                Time(sample.pts.0 + sample.duration),
+            );
+        }
         while let Err(limit) = self.pool.fits(sample.bytes.len()) {
             if !self.index.evict() {
+                if let Some(f) = &mut self.flight
+                    && self.pool.usage().records() > self.queue.len()
+                    && self.pool.fits_with_queue(sample.bytes.len(), &self.queue)
+                {
+                    f.cancel();
+                    // Pending pins may have been released synchronously. Never
+                    // assume a stalled writer has released a single byte.
+                    if self.pool.fits(sample.bytes.len()).is_ok() {
+                        break;
+                    }
+                }
                 return Err(self.invalidate(limit));
             }
         }
@@ -183,8 +225,18 @@ impl Replay {
         if !self.accepting() || self.format.as_ref().is_none_or(|f| f.key() != packet.key()) {
             return Err(Error::Stale);
         }
+        let pin = self
+            .flight
+            .as_mut()
+            .filter(|f| f.pending().is_some())
+            .map(|f| (f, Arc::clone(&packet)));
         match self.index.append(packet, self.policy) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Some((f, packet)) = pin {
+                    f.observe(&packet);
+                }
+                Ok(true)
+            }
             Err(e) => Err(self.invalidate(e)),
         }
     }
@@ -208,6 +260,9 @@ impl Replay {
     /// Returns [Error::Waiting] when any required stream lacks a complete interval.
     pub fn coverage(&self, kind: Save) -> Result<Range, Error> {
         let format = self.format.as_ref().ok_or(Error::Waiting)?;
+        if let Save::Audio(s) = kind {
+            format.audio(s).ok_or(Error::Disabled)?;
+        }
         let cutoff = self.index.complete(kind, format).ok_or(Error::Waiting)?;
         self.range(kind, cutoff)
     }

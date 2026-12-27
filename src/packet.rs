@@ -158,7 +158,7 @@ pub struct Sample<'a> {
     pub(crate) track: Track,
     pub(crate) pts: Time,
     dts: Time,
-    duration: i64,
+    pub(crate) duration: i64,
     pub(crate) bytes: &'a [u8],
 }
 
@@ -270,6 +270,10 @@ impl Pool {
         }
     }
 
+    pub(crate) fn fits_with_queue(&self, bytes: usize, queue: &crate::index::Packets) -> bool {
+        queue.len() < self.limits.0.records
+            && bytes + queue.iter().map(|p| p.bytes().len()).sum::<usize>() <= self.limits.0.bytes
+    }
     pub(crate) fn fits(&self, bytes: usize) -> Result<(), Error> {
         let used = self.usage();
         if bytes > self.limits.0.bytes - used.bytes {

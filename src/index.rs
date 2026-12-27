@@ -83,19 +83,31 @@ impl Index {
         Ok(())
     }
 
+    // Under pressure, expire old audio against the validated incoming end
+    // before reclaiming a video group. Do not advance other source clocks.
+    pub fn expire_for(&mut self, track: Track, pts: Time, end: Time) {
+        if self.expected[track.slot()] != Some(pts) {
+            return;
+        }
+        if let Track::Audio(source) = track {
+            let q = &mut self.audio[source as usize];
+            Self::trim(q, end, self.video.front());
+        }
+    }
+
     fn trim_audio(&mut self) {
         for track in &mut self.audio {
             let Some(last) = track.back() else { continue };
-            let audio_floor = Time(last.end().0.saturating_sub(15 * SECOND));
-            // F9 can precede the earliest remaining video IDR. Never borrow
-            // the video tail to manufacture coverage for a missing audio source.
-            let floor = self
-                .video
-                .front()
-                .map_or(audio_floor, |g| g.start.min(audio_floor));
-            while track.front().is_some_and(|p| p.pts() < floor) {
-                track.pop_front();
-            }
+            Self::trim(track, last.end(), self.video.front());
+        }
+    }
+
+    fn trim(track: &mut Packets, end: Time, video: Option<&Group>) {
+        let audio_floor = Time(end.0.saturating_sub(15 * SECOND));
+        // Preserve F9 history even when it precedes the earliest remaining IDR.
+        let floor = video.map_or(audio_floor, |g| g.start.min(audio_floor));
+        while track.front().is_some_and(|p| p.pts() < floor) {
+            track.pop_front();
         }
     }
 
@@ -177,7 +189,7 @@ impl Index {
         if self.complete(kind, format).is_none_or(|end| end < cutoff) {
             return Err(Error::Waiting);
         }
-        let (end, target) = match kind {
+        let end = match kind {
             Save::Video => {
                 for s in Source::ALL {
                     if format.audio(s).is_none() {
@@ -191,7 +203,7 @@ impl Index {
                         return Err(Error::Waiting);
                     }
                 }
-                (cutoff, policy.history)
+                cutoff
             }
             Save::Audio(s) => {
                 let track = &self.audio[s as usize];
@@ -200,23 +212,33 @@ impl Index {
                     .checked_sub(1)
                     .and_then(|i| track.get(i))
                     .ok_or(Error::Waiting)?;
-                (last.end(), 15 * SECOND)
+                last.end()
             }
         };
         Ok(Range {
             start,
             end,
-            shortage: self.shortage(start, end, target, kind),
+            shortage: self.shortage(start, cutoff, policy, kind),
         })
     }
 
-    pub fn shortage(&self, start: Time, end: Time, target: i64, kind: Save) -> Option<Shortage> {
-        let length = end.0.abs_diff(start.0);
-        if length >= target as u64 {
+    pub fn shortage(
+        &self,
+        start: Time,
+        cutoff: Time,
+        policy: Policy,
+        kind: Save,
+    ) -> Option<Shortage> {
+        let target = match kind {
+            Save::Video => policy.history,
+            Save::Audio(_) => 15 * SECOND,
+        };
+        let length = cutoff.0.abs_diff(start.0);
+        if length >= target as u64 && kind == Save::Video {
             return None;
         }
         Some(
-            if matches!(kind, Save::Audio(_)) && target as u64 - length < 2 * 213_334 {
+            if matches!(kind, Save::Audio(_)) && (target as u64).saturating_sub(length) < 213_334 {
                 Shortage::PacketBoundary
             } else if self.pressure {
                 Shortage::Capacity

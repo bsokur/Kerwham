@@ -1,0 +1,394 @@
+use crate::{fixture::*, *};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+    time::Duration,
+};
+
+const ZERO: Duration = Duration::ZERO;
+const KEY: Key = Key::new(1, 1);
+
+fn drain(mut job: Job) {
+    while job.front().is_some() {
+        job.advance();
+    }
+    job.finish();
+}
+
+fn check(r: &mut Replay, id: u64, result: Outcome) -> Result<(), Error> {
+    let receipt = r.take_receipt().ok_or(Error::Waiting)?;
+    assert_eq!((receipt.id(), receipt.outcome()), (id, result));
+    assert!(r.take_receipt().is_none());
+    Ok(())
+}
+
+#[test]
+fn all_masks_preserve_offsets_and_interleave_without_outside_packets() -> Result<(), Error> {
+    for mask in 0..8 {
+        let mut r = live(mask)?;
+        r.push(video(1, 0, true))?;
+        r.push(video(1, 1, false))?;
+        for s in Source::ALL {
+            if mask & (1 << s as u8) != 0 {
+                for i in 0..100 {
+                    r.push(audio(s, i, 90_000 - 213_333))?;
+                }
+            }
+        }
+        let h = Time(SECOND + 123_000);
+        let id = r.request(Save::Video, h, ZERO)?;
+        assert_eq!(
+            r.request(Save::Audio(Source::Game), h, ZERO),
+            Err(Error::Busy)
+        );
+        let mut job = r.seal(ZERO)?;
+        assert_eq!(job.range(), r.range(Save::Video, h)?);
+        assert_eq!(job.format().key(), KEY);
+        assert!(job.front().is_some_and(|v| v.idr()));
+        let mut prior = at(0);
+        let mut counts = [0; 4];
+        while let Some(v) = job.front() {
+            let slot = v.track().slot();
+            assert!(v.pts() >= prior && v.pts() < h && v.end() <= h && v.end() > v.pts());
+            prior = v.pts();
+            if slot == 0 && counts[slot] == 1 {
+                assert_eq!(v.end(), h);
+            }
+            if slot != 0 {
+                if counts[slot] == 0 {
+                    assert_eq!(v.pts(), Time(90_000));
+                }
+                assert_eq!(v.bytes(), [slot as u8]);
+                assert!(matches!(v.end().0 - v.pts().0, 213_333 | 213_334));
+            }
+            counts[slot] += 1;
+            job.advance();
+        }
+        assert_eq!(counts[0], 2);
+        for s in Source::ALL {
+            assert_eq!(
+                counts[s as usize + 1],
+                if mask & (1 << s as u8) != 0 { 47 } else { 0 }
+            );
+        }
+        job.finish();
+        check(&mut r, id, Outcome::Drained)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_cutoff_excludes_the_next_idr_and_early_audio_only_is_independent() -> Result<(), Error> {
+    let mut r = live(5)?;
+    for i in 0..375 {
+        r.push(audio(Source::Discord, i, -8 * SECOND))?;
+    }
+    let kind = Save::Audio(Source::Discord);
+    assert_eq!(r.request(Save::Video, at(0), ZERO), Err(Error::Waiting));
+    let id = r.request(kind, at(0), ZERO)?;
+    let mut j = r.seal(ZERO)?;
+    assert_eq!(j.kind(), kind);
+    assert_eq!(j.range().ticks(), 8 * SECOND);
+    let mut n = 0;
+    while let Some(v) = j.front() {
+        assert_eq!(v.track(), Track::Audio(Source::Discord));
+        n += 1;
+        j.advance();
+    }
+    assert_eq!(n, 375);
+    j.finish();
+    check(&mut r, id, Outcome::Drained)?;
+    let mut r = live(0)?;
+    for i in 0..3 {
+        r.push(video(1, i, true))?;
+    }
+    r.request(Save::Video, at(2), ZERO)?;
+    let mut j = r.seal(ZERO)?;
+    for i in 0..2 {
+        assert_eq!(j.front().ok_or(Error::Waiting)?.pts(), at(i));
+        j.advance();
+    }
+    assert!(j.front().is_none());
+    Ok(())
+}
+
+#[test]
+fn catching_up_pins_original_start_and_cannot_wait_for_a_keyframe() -> Result<(), Error> {
+    let mut r = live(0)?;
+    for i in 0..120 {
+        r.push(video(1, i, true))?;
+    }
+    let cutoff = Time(120 * SECOND + 1);
+    let id = r.request(Save::Video, cutoff, ZERO)?;
+    assert!(r.needs_heartbeat());
+    assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
+    r.push(video(1, 120, true))?;
+    assert_eq!(r.coverage(Save::Video)?.start(), at(1));
+    let j = r.seal(Duration::from_millis(499))?;
+    assert_eq!(j.range().start(), at(0));
+    assert_eq!(j.range().end(), cutoff);
+    assert_eq!(r.usage().records(), 121);
+    drain(j);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.usage().records(), 120);
+    let now = Duration::from_secs(1);
+    assert_eq!(r.request(Save::Video, at(122), now), Err(Error::Waiting));
+    let id = r.request_static(at(122), now)?;
+    assert!(r.needs_heartbeat());
+    let deadline = Duration::from_millis(1500);
+    assert_eq!(r.deadline(), Some(deadline));
+    assert!(r.seal(deadline).is_err());
+    check(&mut r, id, Outcome::TimedOut)?;
+    Ok(())
+}
+
+#[test]
+fn required_audio_must_arrive_and_have_at_least_one_whole_unit() -> Result<(), Error> {
+    let mut r = live(1)?;
+    r.push(video(1, 0, true))?;
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
+    for i in 0..47 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    drain(r.seal(ZERO)?);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.request(Save::Video, Time(10), ZERO), Err(Error::Waiting));
+    assert_eq!(
+        r.request(Save::Audio(Source::Discord), at(1), ZERO),
+        Err(Error::Disabled)
+    );
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    r.lost(KEY)?;
+    assert!(r.seal(ZERO).is_err());
+    check(&mut r, id, Outcome::Cancelled)?;
+    Ok(())
+}
+
+#[test]
+fn privacy_before_seal_cancels_but_after_seal_cannot_change_the_snapshot() -> Result<(), Error> {
+    let mut r = live(0)?;
+    r.push(video(1, 0, true))?;
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    r.pause();
+    assert!(r.seal(ZERO).is_err());
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.usage(), Usage::default());
+    r.start(format(2, 0)?, Policy::default())?;
+    r.push(video(2, 0, true))?;
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    let job = r.seal(ZERO)?;
+    r.pause();
+    r.start(format(3, 7)?, Policy::default())?;
+    r.push(video(3, 0, true))?;
+    assert_eq!(job.format().key().generation(), 2);
+    assert!(job.format().audio(Source::Game).is_none());
+    assert_eq!(job.front().ok_or(Error::Waiting)?.bytes(), IDR);
+    assert_eq!(r.usage().records(), 2);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.usage().records(), 1);
+    Ok(())
+}
+
+#[test]
+fn crash_uses_independent_ends_and_never_renews_grace() -> Result<(), Error> {
+    let mut r = live(1)?;
+    r.push(video(1, 0, true))?;
+    for i in 0..375 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    let first = r.request(Save::Video, at(1), ZERO)?;
+    let j = r.seal(ZERO)?;
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let until = Duration::from_secs(30);
+    assert_eq!(r.state(), State::Frozen { until });
+    assert_eq!(r.push(video(1, 1, true)), Err(Error::Stale));
+    assert_eq!(r.start(format(2, 0)?, Policy::default()), Err(Error::Busy));
+    assert_eq!(
+        r.exit(KEY, Exit::ConfirmedCrash, Duration::from_secs(1)),
+        Err(Error::Stale)
+    );
+    assert_eq!(r.deadline(), Some(until));
+    drain(j);
+    check(&mut r, first, Outcome::Drained)?;
+    let before = until - Duration::from_millis(1);
+    for (kind, end) in [(Save::Video, at(1)), (Save::Audio(Source::Game), at(8))] {
+        let id = r.request(kind, at(1000), before)?;
+        let j = r.seal(before)?;
+        assert_eq!(j.range().end(), end);
+        drain(j);
+        check(&mut r, id, Outcome::Drained)?;
+    }
+    let id = r.request(Save::Video, at(0), before)?;
+    assert_eq!(r.deadline(), Some(until));
+    assert!(r.seal(until).is_err());
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.state(), State::Idle);
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn frozen_privacy_normal_exit_and_zero_grace_fail_closed() -> Result<(), Error> {
+    for (grace, exit) in [
+        (0, Exit::ConfirmedCrash),
+        (60, Exit::Discard),
+        (60, Exit::ConfirmedCrash),
+    ] {
+        let mut r = Replay::new(Limits::default());
+        r.start(format(1, 0)?, Policy::new(15, grace)?)?;
+        r.push(video(1, 0, true))?;
+        let id = r.request(Save::Video, at(1), ZERO)?;
+        r.exit(KEY, exit, ZERO)?;
+        check(&mut r, id, Outcome::Cancelled)?;
+        if grace == 60 && exit == Exit::ConfirmedCrash {
+            assert_eq!(r.deadline(), Some(Duration::from_secs(60)));
+            r.tick(Duration::from_secs(48))?;
+            r.pause();
+            assert_eq!(r.state(), State::Paused);
+        } else {
+            assert_eq!(r.state(), State::Idle);
+        }
+        assert_eq!(r.usage(), Usage::default());
+        assert_eq!(r.push(video(1, 1, true)), Err(Error::Stale));
+        assert!(
+            r.request(Save::Video, at(1), Duration::from_secs(50))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_writer_keeps_charges_and_cancellation_cannot_credit_borrowed_bytes() -> Result<(), Error>
+{
+    let mut r = Replay::new(Limits::new(17, 4)?);
+    r.start(format(1, 0)?, Policy::default())?;
+    let frame = |t| {
+        Sample::new(
+            KEY,
+            Track::Video,
+            at(t),
+            at(t),
+            SECOND,
+            &[0, 0, 0, 4, 0x65, 0xb8, 1, 2],
+        )
+    };
+    r.push(frame(0))?;
+    r.push(frame(1))?;
+    let id = r.request(Save::Video, at(2), ZERO)?;
+    let job = r.seal(ZERO)?;
+    let barrier = Arc::new(Barrier::new(2));
+    let gate = Arc::clone(&barrier);
+    let writer = thread::spawn(move || {
+        let view = job.front();
+        gate.wait();
+        gate.wait();
+        let held = view.map(|v| v.bytes().len());
+        (held, job.cancelled())
+    });
+    barrier.wait();
+    let result = r.push(frame(2));
+    let held = r.usage();
+    let busy = r.request(Save::Video, at(2), ZERO);
+    barrier.wait();
+    let seen = writer.join().map_err(|_| Error::Gap)?;
+    assert_eq!(seen, (Some(8), true));
+    assert_eq!(result, Err(Error::Bytes));
+    assert_eq!(held.bytes(), 16);
+    assert_eq!(busy, Err(Error::Busy));
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.usage(), Usage::default());
+    r.push(frame(3))?;
+    assert_eq!(r.coverage(Save::Video)?.start(), at(3));
+    Ok(())
+}
+
+#[test]
+fn expired_audio_yields_a_slot_before_video_and_shortening_reasons_stay_latched()
+-> Result<(), Error> {
+    let mut r = Replay::new(Limits::new(709, 704)?);
+    r.start(format(1, 1)?, Policy::default())?;
+    r.push(video(1, 14, true))?;
+    for i in 0..704 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    assert_eq!(r.coverage(Save::Video)?.start(), at(14));
+    r.request(Save::Video, at(15), ZERO)?;
+    r.push(video(1, 15, true))?;
+    assert_eq!(r.seal(ZERO)?.range().shortage(), Some(Shortage::WarmingUp));
+
+    let mut r = Replay::new(Limits::new(702, 702)?);
+    r.start(format(1, 1)?, Policy::default())?;
+    for i in 0..703 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    assert_eq!(
+        r.coverage(Save::Audio(Source::Game))?.shortage(),
+        Some(Shortage::Capacity)
+    );
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    assert_eq!(
+        r.request(Save::Audio(Source::Discord), at(0), ZERO),
+        Err(Error::Disabled)
+    );
+    r.dismiss();
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn an_impossible_admission_cannot_cancel_an_unrelated_drained_writer() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::new(6, 1)?);
+    r.start(format(1, 0)?, Policy::default())?;
+    r.push(video(1, 0, true))?;
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    let mut job = r.seal(ZERO)?;
+    job.advance();
+    r.pause();
+    r.start(format(2, 0)?, Policy::default())?;
+    assert_eq!(
+        r.push(Sample::new(
+            Key::new(2, 1),
+            Track::Video,
+            at(0),
+            at(0),
+            SECOND,
+            &[0, 0, 0, 4, 0x65, 0xb8, 1, 2]
+        )),
+        Err(Error::Bytes)
+    );
+    assert!(!job.cancelled());
+    job.finish();
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn shutdown_is_final_and_expiry_cannot_revoke_an_already_sealed_save() -> Result<(), Error> {
+    let mut r = live(0)?;
+    r.push(video(1, 0, true))?;
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let now = Duration::from_secs(29);
+    let id = r.request(Save::Video, at(30), now)?;
+    let job = r.seal(now)?;
+    r.tick(Duration::from_secs(30))?;
+    assert_eq!(r.state(), State::Idle);
+    assert_eq!(r.usage().bytes(), 6);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    r.start(format(2, 0)?, Policy::default())?;
+    r.push(video(2, 0, true))?;
+    let now = Duration::from_secs(31);
+    let id = r.request(Save::Video, at(1), now)?;
+    let job = r.seal(now)?;
+    r.shutdown();
+    r.pause();
+    assert!(job.cancelled());
+    assert_eq!(r.state(), State::Stopping);
+    assert_eq!(r.start(format(3, 0)?, Policy::default()), Err(Error::Busy));
+    drop(job);
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
