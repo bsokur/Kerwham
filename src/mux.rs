@@ -36,6 +36,8 @@ unsafe extern "C" {
         audio: *const Audio,
         tracks: u32,
         replay: i32,
+        width: i32,
+        height: i32,
         out: *mut *mut c_void,
     ) -> i32;
     fn kw_write(
@@ -56,6 +58,8 @@ unsafe extern "C" {
         tracks: u32,
         stage: *mut u32,
         expected_ticks: i64,
+        width: i32,
+        height: i32,
         job: *const c_void,
         cancelled: Option<unsafe extern "C" fn(*const c_void) -> i32>,
     ) -> i32;
@@ -152,15 +156,26 @@ impl Mux {
     /// Begin one synchronous file. An empty AVC configuration selects a
     /// single-track M4A. Otherwise add the AAC tracks after the AVC stream.
     pub(crate) fn new(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
-        Self::open(file, avcc, audio, false)
+        Self::open(file, avcc, audio, None)
     }
 
     /// Replay uses a movie timescale exact for both 100 ns ticks and 48 kHz audio.
-    pub(crate) fn replay(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
-        Self::open(file, avcc, audio, true)
+    pub(crate) fn replay(
+        file: File,
+        avcc: &[u8],
+        audio: &[Audio],
+        dimensions: [u16; 2],
+    ) -> Result<Self, Error> {
+        Self::open(file, avcc, audio, Some(dimensions))
     }
 
-    fn open(file: File, avcc: &[u8], audio: &[Audio], replay: bool) -> Result<Self, Error> {
+    fn open(
+        file: File,
+        avcc: &[u8],
+        audio: &[Audio],
+        replay: Option<[u16; 2]>,
+    ) -> Result<Self, Error> {
+        let [width, height] = replay.unwrap_or([1920, 1080]);
         let size = i32::try_from(avcc.len()).map_err(|_| Error::InvalidSize)?;
         let n = track_count(audio)?;
         let mut raw = ptr::null_mut();
@@ -174,7 +189,9 @@ impl Mux {
                 size,
                 audio.as_ptr(),
                 n,
-                replay.into(),
+                replay.is_some().into(),
+                width.into(),
+                height.into(),
                 &mut raw,
             )
         };
@@ -256,6 +273,7 @@ fn check_output(
 ) -> Result<(), Error> {
     let n = track_count(audio)?;
     let mut stage = 0;
+    let [width, height] = job.map_or([1920, 1080], |j| j.format().size());
     // SAFETY: this thread owns the file and stage output. The audio
     // slice and optional job reference stay valid throughout this call.
     // C invokes the poll synchronously, retains no pointer and
@@ -268,6 +286,8 @@ fn check_output(
             n,
             &mut stage,
             job.map_or(0, |j| j.range().ticks()),
+            width.into(),
+            height.into(),
             job.map_or(ptr::null(), |j| ptr::from_ref(j).cast()),
             job.map(|_| cancelled as unsafe extern "C" fn(*const c_void) -> i32),
         )
@@ -331,7 +351,7 @@ mod tests {
         // Use the verifier's read-only handle to make the actual WriteFile
         // call fail. AVIO may buffer writes until the packet or trailer.
         let file = temp.reopen()?;
-        let result = Mux::replay(file, &[], &[MICROPHONE]).and_then(|mut mux| {
+        let result = Mux::replay(file, &[], &[MICROPHONE], [1280, 720]).and_then(|mut mux| {
             mux.write(0, SILENCE, 0, 213333, true)?;
             mux.write(0, SILENCE, 213333, 213334, true)?;
             mux.finish()

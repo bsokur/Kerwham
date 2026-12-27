@@ -22,7 +22,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window. The desktop uses the Standard hardware preset.
+**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window.
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
@@ -120,13 +120,15 @@ After the [Windows build](#windows-diagnostic), launch `target\release\kerwham.e
 Start-Process .\target\release\kerwham.exe
 ```
 
-1. Choose a history length from 15 to 300 seconds. Standard uses hardware H.264 at 1080p60 and 10 Mb/s. The estimate reflects the memory cap. The live status shows playable history.
+1. Choose a history length from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
 2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Turn off every track for video only. **Save sound from** chooses one track. If it is off, sound saving is disabled.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
+
+**Auto 60 → 30 fps** is off by default. When enabled, capacity skips above 5% in each of two consecutive five-second intervals restart recording at 30 fps. This clears live replay history and preserves the source, audio choices, size and bitrate. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
 
 On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
 

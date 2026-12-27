@@ -127,21 +127,27 @@ static int valid_audio(const Audio *a, uint32_t n, int video) {
     return 1;
 }
 
-static int add_video(AVFormatContext *fmt, const uint8_t *avcc, int size) {
+static int supported_size(int width, int height) {
+    return (width == 1920 && height == 1080) || (width == 1280 && height == 720);
+}
+
+static int add_video(AVFormatContext *fmt, const uint8_t *avcc, int size,
+                     int width, int height) {
     if (size < 7 || size > 131072 || avcc[0] != 1 || (avcc[4] & 3) != 3)
         return AVERROR_INVALIDDATA;
     AVStream *s = avformat_new_stream(fmt, NULL);
     if (!s) return AVERROR(ENOMEM);
     s->time_base = clock_base;
-    s->avg_frame_rate = (AVRational){60,1};
+    // Both rates admit variable pacing, dropped inputs and static heartbeats.
+    // MP4 sample durations determine the actual average on demux.
     s->sample_aspect_ratio = (AVRational){1,1};
     s->disposition = AV_DISPOSITION_DEFAULT;
     AVCodecParameters *p = s->codecpar;
     p->codec_type = AVMEDIA_TYPE_VIDEO;
     p->codec_id = AV_CODEC_ID_H264;
     p->format = AV_PIX_FMT_YUV420P;
-    p->width = 1920;
-    p->height = 1080;
+    p->width = width;
+    p->height = height;
     p->sample_aspect_ratio = s->sample_aspect_ratio;
     p->color_range = AVCOL_RANGE_MPEG;
     p->color_primaries = AVCOL_PRI_BT709;
@@ -176,9 +182,10 @@ static int add_audio(AVFormatContext *fmt, const Audio *a, int first) {
 }
 
 int kw_open(HANDLE file, const uint8_t *avcc, int size, const Audio *audio,
-            uint32_t n, int replay, Mux **out) {
+            uint32_t n, int replay, int width, int height, Mux **out) {
     if (!sdk_matches()) return AVERROR(ENOSYS);
-    if (!valid_audio(audio, n, size != 0)) return AVERROR_INVALIDDATA;
+    if (!valid_audio(audio, n, size != 0) || !supported_size(width, height))
+        return AVERROR_INVALIDDATA;
     Mux *m = calloc(1, sizeof(*m));
     if (!m) return AVERROR(ENOMEM);
     m->replay = replay;
@@ -188,7 +195,7 @@ int kw_open(HANDLE file, const uint8_t *avcc, int size, const Audio *audio,
     int ret = avformat_alloc_output_context2(&m->format, NULL, size ? "mp4" : "ipod",
                                               size ? NULL : "audio.m4a");
     if (ret < 0) goto fail;
-    if (size && (ret = add_video(m->format, avcc, size)) < 0) goto fail;
+    if (size && (ret = add_video(m->format, avcc, size, width, height)) < 0) goto fail;
     for (uint32_t i = 0; i < n; ++i) {
         ret = add_audio(m->format, &audio[i], i == 0);
         if (ret < 0) goto fail;
@@ -341,7 +348,7 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
             if (ret < 0) goto done;
             if ((frame->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_INTERLACED))
                 || frame->decode_error_flags || frame->format != AV_PIX_FMT_YUV420P
-                || frame->width != 1920 || frame->height != 1080
+                || frame->width != s->codecpar->width || frame->height != s->codecpar->height
                 || (frame->color_range != AVCOL_RANGE_UNSPECIFIED && frame->color_range != AVCOL_RANGE_MPEG)
                 || (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_BT709)
                 || (frame->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != AVCOL_TRC_BT709)
@@ -483,12 +490,14 @@ done:
 }
 
 int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint32_t *stage,
-              int64_t expected, const void *job, int (*cancelled)(const void *)) {
+              int64_t expected, int width, int height,
+              const void *job, int (*cancelled)(const void *)) {
     *stage = 0;
     const Control control = {job, cancelled};
     if (!sdk_matches()) return AVERROR(ENOSYS);
     int video = count != 0;
-    if (!valid_audio(audio, n, video) || count > 65536 || expected < 0 || expected > MAX_REPLAY)
+    if (!valid_audio(audio, n, video) || !supported_size(width, height)
+        || count > 65536 || expected < 0 || expected > MAX_REPLAY)
         return AVERROR_INVALIDDATA;
     if (expected) {
         int64_t samples = av_rescale_q(expected, clock_base, (AVRational){1,48000});
@@ -525,7 +534,7 @@ int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint3
     if (s->id != 1 || s->time_base.num <= 0 || s->time_base.den <= 0 || s->duration <= 0
         || !(s->disposition & AV_DISPOSITION_DEFAULT) || s->nb_frames != count
         || p->codec_type != AVMEDIA_TYPE_VIDEO || p->codec_id != AV_CODEC_ID_H264
-        || p->width != 1920 || p->height != 1080 || p->color_range != AVCOL_RANGE_MPEG
+        || p->width != width || p->height != height || p->color_range != AVCOL_RANGE_MPEG
         || p->color_space != AVCOL_SPC_BT709 || p->color_primaries != AVCOL_PRI_BT709
         || p->color_trc != AVCOL_TRC_BT709 || !p->extradata || p->extradata_size < 7
         || p->extradata[0] != 1 || (p->extradata[4] & 3) != 3) goto done;

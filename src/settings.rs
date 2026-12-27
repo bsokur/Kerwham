@@ -1,4 +1,5 @@
 //! Versioned local preferences. A source choice grants no recording permission.
+use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
 use kerwham::{Limits, Policy, SECOND, Source};
 use std::{
@@ -20,6 +21,8 @@ pub(crate) struct Settings {
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
     pub(crate) chime: bool,
+    pub(crate) quality: Quality,
+    pub(crate) adaptive: bool,
 }
 
 impl Settings {
@@ -34,10 +37,17 @@ impl Settings {
             folder,
             limit_gib: 0,
             chime: false,
+            quality: Quality::default(),
+            adaptive: false,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if !self.quality.valid() {
+            return Err(Error::Settings(
+                "Choose 720p or 1080p, 30 or 60 fps and 1–20 Mb/s.",
+            ));
+        }
         if self.limit_gib > 999 {
             return Err(Error::Settings(
                 "Choose a limit of 1–999 GiB or 0 for unlimited.",
@@ -73,7 +83,7 @@ impl Settings {
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
         let tracks = self.enabled.into_iter().map(u8::from).sum();
         let ticks = Policy::new(self.history, self.grace)?.estimate(
-            10,
+            u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
             tracks,
             Limits::new(PAYLOAD, 65_536)?,
         )?;
@@ -91,7 +101,7 @@ impl Settings {
             Source::Microphone => "mic",
             Source::Discord => "discord",
         };
-        let text = format!(
+        let mut text = format!(
             "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
             self.history,
             self.grace,
@@ -102,6 +112,12 @@ impl Settings {
             self.limit_gib,
             self.chime
         );
+        let profile = match self.quality {
+            Quality::Standard => "standard".into(),
+            Quality::Economy => "economy".into(),
+            Quality::Custom { height, fps, mbps } => format!("{height},{fps},{mbps}"),
+        };
+        text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
         if text.len() > MAX_BYTES {
             return Err(INVALID);
         }
@@ -143,6 +159,8 @@ impl Settings {
             folder: field("folder=")?.into(),
             limit_gib: 0,
             chime: false,
+            quality: Quality::default(),
+            adaptive: false,
         };
         // Original v1 files ended at the folder. Never accept a partial group.
         if let Some(limit) = lines.next() {
@@ -154,6 +172,37 @@ impl Settings {
             settings.chime = lines
                 .next()
                 .and_then(|s| s.strip_prefix("chime="))
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+        }
+        if let Some(profile) = lines.next() {
+            settings.quality = match profile.strip_prefix("quality=").ok_or(INVALID)? {
+                "standard" => Quality::Standard,
+                "economy" => Quality::Economy,
+                custom => {
+                    let mut values = custom.split(',');
+                    let mut number = || {
+                        values
+                            .next()
+                            .ok_or(INVALID)?
+                            .parse::<u32>()
+                            .map_err(|_| INVALID)
+                    };
+                    let request = Quality::Custom {
+                        height: number()?,
+                        fps: number()?,
+                        mbps: number()?,
+                    };
+                    if values.next().is_some() || !request.valid() {
+                        return Err(INVALID);
+                    }
+                    request
+                }
+            };
+            settings.adaptive = lines
+                .next()
+                .and_then(|s| s.strip_prefix("adaptive="))
                 .ok_or(INVALID)?
                 .parse()
                 .map_err(|_| INVALID)?;
@@ -180,6 +229,14 @@ mod tests {
         let game_only = s.estimate_seconds()?;
         s.enabled = [true; 3];
         assert!(s.estimate_seconds()? < game_only && game_only < 300);
+        s.quality = Quality::Economy;
+        assert_eq!(s.estimate_seconds()?, 300);
+        s.quality = Quality::Custom {
+            height: 720,
+            fps: 60,
+            mbps: 20,
+        };
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 20_384_000) as u16);
         for (history, grace, video_key, audio_key) in [
             (14, 0, 1, 2),
             (301, 0, 1, 2),
@@ -226,6 +283,12 @@ mod tests {
         fs::write(&path, legacy)?;
         assert_eq!(Settings::load(&path, dir.clone())?, s);
         s.chime = true;
+        s.quality = Quality::Custom {
+            height: 1080,
+            fps: 30,
+            mbps: 11,
+        };
+        s.adaptive = true;
         s.limit_gib = 42;
         assert_eq!(s.limit_bytes(), Some(42 * crate::storage::GIB));
         s.history = 15;
@@ -271,6 +334,13 @@ mod tests {
             valid.replace("history=120", "history=301").into_bytes(),
             valid.replace("limit=0", "limit=1000").into_bytes(),
             valid.replace("chime=false\n", "").into_bytes(),
+            valid
+                .replace("quality=standard", "quality=1080,60,0")
+                .into_bytes(),
+            valid
+                .replace("quality=standard", "quality=720,30,1,1")
+                .into_bytes(),
+            valid.replace("adaptive=false", "adaptive=1").into_bytes(),
             format!("{valid}mic=true\n").into_bytes(),
             valid.trim_end().as_bytes().to_vec(),
             vec![0xff],

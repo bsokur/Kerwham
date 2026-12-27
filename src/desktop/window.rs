@@ -208,6 +208,51 @@ impl Form {
         label(INPUTS, "", 44, 125, 716, 20, 1)?;
         button(RECORDING, "Recording", 24, 164, 144, 36)?;
         button(STORAGE, "Storage", 178, 164, 144, 36)?;
+        button(ADVANCED, "Advanced", 332, 164, 144, 36)?;
+        label(147, "Hardware H.264", 44, 185, 330, 26, 2)?;
+        button(PRESET, "Preset", 44, 221, 332, 34)?;
+        button(HEIGHT_CHOICE, "Size", 44, 265, 160, 34)?;
+        button(FPS, "Frame rate", 216, 265, 160, 34)?;
+        button(BITRATE, "Video bitrate", 44, 309, 332, 34)?;
+        label(
+            148,
+            "Changing an individual value selects Custom.",
+            44,
+            354,
+            334,
+            21,
+            1,
+        )?;
+        label(PREVIEW, "", 44, 382, 334, 22, 1)?;
+        label(149, "Encoder overload", 432, 185, 330, 26, 2)?;
+        button(ADAPTIVE, "Auto 60 → 30 fps", 432, 221, 332, 34)?;
+        label(
+            150,
+            "A rate change clears replay history.",
+            432,
+            273,
+            332,
+            22,
+            0,
+        )?;
+        label(
+            151,
+            "After 10 s of sustained skips, restart at 30 fps.",
+            432,
+            305,
+            332,
+            22,
+            1,
+        )?;
+        label(
+            152,
+            "Use Economy to fit a longer replay in memory.",
+            432,
+            367,
+            332,
+            24,
+            1,
+        )?;
         label(134, "Folder budget", 44, 185, 330, 26, 2)?;
         label(135, "Limit in GiB (0 for unlimited)", 44, 229, 247, 22, 0)?;
         self.child(LIMIT, "", [300, 225, 76, 28], 0, Kind::Number)?;

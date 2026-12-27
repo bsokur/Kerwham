@@ -16,6 +16,7 @@ pub(crate) struct Status {
     pub(crate) audio: bool,
     pub(crate) frozen: bool,
     pub(crate) published: u64,
+    pub(crate) fps: u32,
 }
 
 #[derive(Default)]
@@ -31,7 +32,7 @@ impl Bridge {
         status.published = status.published.saturating_add(1);
     }
 
-    fn status(&self) -> MutexGuard<'_, Status> {
+    pub(super) fn status(&self) -> MutexGuard<'_, Status> {
         self.snapshot.lock().unwrap_or_else(|poison| {
             self.stop.store(true, Ordering::Release);
             poison.into_inner()
@@ -42,11 +43,12 @@ impl Bridge {
         self.stop.load(Ordering::Acquire) || stop::cancelled()
     }
 
-    fn save(&self, audio: bool, frozen: bool) -> bool {
+    pub(super) fn save(&self, audio: bool, frozen: bool, fps: u32) -> bool {
         let Ok(mut status) = self.snapshot.try_lock() else {
             return false;
         };
-        if status.frozen != frozen
+        if status.fps != fps
+            || status.frozen != frozen
             || self.cancelled()
             || !(if audio { status.audio } else { status.video })
         {
@@ -105,12 +107,21 @@ impl Bridge {
             ),
             _ => video.map_or_else(
                 || "Recording · buffering".into(),
-                |r| format!("Recording · {:.1} s history", seconds(r.ticks())),
+                |r| {
+                    let reason = match r.shortage() {
+                        Some(kerwham::Shortage::Capacity) => " · memory limit",
+                        Some(kerwham::Shortage::Gap) => " · gap",
+                        Some(kerwham::Shortage::WarmingUp) => " · filling",
+                        _ => "",
+                    };
+                    format!("Recording · {:.1} s{reason}", seconds(r.ticks()))
+                },
             ),
         };
         let mut status = self.status();
         if self.queued.load(Ordering::Acquire) == 0 && !self.cancelled() {
             status.line = line;
+            status.fps = session.quality.fps();
             status.frozen = frozen;
             status.video = video.is_some() && fresh;
             status.audio = audio && session.options.audio_key().is_some();
@@ -174,6 +185,8 @@ impl Recorder {
         select: impl FnOnce(&Bridge, &Controls) -> Result<(picker::Source, T), Error> + Send + 'static,
     ) -> Result<Self, Error> {
         let options = Options {
+            quality: settings.quality,
+            adaptive: settings.adaptive,
             policy: Policy::new(settings.history, settings.grace)?,
             video_key: settings.video_key,
             audio_key: settings.audio_key,
@@ -272,8 +285,8 @@ impl Recorder {
         self.ui.stop.store(true, Ordering::Release);
     }
 
-    pub(crate) fn save(&self, audio: bool, frozen: bool) -> bool {
-        self.ui.save(audio, frozen)
+    pub(crate) fn save(&self, audio: bool, frozen: bool, fps: u32) -> bool {
+        self.ui.save(audio, frozen, fps)
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -316,30 +329,31 @@ mod tests {
     fn live_queue_cannot_cross_a_frozen_transition() {
         let ui = Bridge::default();
         ui.status().video = true;
-        assert!(ui.save(false, false));
+        assert!(!ui.save(false, false, 60));
+        assert!(ui.save(false, false, 0));
         ui.end_live();
         assert_eq!(ui.take(), None);
-        assert!(!ui.save(true, false) && !ui.save(false, false));
+        assert!(!ui.save(true, false, 0) && !ui.save(false, false, 0));
         ui.status().audio = true;
         ui.status().frozen = true;
-        assert!(!ui.save(true, false));
-        assert!(ui.save(true, true));
+        assert!(!ui.save(true, false, 0));
+        assert!(ui.save(true, true, 0));
         assert_eq!(ui.take(), Some(Event::Audio));
     }
 
     #[test]
     fn privacy_bypasses_a_full_save_slot_and_a_new_selection_starts_empty() {
         let ui = Bridge::default();
-        assert!(!ui.save(true, false));
+        assert!(!ui.save(true, false, 0));
         {
             let mut status = ui.status();
             status.video = true;
             status.audio = true;
         }
-        assert!(ui.save(true, false));
-        assert!(!ui.save(false, false));
+        assert!(ui.save(true, false, 0));
+        assert!(!ui.save(false, false, 0));
         ui.stop.store(true, Ordering::Release);
-        assert!(!ui.save(true, false));
+        assert!(!ui.save(true, false, 0));
         stop::scoped(Arc::clone(&ui.stop), || {
             assert!(stop::cancelled());
             assert!(!thread::scope(|s| s
@@ -353,7 +367,7 @@ mod tests {
         assert!(ui.status().notice.contains("earlier.mp4"));
         let next = Bridge::default();
         assert!(!next.cancelled());
-        assert!(!next.save(false, false));
+        assert!(!next.save(false, false, 0));
         assert!(next.status().notice.is_empty());
     }
 
@@ -377,7 +391,7 @@ mod tests {
             worker: Some(worker),
         };
         recorder.stop();
-        assert!(!recorder.save(false, false));
+        assert!(!recorder.save(false, false, 60));
         recorder.join()
     }
 
@@ -436,15 +450,15 @@ mod tests {
                 thread::sleep(Duration::from_secs(2));
                 for (audio, ext) in [(false, ".mp4"), (true, ".m4a")] {
                     wait(&recorder, |s| s.video && s.audio)?;
-                    assert!(recorder.save(audio, false));
-                    assert!(!recorder.save(!audio, false));
+                    assert!(recorder.save(audio, false, 60));
+                    assert!(!recorder.save(!audio, false, 60));
                     wait(&recorder, |s| {
                         s.notice.starts_with("Saved ") && s.notice.contains(ext)
                     })?;
                 }
             }
             recorder.stop();
-            assert!(!recorder.save(true, false));
+            assert!(!recorder.save(true, false, 60));
             wait(&recorder, |s| s.line == "Stopped")?;
             let final_status = recorder.status();
             assert_eq!(final_status.notice.contains(".m4a"), first);

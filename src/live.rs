@@ -7,7 +7,9 @@ use crate::{
     encoder::Packet,
     identity::Process,
     live_audio::Stream,
-    live_video, picker, qpc, replay_writer, stop,
+    live_video, picker, qpc,
+    quality::Quality,
+    replay_writer, stop,
     wasapi::{self, Input},
 };
 use kerwham::{
@@ -22,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const KEY: Key = Key::new(1, 1); // A launch owns one selection and never reattaches.
+const KEY: Key = Key::new(1, 1);
 const MIB: usize = 1024 * 1024;
 // Withhold the maximum input AU, a possible prefixed AU, AVCC staging,
 // codec configuration and transient AAC, in addition to the worker's reserve.
@@ -30,6 +32,8 @@ pub(crate) const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
 pub(crate) mod desktop;
 
 struct Options {
+    quality: Quality,
+    adaptive: bool,
     enabled: [bool; 3],
     chosen: Source,
     video_key: u8,
@@ -77,6 +81,8 @@ impl Options {
             return Err(Error::Usage);
         }
         Ok(Self {
+            quality: Quality::Standard,
+            adaptive: false,
             enabled,
             chosen,
             video_key,
@@ -87,9 +93,11 @@ impl Options {
 
     fn limited_history(&self) -> Result<Option<i64>, Error> {
         let tracks = self.enabled.into_iter().map(u8::from).sum();
-        let estimate = self
-            .policy
-            .estimate(10, tracks, Limits::new(PAYLOAD, 65_536)?)?;
+        let estimate = self.policy.estimate(
+            self.quality.mbps().try_into().map_err(|_| Error::Size)?,
+            tracks,
+            Limits::new(PAYLOAD, 65_536)?,
+        )?;
         Ok((estimate < self.policy.history_ticks()).then_some(estimate))
     }
 
@@ -166,7 +174,7 @@ fn admit(
         return Err(Error::Cancelled);
     }
     match session.replay.push(Sample::new(
-        KEY,
+        session.key,
         track,
         Time(pts),
         Time(pts),
@@ -197,7 +205,9 @@ impl Video {
         }
         self.avc.convert(&packet.bytes, &mut self.unit)?;
         if self.pending.is_none() {
-            session.replay.configure_video(KEY, &self.avc.config()?)?;
+            session
+                .replay
+                .configure_video(session.key, &self.avc.config()?)?;
         }
         self.pending = Some(packet.pts);
         Ok(())
@@ -205,6 +215,11 @@ impl Video {
 }
 
 struct Session<'a> {
+    key: Key,
+    quality: Quality,
+    stats: live_video::Stats,
+    #[cfg(test)]
+    force_pressure: Cell<bool>,
     desktop: Option<&'a desktop::Bridge>,
     next_update: Duration,
     options: &'a Options,
@@ -240,10 +255,15 @@ impl<'a> Session<'a> {
         let mut replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
         let audio = options.enabled.map(|on| on.then_some([0x11, 0x90]));
         replay.start(
-            Format::awaiting_video(KEY, [1920, 1080], audio)?,
+            Format::awaiting_video(KEY, options.quality.size(), audio)?,
             options.policy,
         )?;
         Ok(Self {
+            key: KEY,
+            quality: options.quality,
+            stats: live_video::Stats::default(),
+            #[cfg(test)]
+            force_pressure: Cell::new(false),
             desktop: None,
             next_update: Duration::ZERO,
             options,
@@ -496,89 +516,115 @@ impl<'a> Session<'a> {
         } else {
             println!("Capture active. Saving disabled.");
         }
-        let heartbeat = Cell::new(None);
-        let still = Cell::new(false);
         let mut last_live = self.start.elapsed();
-        let result = {
-            let mut streams = Vec::with_capacity(3);
-            for s in Source::ALL {
-                if !opts.enabled[s as usize] {
-                    continue;
-                }
-                if self.controls.stopped() {
-                    return Err(Error::Cancelled);
-                }
-                let input = match s {
-                    Source::Game => Input::process(game.pid())?,
-                    Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
-                    Source::Discord => {
-                        Input::process(discord.as_ref().ok_or(Error::Identity)?.pid())?
+        let result = loop {
+            let heartbeat = Cell::new(None);
+            let still = Cell::new(false);
+            let result = {
+                let mut streams = Vec::with_capacity(3);
+                for s in Source::ALL {
+                    if !opts.enabled[s as usize] {
+                        continue;
                     }
+                    if self.controls.stopped() {
+                        return Err(Error::Cancelled);
+                    }
+                    let input = match s {
+                        Source::Game => Input::process(game.pid())?,
+                        Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
+                        Source::Discord => {
+                            Input::process(discord.as_ref().ok_or(Error::Identity)?.pid())?
+                        }
+                    };
+                    streams.push(Stream::open(s, input)?);
+                }
+                source.check()?;
+                if let Some(d) = &discord
+                    && d.exited()?
+                {
+                    return Err(Error::Identity);
+                }
+                let mut started = false;
+                let (session, game, discord, last_live) =
+                    (&mut *self, &game, &discord, &mut last_live);
+                let (heartbeat, still) = (&heartbeat, &still);
+                let mut scratch = vec![0i16; 24_000];
+                let mut video = Video {
+                    unit: Vec::with_capacity(4 * MIB),
+                    ..Default::default()
                 };
-                streams.push(Stream::open(s, input)?);
+                let drive = &mut drive;
+                live_video::run(
+                    source,
+                    session.quality,
+                    move |packet, stats| {
+                        if session.controls.stopped() {
+                            session.replay.pause();
+                            return Ok(false);
+                        }
+                        if game.exited()? {
+                            return Err(picker::Error::ProcessExited.into());
+                        }
+                        if let Some(d) = discord
+                            && d.exited()?
+                        {
+                            return Err(Error::Identity);
+                        }
+                        #[cfg(test)]
+                        let stats = live_video::Stats {
+                            overloaded: stats.overloaded || session.force_pressure.get(),
+                            ..stats
+                        };
+                        if session.observe_load(stats) {
+                            return Ok(false);
+                        }
+                        if !started {
+                            for stream in &mut streams {
+                                if session.controls.stopped() {
+                                    return Err(Error::Cancelled);
+                                }
+                                stream.start()?;
+                            }
+                            started = true;
+                        }
+                        if let Some(packet) = packet {
+                            video.push(session, packet)?;
+                        }
+                        for input in &mut streams {
+                            input.pump(&mut scratch, |s, t, d, b| {
+                                admit(session, Track::Audio(s), t, d, b)
+                            })?;
+                        }
+                        drive(session)?;
+                        let keep = session.service(still.get())?;
+                        *last_live = session.start.elapsed();
+                        heartbeat.set(
+                            session
+                                .pending
+                                .filter(|_| session.replay.needs_heartbeat())
+                                .map(|h| h.0),
+                        );
+                        Ok(keep)
+                    },
+                    heartbeat,
+                    still,
+                )
+            }; // All media objects retire before any generation change.
+            if result.is_err() || !self.should_reduce() || self.controls.stopped() {
+                break result;
             }
             source.check()?;
-            if let Some(d) = &discord
-                && d.exited()?
+            if game.exited()?
+                || discord
+                    .as_ref()
+                    .map(Process::exited)
+                    .transpose()?
+                    .unwrap_or(false)
             {
                 return Err(Error::Identity);
             }
-            let mut started = false;
-            let (session, game, discord, last_live) = (&mut *self, &game, &discord, &mut last_live);
-            let (heartbeat, still) = (&heartbeat, &still);
-            let mut scratch = vec![0i16; 24_000];
-            let mut video = Video {
-                unit: Vec::with_capacity(4 * MIB),
-                ..Default::default()
-            };
-            let drive = &mut drive;
-            live_video::run(
-                source,
-                move |packet| {
-                    if session.controls.stopped() {
-                        session.replay.pause();
-                        return Ok(false);
-                    }
-                    if game.exited()? {
-                        return Err(picker::Error::ProcessExited.into());
-                    }
-                    if let Some(d) = discord
-                        && d.exited()?
-                    {
-                        return Err(Error::Identity);
-                    }
-                    if !started {
-                        for stream in &mut streams {
-                            if session.controls.stopped() {
-                                return Err(Error::Cancelled);
-                            }
-                            stream.start()?;
-                        }
-                        started = true;
-                    }
-                    if let Some(packet) = packet {
-                        video.push(session, packet)?;
-                    }
-                    for input in &mut streams {
-                        input.pump(&mut scratch, |s, t, d, b| {
-                            admit(session, Track::Audio(s), t, d, b)
-                        })?;
-                    }
-                    drive(session)?;
-                    let keep = session.service(still.get())?;
-                    *last_live = session.start.elapsed();
-                    heartbeat.set(
-                        session
-                            .pending
-                            .filter(|_| session.replay.needs_heartbeat())
-                            .map(|h| h.0),
-                    );
-                    Ok(keep)
-                },
-                heartbeat,
-                still,
-            )
-        }; // release input clients, AAC transforms, partial blocks and cached pixels
+            self.reduce_rate()?;
+        };
         if let Some(ui) = self.desktop {
             ui.end_live();
         }
@@ -609,7 +655,7 @@ impl<'a> Session<'a> {
             } else {
                 Exit::Discard
             };
-            self.replay.exit(KEY, exit, last_live)?;
+            self.replay.exit(self.key, exit, last_live)?;
             self.next_update = Duration::ZERO;
             if let State::Frozen { .. } = self.replay.state() {
                 // A key pressed before loss or during classification belongs
@@ -627,6 +673,56 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         result
+    }
+
+    fn should_reduce(&self) -> bool {
+        self.stats.overloaded && self.options.adaptive && self.quality.fps() == 60
+    }
+
+    fn observe_load(&mut self, stats: live_video::Stats) -> bool {
+        let rising = stats.overloaded && !self.stats.overloaded;
+        self.stats = stats;
+        if rising
+            && !self.should_reduce()
+            && let Some(ui) = self.desktop
+        {
+            ui.notice(if self.quality.fps() == 60 {
+                "Encoder busy. Frames skipped. Pause and choose 30 fps in Advanced.".into()
+            } else {
+                "Encoder busy. Frames skipped. Close other GPU workloads.".into()
+            });
+        }
+        self.should_reduce()
+    }
+
+    fn reduce_rate(&mut self) -> Result<(), Error> {
+        // This transition is one-way for this selection. Preserve the pool
+        // and any sealed writer while discarding unsealed requests and media.
+        if !self.should_reduce() {
+            return Err(Error::Device);
+        }
+        if let Some(ui) = self.desktop {
+            ui.end_live();
+            ui.notice("Encoder busy. Switched to 30 fps and cleared replay history.".into());
+        }
+        self.controls.discard_hotkeys();
+        self.replay.pause();
+        self.pending = None;
+        self.notify(false)?;
+        self.key = Key::new(2, 2);
+        self.quality = Quality::Custom {
+            height: self.quality.height(),
+            fps: 30,
+            mbps: self.quality.mbps(),
+        };
+        self.stats = live_video::Stats::default();
+        self.next_update = Duration::ZERO;
+        let audio = self.options.enabled.map(|on| on.then_some([0x11, 0x90]));
+        self.replay.start(
+            Format::awaiting_video(self.key, self.quality.size(), audio)?,
+            self.options.policy,
+        )?;
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), Error> {
@@ -659,6 +755,8 @@ mod crash_tests;
 mod endurance;
 #[cfg(test)]
 mod keyboard;
+#[cfg(test)]
+mod m3_tests;
 #[cfg(test)]
 mod pressure;
 #[cfg(test)]

@@ -10,6 +10,7 @@ mod window;
 use crate::{
     Error,
     live::desktop::{Recorder, Status},
+    quality::Quality,
     settings::Settings,
 };
 use kerwham::Source;
@@ -59,11 +60,35 @@ const SETTINGS: u16 = 115;
 const QUIT: u16 = 116;
 const RECORDING: u16 = 120;
 const STORAGE: u16 = 121;
+const ADVANCED: u16 = 122;
+const PRESET: u16 = 141;
+const HEIGHT_CHOICE: u16 = 142;
+const FPS: u16 = 143;
+const BITRATE: u16 = 144;
+const ADAPTIVE: u16 = 145;
+const PREVIEW: u16 = 146;
 const LIMIT: u16 = 130;
 const CHIME: u16 = 131;
 const RESCAN: u16 = 132;
 const USAGE: u16 = 133;
 const PAGES: &[(u16, &[u16])] = &[
+    (
+        ADVANCED,
+        &[
+            PRESET,
+            HEIGHT_CHOICE,
+            FPS,
+            BITRATE,
+            ADAPTIVE,
+            PREVIEW,
+            147,
+            148,
+            149,
+            150,
+            151,
+            152,
+        ],
+    ),
     (
         RECORDING,
         &[
@@ -79,7 +104,23 @@ const PAGES: &[(u16, &[u16])] = &[
     ),
 ];
 const EDITABLE: &[u16] = &[
-    LIMIT, CHIME, HISTORY, GRACE, VKEY, AKEY, GAME, DISCORD, MIC, TRACK, BROWSE, APPLY,
+    PRESET,
+    HEIGHT_CHOICE,
+    FPS,
+    BITRATE,
+    ADAPTIVE,
+    LIMIT,
+    CHIME,
+    HISTORY,
+    GRACE,
+    VKEY,
+    AKEY,
+    GAME,
+    DISCORD,
+    MIC,
+    TRACK,
+    BROWSE,
+    APPLY,
 ];
 const TRACKS: [&str; 3] = ["Game", "Microphone", "Discord"];
 fn scale(value: i32, dpi: i32) -> i32 {
@@ -285,6 +326,7 @@ impl App {
             Ok(n) => format!("Estimated replay   ·   {n} seconds"),
             Err(_) => "Check history, recovery and storage.".into(),
         };
+        self.form.text(PREVIEW, &label)?;
         self.form.text(ESTIMATE, &label)
     }
 
@@ -297,7 +339,27 @@ impl App {
             "Sound off".into()
         };
         let mic = self.mic.as_ref().map_or("Off", |(_, name)| name.as_str());
+        let q = s.quality;
+        let preset = match q {
+            Quality::Standard => "Standard",
+            Quality::Economy => "Economy",
+            Quality::Custom { .. } => "Custom",
+        };
         for (id, value) in [
+            (
+                DETAIL,
+                format!(
+                    "{preset}    /    {}p   ·   {} fps   ·   {} Mb/s",
+                    q.height(),
+                    q.fps(),
+                    q.mbps()
+                ),
+            ),
+            (PRESET, format!("Preset    {preset}")),
+            (HEIGHT_CHOICE, format!("Size    {}p", q.height())),
+            (FPS, format!("Rate    {} fps", q.fps())),
+            (BITRATE, format!("Video bitrate    {} Mb/s", q.mbps())),
+            (ADAPTIVE, format!("Auto 60 → 30 fps    {}", on(s.adaptive))),
             (CHIME, format!("Success sound    {}", on(s.chime))),
             (VIDEO, format!("Save clip   F{}", s.video_key)),
             (AUDIO, sound),
@@ -342,6 +404,13 @@ impl App {
         )?;
         if !active {
             self.status = Status::default();
+            self.form.text(
+                INPUTS,
+                &format!(
+                    "{}   ·   Manual window selection",
+                    enabled_names(&self.draft)
+                ),
+            )?;
             self.form.text(STATUS, "Capture off")?;
             self.form.text(SOURCE, "")?;
             self.form.enable(VIDEO, false)?;
@@ -434,6 +503,18 @@ impl App {
             };
             self.form.text(NOTICE, &message)?;
             return Ok(());
+        }
+        if current.fps != self.status.fps && current.fps > 0 {
+            self.form.text(
+                INPUTS,
+                &format!(
+                    "{}   ·   {}p   ·   {} fps   ·   {} Mb/s",
+                    enabled_names(&self.draft),
+                    self.draft.quality.height(),
+                    current.fps,
+                    self.draft.quality.mbps()
+                ),
+            )?;
         }
         if current.line != self.status.line || current.source != self.status.source {
             self.form.text(STATUS, &current.line)?;
@@ -543,7 +624,7 @@ impl App {
                 if !self
                     .worker
                     .as_ref()
-                    .is_some_and(|w| w.save(id == AUDIO, self.status.frozen))
+                    .is_some_and(|w| w.save(id == AUDIO, self.status.frozen, self.status.fps))
                 {
                     self.form.text(
                         NOTICE,
@@ -588,6 +669,53 @@ impl App {
     }
     fn change(&mut self, id: u16) -> Result<(), Error> {
         match id {
+            PRESET => {
+                let Some(choice) = self.pick(
+                    id,
+                    &[
+                        "Standard · 1080p60 · 10 Mb/s",
+                        "Economy · 720p30 · 4 Mb/s",
+                        "Custom · use current values",
+                    ]
+                    .map(String::from),
+                )?
+                else {
+                    return Ok(());
+                };
+                let q = self.draft.quality;
+                self.draft.quality = match choice {
+                    0 => Quality::Standard,
+                    1 => Quality::Economy,
+                    _ => Quality::Custom {
+                        height: q.height(),
+                        fps: q.fps(),
+                        mbps: q.mbps(),
+                    },
+                };
+            }
+            HEIGHT_CHOICE | FPS | BITRATE => {
+                let q = self.draft.quality;
+                let (values, suffix) = match id {
+                    HEIGHT_CHOICE => (vec![720, 1080], "p"),
+                    FPS => (vec![30, 60], " fps"),
+                    _ => ((1..=20).collect(), " Mb/s"),
+                };
+                let names: Vec<_> = values.iter().map(|n| format!("{n}{suffix}")).collect();
+                let Some(choice) = self.pick(id, &names)? else {
+                    return Ok(());
+                };
+                let value = values[choice];
+                self.draft.quality = Quality::Custom {
+                    height: if id == HEIGHT_CHOICE {
+                        value
+                    } else {
+                        q.height()
+                    },
+                    fps: if id == FPS { value } else { q.fps() },
+                    mbps: if id == BITRATE { value } else { q.mbps() },
+                };
+            }
+            ADAPTIVE => self.draft.adaptive = !self.draft.adaptive,
             VKEY | AKEY => {
                 let names: Vec<_> = (1..=11).map(|i| format!("F{i}")).collect();
                 let Some(n) = self.pick(id, &names)? else {

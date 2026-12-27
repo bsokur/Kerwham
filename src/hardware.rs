@@ -3,6 +3,7 @@ use crate::{
     Error, capture,
     encoder::{Encoder, Packet},
     gpu::Converter,
+    quality::Quality,
     timing::SECOND,
 };
 use std::time::{Duration, Instant};
@@ -45,13 +46,22 @@ pub(crate) fn synthetic(
     cancel: Option<i64>,
     sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    synthetic_profile(Quality::Standard, 30, cancel, sink)
+}
+
+pub(crate) fn synthetic_profile(
+    quality: Quality,
+    seconds: u8,
+    cancel: Option<i64>,
+    sink: impl FnMut(Packet) -> Result<(), Error>,
+) -> Result<(), Error> {
     let device = capture::device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
     // SAFETY: Same device for upload, conversion and encoding. The owning
     // thread keeps the device alive across all test sessions.
     let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
-    let mut encoder = Encoder::new(&device, luid)?;
-    let result = generate(&device, &mut encoder, cancel, sink);
+    let mut encoder = Encoder::new(&device, luid, quality)?;
+    let result = generate(&device, &mut encoder, quality, seconds, cancel, sink);
     let closed = encoder.close().map_err(Error::from);
     if result.is_err() && closed.is_err() {
         use std::io::Write;
@@ -79,16 +89,20 @@ fn draw(pixels: &mut [u32], frame: i64) {
 fn generate(
     device: &ID3D11Device,
     encoder: &mut Encoder,
+    quality: Quality,
+    seconds: u8,
     cancel: Option<i64>,
     mut sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    const TOTAL: i64 = 1800;
+    let fps = i64::from(quality.fps());
+    let total = i64::from(seconds) * fps;
     let mut converter = Converter::new(
         device,
         SizeInt32 {
             Width: 1920,
             Height: 1080,
         },
+        quality,
     )?;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: 1920,
@@ -123,7 +137,7 @@ fn generate(
             return Err(Error::Clock);
         }
         while let Some(packet) = encoder.poll()? {
-            if received >= TOTAL || packet.pts != received * SECOND / 60 {
+            if received >= total || packet.pts != received * SECOND / fps {
                 return Err(Error::Clock);
             }
             let idr = packet
@@ -142,25 +156,25 @@ fn generate(
             peak_bytes = peak_bytes.max(packet.bytes.len());
             sink(packet)?;
         }
-        if submitted < TOTAL
+        if submitted < total
             && let Some(input) = encoder.acquire()?
         {
-            draw(&mut pixels, submitted);
+            draw(&mut pixels, submitted * 60 / fps);
             // SAFETY: The synchronous upload reads exactly the initialized
             // BGRA plane at a pitch of 1920 * 4 bytes. No CPU readback.
             unsafe {
                 context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), 1920 * 4, 0);
             }
             converter.blit(&texture, input.texture(), input.subresource())?;
-            encoder.submit(input, submitted * SECOND / 60)?;
+            encoder.submit(input, submitted * SECOND / fps)?;
             submitted += 1;
-            if submitted == TOTAL {
+            if submitted == total {
                 encoder.begin_drain()?;
             }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    if submitted != TOTAL || received != TOTAL || !(1..=3).contains(&encoder.peak()) {
+    if submitted != total || received != total || !(1..=3).contains(&encoder.peak()) {
         return Err(Error::Clock);
     }
     println!(

@@ -27,9 +27,6 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
     let origin = job.range().start();
     let video = match job.kind() {
         Save::Video => {
-            if job.format().size() != [1920, 1080] {
-                return Err(Error::Size);
-            }
             let (first, count) = job.track_info(Track::Video).ok_or(Error::Avc)?;
             if first != origin {
                 return Err(Error::Clock);
@@ -128,7 +125,7 @@ fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
     let (video, tracks) = headers(job)?;
     let avcc = if video > 0 { job.format().avcc() } else { &[] };
     let (temp, file) = Temp::create(dir)?;
-    let mux = Mux::replay(file, avcc, &tracks)?;
+    let mux = Mux::replay(file, avcc, &tracks, job.format().size())?;
     Ok(Output {
         mux,
         temp,
@@ -486,6 +483,56 @@ mod tests {
         assert!(replay.take_receipt().is_none());
         assert!(fs::metadata(dir.join(&name))?.len() > 0);
         fs::remove_file(dir.join(&name))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires same-adapter D3D11 video processing and H.264 hardware"]
+    fn hardware_quality_matrix_decodes_all_tracks_and_seeks() -> Test {
+        use crate::quality::Quality;
+        let dir = std::env::temp_dir().join(format!("kerwham-presets-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        for quality in [
+            Quality::Standard,
+            Quality::Economy,
+            Quality::Custom {
+                height: 1080,
+                fps: 30,
+                mbps: 1,
+            },
+            Quality::Custom {
+                height: 720,
+                fps: 60,
+                mbps: 20,
+            },
+        ] {
+            // The fixture renders exactly two seconds. The writer independently
+            // checks MP4 dimensions and every decoded frame against this job.
+            let mut replay = Replay::new(Limits::new(176 * 1024 * 1024 - RESERVE, 65_536)?);
+            replay.start(
+                Format::awaiting_video(KEY, quality.size(), [Some(ASC); 3])?,
+                Policy::new(15, 0)?,
+            )?;
+            let mut avc = Avc::default();
+            let mut bytes = Vec::new();
+            let mut frame = 0_i64;
+            hardware::synthetic_profile(quality, 2, None, |packet| {
+                avc.convert(&packet.bytes, &mut bytes)?;
+                if frame == 0 {
+                    replay.configure_video(KEY, &avc.config()?)?;
+                }
+                let at = Time(packet.pts);
+                frame += 1;
+                let duration = frame * SECOND / i64::from(quality.fps()) - at.0;
+                replay.push(Sample::new(KEY, Track::Video, at, at, duration, &bytes))?;
+                Ok(())
+            })?;
+            assert_eq!(frame, 2 * i64::from(quality.fps()));
+            audio(&mut replay, 7, 2 * SECOND)?;
+            trial(&mut replay, &dir, Save::Video, 2 * SECOND)?;
+            println!("Verified {quality:?}, {frame} video frames, three AAC tracks");
+        }
+        fs::remove_dir(dir)?;
         Ok(())
     }
 

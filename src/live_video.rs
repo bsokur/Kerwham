@@ -5,6 +5,7 @@ use crate::{
     capture::{self, Mode},
     encoder::Packet,
     picker::Source,
+    quality::Quality,
     timing::{Fault, SECOND, credit_backoff},
 };
 use std::{
@@ -24,8 +25,8 @@ const POLL: Duration = Duration::from_millis(1);
 
 // The compositor can deliver a frame before its scheduled presentation.
 // Keep at most that one owned image for up to two nominal frame periods.
-fn scheduled(pts: i64, now: i64) -> Result<bool, Error> {
-    if pts.saturating_sub(now) > SECOND / 30 {
+fn scheduled(pts: i64, now: i64, fps: u32) -> Result<bool, Error> {
+    if pts.saturating_sub(now) > 2 * SECOND / i64::from(fps) {
         return Err(Error::ReplayTiming(Fault::VideoLead(
             pts.saturating_sub(now),
         )));
@@ -64,6 +65,7 @@ impl Pressure {
 
 struct Cadence {
     started: i64,
+    fps: u32,
     origin: Option<i64>,
     observed: Option<i64>,
     arrival: Option<i64>,
@@ -72,9 +74,10 @@ struct Cadence {
 }
 
 impl Cadence {
-    fn new(started: i64) -> Self {
+    fn new(started: i64, fps: u32) -> Self {
         Self {
             started,
+            fps,
             origin: None,
             observed: None,
             arrival: None,
@@ -105,8 +108,11 @@ impl Cadence {
         if pts < self.started || self.last.is_some_and(|last| pts <= last) {
             return Ok(false);
         }
-        // As in M0, allow half a frame of jitter and never bank unused credit.
-        Ok(i128::from(pts) * 60 + i128::from(SECOND / 2) >= self.due)
+        // Preserve the original half-60 Hz jitter allowance at either rate.
+        // Half a 30 Hz period could admit two adjacent 60 Hz source frames.
+        // Round down to whole QPC ticks and never bank unused credit.
+        let earliest = i128::from(pts) + i128::from(SECOND / 120);
+        Ok(earliest * i128::from(self.fps) >= self.due)
     }
 
     fn heartbeat(&self, now: i64, request: Option<i64>) -> bool {
@@ -122,7 +128,7 @@ impl Cadence {
     fn submit(&mut self, pts: i64) -> Result<i64, Error> {
         self.check_progress(pts)?;
         self.last = Some(pts);
-        self.due = self.due.max(i128::from(pts) * 60) + i128::from(SECOND);
+        self.due = self.due.max(i128::from(pts) * i128::from(self.fps)) + i128::from(SECOND);
         Ok(pts - *self.origin.get_or_insert(pts))
     }
 
@@ -133,26 +139,36 @@ impl Cadence {
     }
 }
 
+/// Per-generation cumulative counters. Inputs include repeated static images.
+/// Pacing drops never count toward the sustained overload signal.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Stats {
+    pub(crate) inputs: u64,
+    pub(crate) repeats: u64,
+    pub(crate) paced: u64,
+    pub(crate) skips: u64,
+    pub(crate) peak: u32,
+    pub(crate) overloaded: bool,
+}
+
 /// Call the coordinator on each pass and once per encoded packet. Returning
 /// false stops capture and flushes outstanding encoder work. The coordinator
 /// can request a static heartbeat by setting the absolute exclusive cutoff.
 pub(crate) fn run(
     source: &Source,
-    step: impl FnMut(Option<Packet>) -> Result<bool, Error>,
+    quality: Quality,
+    step: impl FnMut(Option<Packet>, Stats) -> Result<bool, Error>,
     heartbeat: &Cell<Option<i64>>,
     still: &Cell<bool>,
 ) -> Result<(), Error> {
-    let (capture, mut converter, mut encoder) = capture::setup(source)?;
-    let mut accepted = 0_u64;
-    let mut paced = 0_u64;
-    let mut pressure = 0_u64;
+    let (capture, mut converter, mut encoder) = capture::setup(source, quality)?;
+    let mut stats = Stats::default();
     let mut load = Pressure::default();
-    let mut repeats = 0_u64;
     let result = capture.stream(source, Mode::Replay, |pool, gate| {
         // Own the input closure inside the pump. Every return path stops
         // WASAPI before WGC retirement or waiting for the encoder to close.
         let mut step = step;
-        let mut clock = Cadence::new(crate::qpc()?);
+        let mut clock = Cadence::new(crate::qpc()?, quality.fps());
         let mut sent: Option<Instant> = None;
         let mut deferred = None;
         #[cfg(test)]
@@ -174,9 +190,11 @@ pub(crate) fn run(
                     stall = Some((Instant::now() + Duration::from_millis(420), held));
                 }
             }
-            if load.advance(time - clock.started, accepted - repeats, pressure) {
-                eprintln!("Encoder busy. More than 5% of eligible frames skipped in each of the last two 5 s intervals. Capture continues at the requested rate.");
+            if load.advance(time - clock.started, stats.inputs - stats.repeats, stats.skips) {
+                stats.overloaded = true;
+                eprintln!("Encoder busy. More than 5% of eligible frames skipped in each of the last two 5 s intervals.");
             }
+            stats.peak = encoder.peak();
             #[cfg(test)]
             if time >= next_sample {
                 LEASES.set(encoder.leased()?);
@@ -188,13 +206,13 @@ pub(crate) fn run(
                         .arrival
                         .is_some_and(|at| time.saturating_sub(at) >= QUIET),
             );
-            if !step(None)? {
+            if !step(None, stats)? {
                 return Ok(());
             }
             if let Some(mut packet) = encoder.poll()? {
                 capture::check(gate)?;
                 packet.pts = clock.absolute(packet.pts)?;
-                if !step(Some(packet))? {
+                if !step(Some(packet), stats)? {
                     return Ok(());
                 }
                 continue;
@@ -213,13 +231,13 @@ pub(crate) fn run(
             let now = crate::qpc()?;
             clock.check_progress(now)?;
             if let Some(pts) = update {
-                if scheduled(pts, now)? {
+                if scheduled(pts, now, clock.fps)? {
                     deferred = Some(pts);
                     std::thread::sleep(POLL);
                     continue;
                 }
                 if !clock.update(pts, now)? {
-                    paced += 1;
+                    stats.paced += 1;
                     continue;
                 }
             } else if !clock.heartbeat(now, heartbeat.get()) {
@@ -235,7 +253,7 @@ pub(crate) fn run(
             }
             let Some(input) = encoder.acquire()? else {
                 if update.is_some() {
-                    pressure += 1;
+                    stats.skips += 1;
                 }
                 std::thread::sleep(POLL);
                 continue;
@@ -249,24 +267,25 @@ pub(crate) fn run(
             } else {
                 let pts = crate::qpc()?;
                 encoder.heartbeat(input, clock.submit(pts)?)?;
-                repeats += 1;
+                stats.repeats += 1;
                 pts
             };
             if heartbeat.get().is_some_and(|h| pts >= h) {
                 heartbeat.set(None);
             }
-            accepted += 1;
+            stats.inputs += 1;
             sent = Some(Instant::now());
         }
     });
     #[cfg(test)]
-    PRESSURE_RESULT.set((pressure, load.notified));
+    PRESSURE_RESULT.set((stats.skips, load.notified));
     let peak = encoder.peak();
     // No more callbacks, WGC frames or coordinator handoffs. Never submit the
     // cached image after the stop decision or deliver a late transform output.
     let closed = encoder.close();
     println!(
-        "Replay video inputs={accepted} static heartbeats={repeats} paced={paced} capacity skips={pressure} peak NV12={peak}"
+        "Replay video inputs={} static heartbeats={} paced={} capacity skips={} peak NV12={peak}",
+        stats.inputs, stats.repeats, stats.paced, stats.skips
     );
     capture::retired(result, closed.map_err(Error::from))
 }
@@ -290,15 +309,15 @@ mod tests {
 
     #[test]
     fn early_compositor_delivery_preserves_scheduled_pts() -> Result<(), Error> {
-        let mut clock = Cadence::new(SECOND);
+        let mut clock = Cadence::new(SECOND, 60);
         let pts = SECOND + 51_852;
-        assert!(scheduled(pts, SECOND)?);
-        assert!(!scheduled(pts, pts)?);
+        assert!(scheduled(pts, SECOND, clock.fps)?);
+        assert!(!scheduled(pts, pts, clock.fps)?);
         assert!(clock.update(pts, pts)?);
         assert_eq!(clock.submit(pts)?, 0);
         assert_eq!(clock.absolute(0)?, pts);
         assert!(matches!(
-            scheduled(i64::MAX, SECOND),
+            scheduled(i64::MAX, SECOND, clock.fps),
             Err(Error::ReplayTiming(Fault::VideoLead(_)))
         ));
         assert!(matches!(
@@ -309,27 +328,43 @@ mod tests {
     }
 
     #[test]
-    fn long_running_clock_preserves_wgc_time_and_limits_rate() -> Result<(), Error> {
-        let start = 98_765_432_100;
-        let mut clock = Cadence::new(start);
-        let mut frames = 0;
-        for i in 0..120 * 180 {
-            let pts = start + i * SECOND / 120;
-            if clock.update(pts, pts + 100)? {
-                let relative = clock.submit(pts)?;
-                assert_eq!(clock.absolute(relative)?, pts);
-                frames += 1;
+    fn economy_selects_every_second_image_on_a_sixty_hertz_display() -> Result<(), Error> {
+        let mut clock = Cadence::new(0, 30);
+        for i in 0..600 {
+            // Real 59.94 Hz input has a slightly longer period than 60 Hz.
+            let pts = i * 10_010_000 / 60;
+            assert_eq!(clock.update(pts, pts)?, i % 2 == 0);
+            if i % 2 == 0 {
+                clock.submit(pts)?;
             }
         }
-        assert_eq!(frames, 60 * 180);
-        assert!(clock.update(start, start).is_err());
-        assert!(clock.absolute(i64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn long_running_clock_preserves_wgc_time_and_limits_rate() -> Result<(), Error> {
+        let start = 98_765_432_100;
+        for fps in [30, 60] {
+            let mut clock = Cadence::new(start, fps);
+            let mut frames = 0;
+            for i in 0..120 * 180 {
+                let pts = start + i * SECOND / 120;
+                if clock.update(pts, pts + 100)? {
+                    let relative = clock.submit(pts)?;
+                    assert_eq!(clock.absolute(relative)?, pts);
+                    frames += 1;
+                }
+            }
+            assert_eq!(frames, fps * 180);
+            assert!(clock.update(start, start).is_err());
+            assert!(clock.absolute(i64::MAX).is_err());
+        }
         Ok(())
     }
 
     #[test]
     fn heartbeat_requires_an_image_and_quiet_input() -> Result<(), Error> {
-        let mut clock = Cadence::new(SECOND);
+        let mut clock = Cadence::new(SECOND, 60);
         assert!(!clock.heartbeat(2 * SECOND, Some(SECOND)));
         assert!(!clock.update(0, SECOND)?);
         let first = SECOND + QUIET;
@@ -349,7 +384,7 @@ mod tests {
 
     #[test]
     fn late_update_cannot_rewind_a_static_heartbeat() -> Result<(), Error> {
-        let mut clock = Cadence::new(0);
+        let mut clock = Cadence::new(0, 60);
         assert!(clock.update(0, 0)?);
         clock.submit(0)?;
         clock.submit(SECOND)?;

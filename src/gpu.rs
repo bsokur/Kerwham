@@ -1,6 +1,6 @@
 //! BGRA to limited-range NV12 on the capture device's video processor.
 //! Only the MTA owner issues immediate-context work.
-use crate::Error;
+use crate::{Error, quality::Quality};
 use std::mem::ManuallyDrop;
 use windows::{
     Graphics::SizeInt32,
@@ -13,25 +13,20 @@ use windows::{
 
 const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
-const FULL: RECT = RECT {
-    left: 0,
-    top: 0,
-    right: 1920,
-    bottom: 1080,
-};
 
-fn fit(size: SizeInt32) -> Result<RECT, Error> {
+fn fit(size: SizeInt32, quality: Quality) -> Result<RECT, Error> {
     let (w, h) = (size.Width, size.Height);
-    if !(2..=1920).contains(&w) || !(2..=1080).contains(&h) {
+    if !quality.valid() || !(2..=1920).contains(&w) || !(2..=1080).contains(&h) {
         return Err(Error::Size);
     }
-    let width = (1080 * w / h).min(1920) & !1;
-    let height = (1920 * h / w).min(1080) & !1;
+    let [out_w, out_h] = quality.size().map(i32::from);
+    let width = (out_h * w / h).min(out_w) & !1;
+    let height = (out_w * h / w).min(out_h) & !1;
     if width == 0 || height == 0 {
         return Err(Error::Size);
     }
-    let left = ((1920 - width) / 2) & !1;
-    let top = ((1080 - height) / 2) & !1;
+    let left = ((out_w - width) / 2) & !1;
+    let top = ((out_h - height) / 2) & !1;
     Ok(RECT {
         left,
         top,
@@ -46,13 +41,24 @@ pub(crate) struct Converter {
     processor: ID3D11VideoProcessor,
     formats: ID3D11VideoProcessorEnumerator,
     input: (u32, u32),
+    output: [u32; 2],
     immediate: ID3D11DeviceContext,
     bgra: ID3D11Texture2D,
     initialized: bool,
 }
 impl Converter {
-    pub(crate) fn new(device: &ID3D11Device, size: SizeInt32) -> Result<Self, Error> {
-        let dest = fit(size)?;
+    pub(crate) fn new(
+        device: &ID3D11Device,
+        size: SizeInt32,
+        quality: Quality,
+    ) -> Result<Self, Error> {
+        let dest = fit(size, quality)?;
+        let [width, height] = quality.size();
+        let output = RECT {
+            right: width.into(),
+            bottom: height.into(),
+            ..Default::default()
+        };
         let src = RECT {
             right: size.Width,
             bottom: size.Height,
@@ -63,7 +69,7 @@ impl Converter {
             u32::try_from(src.bottom).map_err(|_| Error::Size)?,
         );
         let rate = DXGI_RATIONAL {
-            Numerator: 60,
+            Numerator: quality.fps(),
             Denominator: 1,
         };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -71,8 +77,8 @@ impl Converter {
             InputWidth: input.0,
             InputHeight: input.1,
             InputFrameRate: rate,
-            OutputWidth: 1920,
-            OutputHeight: 1080,
+            OutputWidth: width.into(),
+            OutputHeight: height.into(),
             OutputFrameRate: rate,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
@@ -127,12 +133,12 @@ impl Converter {
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest));
-            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&FULL));
+            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&output));
             context.VideoProcessorSetStreamColorSpace1(&processor, 0, RGB);
             context.VideoProcessorSetOutputColorSpace1(&processor, YUV);
             context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             println!(
-                "D3D11 BGRA to NV12 1920 x 1080, Rec.709 limited. Active {} x {}",
+                "D3D11 BGRA to NV12 {width} x {height}, Rec.709 limited. Active {} x {}",
                 dest.right - dest.left,
                 dest.bottom - dest.top
             );
@@ -142,6 +148,7 @@ impl Converter {
                 processor,
                 formats,
                 input,
+                output: [desc.OutputWidth, desc.OutputHeight],
                 immediate,
                 bgra,
                 initialized: false,
@@ -213,8 +220,7 @@ impl Converter {
             }
         }
         if b.Format != DXGI_FORMAT_NV12
-            || b.Width != 1920
-            || b.Height != 1080
+            || [b.Width, b.Height] != self.output
             || b.MipLevels != 1
             || slice >= b.ArraySize
         {
@@ -315,6 +321,7 @@ mod tests {
                 Width: 640,
                 Height: 480,
             },
+            Quality::Standard,
         )?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
@@ -368,7 +375,7 @@ mod tests {
         let dxgi = device.cast::<IDXGIDevice>()?;
         // SAFETY: the device and owned adapter references outlive the LUID query.
         let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
-        let mut encoder = Encoder::new(&device, luid)?;
+        let mut encoder = Encoder::new(&device, luid, Quality::Standard)?;
         let result = (|| {
             let mut avc = Avc::default();
             let mut scratch = Vec::new();
@@ -410,18 +417,51 @@ mod tests {
 
     #[test]
     fn aspect_fit_centers_even_letterbox_and_pillarbox() -> Result<(), Error> {
+        let full = SizeInt32 {
+            Width: 1920,
+            Height: 1080,
+        };
         assert_eq!(
-            fit(SizeInt32 {
-                Width: 1920,
-                Height: 1080
-            })?,
-            FULL
+            fit(full, Quality::Standard)?,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080
+            }
         );
         assert_eq!(
-            fit(SizeInt32 {
-                Width: 800,
-                Height: 600
-            })?,
+            fit(full, Quality::Economy)?,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720
+            }
+        );
+        assert_eq!(
+            fit(
+                SizeInt32 {
+                    Width: 800,
+                    Height: 600
+                },
+                Quality::Economy
+            )?,
+            RECT {
+                left: 160,
+                top: 0,
+                right: 1120,
+                bottom: 720
+            }
+        );
+        assert_eq!(
+            fit(
+                SizeInt32 {
+                    Width: 800,
+                    Height: 600
+                },
+                Quality::Standard
+            )?,
             RECT {
                 left: 240,
                 top: 0,
@@ -430,10 +470,13 @@ mod tests {
             }
         );
         assert_eq!(
-            fit(SizeInt32 {
-                Width: 1920,
-                Height: 800
-            })?,
+            fit(
+                SizeInt32 {
+                    Width: 1920,
+                    Height: 800
+                },
+                Quality::Standard
+            )?,
             RECT {
                 left: 0,
                 top: 140,
@@ -442,10 +485,13 @@ mod tests {
             }
         );
         assert!(
-            fit(SizeInt32 {
-                Width: 0,
-                Height: i32::MAX
-            })
+            fit(
+                SizeInt32 {
+                    Width: 0,
+                    Height: i32::MAX
+                },
+                Quality::Standard
+            )
             .is_err()
         );
         Ok(())

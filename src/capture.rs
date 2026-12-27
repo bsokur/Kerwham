@@ -7,6 +7,7 @@ use crate::{
     encoder::Encoder,
     gpu::Converter,
     picker::{self, Source},
+    quality::Quality,
     stop::{self, Gate},
     timing::{Clock, Decision},
 };
@@ -427,7 +428,10 @@ pub(crate) struct Capture {
 }
 
 /// Open the same hardware and format for both window capture paths.
-pub(crate) fn setup(source: &Source) -> Result<(Capture, Converter, Encoder), Error> {
+pub(crate) fn setup(
+    source: &Source,
+    quality: Quality,
+) -> Result<(Capture, Converter, Encoder), Error> {
     let size = source.item().Size()?;
     if !(2..=1920).contains(&size.Width) || !(2..=1080).contains(&size.Height) {
         return Err(Error::Size);
@@ -443,10 +447,10 @@ pub(crate) fn setup(source: &Source) -> Result<(Capture, Converter, Encoder), Er
     );
     let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
-    let converter = Converter::new(&device, size)?;
+    let converter = Converter::new(&device, size, quality)?;
     // SAFETY: the same owned D3D11 device backs WGC, processing and the manager.
     let luid = unsafe { dxgi.GetAdapter()?.GetDesc()? }.AdapterLuid;
-    let encoder = Encoder::new(&device, luid)?;
+    let encoder = Encoder::new(&device, luid, quality)?;
     Ok((Capture { device, size }, converter, encoder))
 }
 
@@ -478,7 +482,7 @@ impl Capture {
 }
 
 pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
-    let (capture, converter, encoder) = setup(source)?;
+    let (capture, converter, encoder) = setup(source, Quality::Standard)?;
     let mut pipeline = Pipeline::new(converter, encoder, writer);
     let result = capture
         .stream(source, Mode::VideoOnly, |pool, gate| {

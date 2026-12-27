@@ -62,6 +62,9 @@ fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
     app.form.text(LIMIT, "2")?;
     click(&mut app, CHIME)?;
     assert!(app.draft.chime);
+    click(&mut app, ADVANCED)?;
+    click(&mut app, ADAPTIVE)?;
+    assert!(app.draft.adaptive);
     click(&mut app, RECORDING)?;
     click(&mut app, GAME)?;
     assert_eq!(app.draft.enabled, [false; 3]);

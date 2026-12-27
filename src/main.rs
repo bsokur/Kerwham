@@ -23,6 +23,7 @@ mod m0b;
 mod mux;
 mod output;
 mod picker;
+mod quality;
 mod replay_writer;
 mod settings;
 mod stop;

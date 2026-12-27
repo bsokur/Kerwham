@@ -1,6 +1,7 @@
 //! Same-adapter, asynchronous H.264. One MTA owner polls events, with no Rust callbacks.
 //! The fixed MF allocator recycles each DXGI sample only after its final COM release.
 
+use crate::quality::Quality;
 use std::{
     collections::VecDeque,
     fmt,
@@ -30,11 +31,8 @@ use windows::{
 const SLOTS: u32 = 3;
 const MAX_AU: u32 = 4 * 1024 * 1024;
 const MAX_HEADER: u32 = 64 * 1024;
-const BITRATE: u32 = 10_000_000;
 const SECOND: i64 = 10_000_000;
 const MAX_PENDING: usize = 32;
-const SIZE: u64 = (1920 << 32) | 1080;
-const RATE: u64 = (60 << 32) | 1;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -262,15 +260,25 @@ impl Drop for Active {
     }
 }
 
-fn media(subtype: &GUID) -> windows::core::Result<IMFMediaType> {
+// Media Foundation packs width/rate numerator in the high 32 bits.
+fn frame_size(quality: Quality) -> u64 {
+    let [width, height] = quality.size().map(u64::from);
+    (width << 32) | height
+}
+
+fn frame_rate(quality: Quality) -> u64 {
+    (u64::from(quality.fps()) << 32) | 1
+}
+
+fn media(subtype: &GUID, quality: Quality) -> windows::core::Result<IMFMediaType> {
     // SAFETY: Fresh media type owned on this MTA. Setters copy scalar values
     // and borrowed GUIDs. No pointer to this stack escapes.
     unsafe {
         let ty = MFCreateMediaType()?;
         ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         ty.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-        ty.SetUINT64(&MF_MT_FRAME_SIZE, SIZE)?;
-        ty.SetUINT64(&MF_MT_FRAME_RATE, RATE)?;
+        ty.SetUINT64(&MF_MT_FRAME_SIZE, frame_size(quality))?;
+        ty.SetUINT64(&MF_MT_FRAME_RATE, frame_rate(quality))?;
         ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
         ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -278,7 +286,7 @@ fn media(subtype: &GUID) -> windows::core::Result<IMFMediaType> {
         ty.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         ty.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         if *subtype == MFVideoFormat_H264 {
-            ty.SetUINT32(&MF_MT_AVG_BITRATE, BITRATE)?;
+            ty.SetUINT32(&MF_MT_AVG_BITRATE, quality.mbps() * 1_000_000)?;
             ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
         }
         Ok(ty)
@@ -292,8 +300,14 @@ fn require_capabilities(asynchronous: u32, d3d11: u32) -> Result<()> {
     Ok(())
 }
 
-fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecAPI, IMFMediaType)> {
+fn configure(
+    active: &Active,
+    manager: &IMFDXGIDeviceManager,
+    quality: Quality,
+) -> Result<(ICodecAPI, IMFMediaType)> {
     let mft = &active.mft;
+    let fps = quality.fps();
+    let [width, height] = quality.size();
     // SAFETY: All references belong to the same active MTA session. The manager
     // outlives the MFT. SetValue borrows correctly tagged, initialized VARIANTs
     // synchronously. SetType retains references or copies the media types.
@@ -324,7 +338,7 @@ fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecA
             )
             .map_err(native("Set CBR"))?;
         codec
-            .SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(60u32))
+            .SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps))
             .map_err(native("Set one-second GOP"))?;
         let low = codec
             .SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
@@ -332,8 +346,8 @@ fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecA
         let no_b = codec
             .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))
             .is_ok();
-        let output = media(&MFVideoFormat_H264).map_err(native("H.264 media type"))?;
-        let input = media(&MFVideoFormat_NV12).map_err(native("NV12 media type"))?;
+        let output = media(&MFVideoFormat_H264, quality).map_err(native("H.264 media type"))?;
+        let input = media(&MFVideoFormat_NV12, quality).map_err(native("NV12 media type"))?;
         mft.SetOutputType(0, &output, 0)
             .map_err(native("Set H.264"))?;
         mft.SetInputType(0, &input, 0).map_err(native("Set NV12"))?;
@@ -347,11 +361,11 @@ fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecA
                 || ty
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .map_err(native("Get dimensions"))?
-                    != SIZE
+                    != frame_size(quality)
                 || ty
                     .GetUINT64(&MF_MT_FRAME_RATE)
                     .map_err(native("Get rate"))?
-                    != RATE
+                    != frame_rate(quality)
             {
                 return Err(Error::Unsupported(
                     "Negotiated video format differs from request",
@@ -376,6 +390,11 @@ fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecA
         let profile = output
             .GetUINT32(&MF_MT_MPEG2_PROFILE)
             .map_err(native("Get profile"))?;
+        if bitrate != quality.mbps() * 1_000_000 || profile != eAVEncH264VProfile_High.0 as u32 {
+            return Err(Error::Unsupported(
+                "Negotiated H.264 bitrate or profile differs from request",
+            ));
+        }
         let clsid = active
             .activation
             .GetGUID(&MFT_TRANSFORM_CLSID_Attribute)
@@ -386,7 +405,7 @@ fn configure(active: &Active, manager: &IMFDXGIDeviceManager) -> Result<(ICodecA
         );
         let _ = writeln!(
             std::io::stderr(),
-            "NV12 to H.264 1920x1080 60/1, Rec.709 limited, profile {profile}, {bitrate} bit/s. Control accepted for low latency={low}, no B={no_b}, GOP=60"
+            "NV12 to H.264 {width}x{height} {fps}/1, Rec.709 limited, profile {profile}, {bitrate} bit/s. Control accepted for low latency={low}, no B={no_b}, GOP={fps}"
         );
         Ok((codec, input))
     }
@@ -501,6 +520,7 @@ enum State {
 }
 
 pub(crate) struct Encoder {
+    quality: Quality,
     active: Active,
     codec: ICodecAPI,
     events: IMFMediaEventGenerator,
@@ -516,7 +536,12 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     /// Open one GPU-only transform. Remain on the calling MTA until close.
-    pub(crate) fn new(device: &ID3D11Device, luid: LUID) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device, luid: LUID, quality: Quality) -> Result<Self> {
+        if !quality.valid() {
+            return Err(Error::Unsupported(
+                "Invalid resolution, frame rate or bitrate",
+            ));
+        }
         let runtime = Rc::new(Runtime::start()?);
         let mut token = 0;
         let mut manager = None;
@@ -528,7 +553,7 @@ impl Encoder {
         // SAFETY: Same manager and token. The caller retains the D3D11 device.
         unsafe { manager.ResetDevice(device, token) }.map_err(native("Reset DXGI device"))?;
         let active = Active::open(select(device, luid)?)?;
-        let (codec, input) = configure(&active, &manager)?;
+        let (codec, input) = configure(&active, &manager, quality)?;
         let pool = Rc::new(Pool::new(manager, &input, Rc::clone(&runtime))?);
         let events = active.mft.cast().map_err(native("MFT event queue"))?;
         // SAFETY: Configured single stream 0. No application callbacks. The
@@ -549,6 +574,7 @@ impl Encoder {
             info
         };
         Ok(Self {
+            quality,
             active,
             codec,
             events,
@@ -646,8 +672,7 @@ impl Encoder {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             if desc.Format != DXGI_FORMAT_NV12
-                || desc.Width != 1920
-                || desc.Height != 1080
+                || [desc.Width, desc.Height] != self.quality.size().map(u32::from)
                 || desc.MipLevels != 1
                 || subresource >= desc.ArraySize
             {
@@ -682,6 +707,7 @@ impl Encoder {
             return Err(Error::Invalid("Invalid input credit or stale sample"));
         }
         let force = force_keyframe(self.last, pts)? || heartbeat;
+        let fps = i64::from(self.quality.fps());
         // SAFETY: The sample lease belongs to this MTA pool and remains live
         // through ProcessInput. The transform must retain its own reference
         // for asynchronous work. Each timestamp setter copies a scalar.
@@ -692,7 +718,7 @@ impl Encoder {
                 .map_err(native("Set sample PTS"))?;
             input
                 .sample
-                .SetSampleDuration((SECOND + 30) / 60)
+                .SetSampleDuration((SECOND + fps / 2) / fps)
                 .map_err(native("Set sample duration"))?;
             if force {
                 self.codec
