@@ -324,6 +324,12 @@ pub(crate) enum Mode {
     Replay,
 }
 
+/// Evaluate each cleanup after its protected work. Source loss and cancellation
+/// can be routine outcomes, but a failed retirement must never enable recovery.
+pub(crate) fn retired(work: Result<(), Error>, cleanup: Result<(), Error>) -> Result<(), Error> {
+    cleanup.and(work)
+}
+
 fn session(
     source: &Source,
     device: &IDirect3DDevice,
@@ -403,14 +409,14 @@ fn session(
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
                 gate.retire();
-                active.and(revoked.map_err(Error::from)).and(check(&gate))
+                retired(active, revoked.map_err(Error::from)).and(check(&gate))
             }
         };
-        result.and(session.Close().map_err(Error::from))
+        retired(result, session.Close().map_err(Error::from))
     })();
     let closed = pool.Close();
     println!("Kerwham capture stopped.");
-    result.and(closed.map_err(Error::from))
+    retired(result, closed.map_err(Error::from))
 }
 
 pub(crate) struct Capture {
@@ -454,7 +460,10 @@ impl Capture {
         // on the MTA and closed after session and frame pool on every return path.
         let wrapped =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
-        session(source, &wrapped, self.size, mode, run).and(wrapped.Close().map_err(Error::from))
+        retired(
+            session(source, &wrapped, self.size, mode, run),
+            wrapped.Close().map_err(Error::from),
+        )
     }
 }
 
@@ -466,5 +475,5 @@ pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(
             frames(source, pool, gate, capture.size, &mut pipeline)
         })
         .and_then(|()| pipeline.drain());
-    result.and(pipeline.encoder.close().map_err(Error::from))
+    retired(result, pipeline.encoder.close().map_err(Error::from))
 }

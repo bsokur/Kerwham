@@ -264,7 +264,7 @@ pub(crate) fn run(
     println!(
         "Replay video inputs={accepted} static heartbeats={repeats} paced={paced} capacity skips={pressure} peak NV12={peak}"
     );
-    result.and(closed.map_err(Error::from))
+    capture::retired(result, closed.map_err(Error::from))
 }
 
 #[cfg(test)]

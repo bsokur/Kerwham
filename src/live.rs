@@ -521,8 +521,7 @@ impl<'a> Session<'a> {
         }; // release input clients, AAC transforms, partial blocks and cached pixels
         println!("Capture off.");
         if self.controls.stopped() || matches!(result, Err(Error::Cancelled)) {
-            self.replay.pause();
-            return Ok(());
+            return clear_after_stop(&mut self.replay, result);
         }
         if let Err(Error::Source(
             cause @ (picker::Error::SourceLost
@@ -572,6 +571,14 @@ impl<'a> Session<'a> {
         self.notify(true)?;
         self.replay.shutdown();
         Ok(())
+    }
+}
+
+fn clear_after_stop(replay: &mut Replay, result: Result<(), Error>) -> Result<(), Error> {
+    replay.pause();
+    match result {
+        Err(Error::Cancelled) => Ok(()),
+        other => other,
     }
 }
 

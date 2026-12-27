@@ -86,3 +86,42 @@ fn losing_an_endpoint_stops_the_whole_session() -> Result<(), Error> {
     assert!(session.saved.is_empty() && session.worker.is_none());
     Ok(())
 }
+
+#[test]
+fn teardown_faults_override_crash_candidates_and_cancellation() -> Result<(), Error> {
+    for cause in [
+        Error::Source(picker::Error::ItemClosed),
+        Error::Source(picker::Error::Hidden),
+        Error::Source(picker::Error::ProcessExited),
+        Error::Cancelled,
+    ] {
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]), None, None])?,
+            Policy::default(),
+        )?;
+        replay.push(Sample::new(
+            KEY,
+            Track::Audio(Source::Game),
+            Time(0),
+            Time(0),
+            213_333,
+            &[1],
+        ))?;
+        assert!(replay.usage().bytes() > 0);
+        let outcome = crate::capture::retired(Err(cause), Err(Error::Device));
+        assert!(matches!(outcome, Err(Error::Device)));
+        assert!(matches!(
+            clear_after_stop(&mut replay, outcome),
+            Err(Error::Device)
+        ));
+        assert_eq!(replay.state(), State::Paused);
+        assert_eq!(replay.usage(), kerwham::Usage::default());
+    }
+    let mut replay = Replay::new(Limits::default());
+    clear_after_stop(
+        &mut replay,
+        crate::capture::retired(Err(Error::Cancelled), Ok(())),
+    )?;
+    Ok(())
+}
