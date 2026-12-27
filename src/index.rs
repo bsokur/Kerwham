@@ -67,20 +67,33 @@ impl Index {
                     return Err(Error::Gap);
                 }
                 group.frames.push(packet);
-                let target = Time(end.0.saturating_sub(policy.history));
-                while self
-                    .video
-                    .get(1)
-                    .is_some_and(|second| second.start <= target)
-                {
-                    self.video.pop_front();
-                }
+                self.trim_video(end, policy);
             }
             Track::Audio(s) => self.audio[s as usize].push_back(packet),
         }
         self.expected[slot] = Some(end);
         self.trim_audio();
         Ok(())
+    }
+
+    pub fn shrink_history(&mut self, policy: Policy) {
+        if let Some(end) = self.last(Track::Video) {
+            self.trim_video(end, policy);
+            self.trim_audio();
+        }
+    }
+
+    // Keep the independent group containing the requested boundary. A policy
+    // change follows the same rule as normal expiry, without marking pressure.
+    fn trim_video(&mut self, end: Time, policy: Policy) {
+        let target = Time(end.0.saturating_sub(policy.history));
+        while self
+            .video
+            .get(1)
+            .is_some_and(|second| second.start <= target)
+        {
+            self.video.pop_front();
+        }
     }
 
     // Under pressure, expire old audio against the validated incoming end

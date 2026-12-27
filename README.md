@@ -136,7 +136,9 @@ Automatic recording needs one verified, visible match. If there are multiple mat
 
 On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
 
-Edit settings while idle. Edits apply to the next selection. **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+**Apply history** changes the live replay length. Shortening releases complete old groups. Increasing the target keeps future footage. Changing recording quality or audio inputs during capture asks before stopping and clearing history. Choose a window again to resume.
+
+While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
 ## Live replay
 

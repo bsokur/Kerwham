@@ -167,7 +167,11 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     app.sync()?;
     pump_until(&mut app, |a| a.status.video && a.status.audio)?;
     assert!(!app.status.source.is_empty());
-    assert!(!enabled(&app.form, GAME)? && !enabled(&app.form, APPLY)?);
+    assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    app.form.text(HISTORY, "15")?;
+    click(&mut app, APPLY)?;
+    pump_until(&mut app, |a| a.status.history == 15)?;
+    assert!(app.status.video && !app.file.exists());
     for (id, ext) in [(VIDEO, ".mp4"), (AUDIO, ".m4a")] {
         click(&mut app, id)?;
         pump_until(&mut app, |a| {

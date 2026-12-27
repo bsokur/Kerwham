@@ -147,6 +147,17 @@ const EDITABLE: &[u16] = &[
     BROWSE,
     APPLY,
 ];
+const LIVE_EDITS: &[u16] = &[
+    PRESET,
+    HEIGHT_CHOICE,
+    FPS,
+    BITRATE,
+    GAME,
+    DISCORD,
+    MIC,
+    HISTORY,
+    APPLY,
+];
 const TRACKS: [&str; 3] = ["Game", "Microphone", "Discord"];
 fn scale(value: i32, dpi: i32) -> i32 {
     (value * dpi + 48) / 96
@@ -247,6 +258,7 @@ fn on(value: bool) -> &'static str {
 }
 
 struct App {
+    after_stop: Option<u16>,
     #[cfg(test)]
     fixture: Option<(u32, usize)>,
     watch: Option<crate::approvals::Watch>,
@@ -302,6 +314,7 @@ impl App {
         let form = Form::new()?;
         let tray = tray::Tray::new(form.hwnd, "Kerwham · Capture off")?;
         let mut app = Self {
+            after_stop: None,
             #[cfg(test)]
             fixture: None,
             watch: None,
@@ -433,6 +446,14 @@ impl App {
             self.form.enable(id, !active)?
         }
         self.form.text(
+            APPLY,
+            if active {
+                "Apply history"
+            } else {
+                "Save settings"
+            },
+        )?;
+        self.form.text(
             START,
             if active {
                 "Pause and clear"
@@ -505,6 +526,12 @@ impl App {
         let Some(w) = &self.worker else { return Ok(()) };
         let done = w.finished();
         let current = w.status();
+        let live = current.fps != 0 && !current.frozen && !done;
+        if live != (self.status.fps != 0 && !self.status.frozen) {
+            for &id in LIVE_EDITS {
+                self.form.enable(id, live)?;
+            }
+        }
         if current.game != self.status.game || current.frozen != self.status.frozen {
             self.form.enable(
                 REMEMBER,
@@ -547,7 +574,13 @@ impl App {
             self.form.timer(self.scan.is_some())?;
             self.sync()?;
             self.games_status()?;
+            let edit = self.after_stop.take();
             result?;
+            if let Some(id) = edit
+                && !self.quitting
+            {
+                return self.change(id);
+            }
             let message = if current.notice.is_empty() {
                 String::from("Capture off. Replay history cleared.")
             } else {
@@ -688,6 +721,26 @@ impl App {
         match id {
             START => self.start_or_stop(None),
             SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME => self.game_control(id),
+            HISTORY => self.estimate(),
+            APPLY if self.worker.is_some() => {
+                self.read_numbers()?;
+                self.worker
+                    .as_ref()
+                    .ok_or(Error::Device)?
+                    .history(self.draft.history)?;
+                self.form.text(
+                    NOTICE,
+                    "History update requested. Save settings while idle to keep it.",
+                )
+            }
+            edit if self.worker.is_some() && LIVE_EDITS.contains(&edit) => {
+                if self.after_stop.is_none() && self.confirm("Stop recording and clear history?",
+                    "Changing this setting ends the current selection. A sealed save can finish. Choose a window again to resume.") {
+                    self.after_stop=Some(edit);
+                    self.suspend()?;
+                }
+                Ok(())
+            }
             VIDEO | AUDIO => {
                 if !self
                     .worker
@@ -726,7 +779,7 @@ impl App {
                 Ok(())
             }
             _ if self.worker.is_some() => Ok(()),
-            HISTORY | GRACE | LIMIT => self.estimate(),
+            GRACE | LIMIT => self.estimate(),
             APPLY => {
                 self.read_numbers()?;
                 self.draft.save(&self.file)?;
@@ -921,7 +974,10 @@ impl App {
                 }
                 _ if self.quitting => Ok(()),
                 Action::Inspect => self.discover(),
-                Action::Suspend => self.suspend(),
+                Action::Suspend => {
+                    self.after_stop = None;
+                    self.suspend()
+                }
                 Action::Command(id) => self.command(id),
                 Action::Menu => self.menu(),
                 Action::Show => {

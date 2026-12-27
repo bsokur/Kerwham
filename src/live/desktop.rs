@@ -4,7 +4,7 @@ use super::*;
 use crate::settings::Settings;
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
 };
 
 #[derive(Clone, Default)]
@@ -17,6 +17,7 @@ pub(crate) struct Status {
     pub(crate) frozen: bool,
     pub(crate) published: u64,
     pub(crate) fps: u32,
+    pub(crate) history: u16,
     pub(crate) game: Option<Arc<crate::approvals::Game>>,
 }
 
@@ -25,9 +26,14 @@ pub(super) struct Bridge {
     stop: Arc<AtomicBool>,
     snapshot: Mutex<Status>,
     queued: AtomicU8,
+    history: AtomicU16,
 }
 
 impl Bridge {
+    pub(super) fn take_history(&self) -> u16 {
+        self.history.swap(0, Ordering::Acquire)
+    }
+
     pub(super) fn published(&self) {
         let mut status = self.status();
         status.published = status.published.saturating_add(1);
@@ -123,6 +129,7 @@ impl Bridge {
         if self.queued.load(Ordering::Acquire) == 0 && !self.cancelled() {
             status.line = line;
             status.fps = session.quality.fps();
+            status.history = session.history;
             status.frozen = frozen;
             status.video = video.is_some() && fresh;
             status.audio = audio && session.options.audio_key().is_some();
@@ -135,6 +142,8 @@ impl Bridge {
         // new readiness only after its own immutable cutoffs are known.
         let mut status = self.status();
         status.line = "Inputs off".into();
+        status.fps = 0;
+        self.history.store(0, Ordering::Release);
         status.video = false;
         status.audio = false;
         self.queued.store(0, Ordering::Release);
@@ -298,6 +307,18 @@ impl Recorder {
 
     pub(crate) fn stop(&self) {
         self.ui.stop.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn history(&self, seconds: u16) -> Result<(), Error> {
+        let state = self.ui.status();
+        if state.frozen || state.fps == 0 || self.ui.cancelled() || !(15..=300).contains(&seconds) {
+            return Err(Error::Settings(
+                "Choose 15–300 seconds during live recording.",
+            ));
+        }
+        // Last edit wins. End-of-input clears the slot under the same lock.
+        self.ui.history.store(seconds, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn save(&self, audio: bool, frozen: bool, fps: u32) -> bool {

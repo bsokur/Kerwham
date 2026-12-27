@@ -23,6 +23,75 @@ fn check(r: &mut Replay, id: u64, result: Outcome) -> Result<(), Error> {
 }
 
 #[test]
+fn live_history_trims_complete_groups_and_audio_then_grows_forward() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    assert_eq!(r.set_history(15), Err(Error::Stale));
+    r.start(format(1, 1)?, Policy::new(120, 7)?)?;
+    for i in 0..32 {
+        r.push(video(1, i, i % 2 == 0))?;
+    }
+    for i in 0..1500 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    let audio_clip = r.coverage(Save::Audio(Source::Game))?;
+    for bad in [14, 301] {
+        assert_eq!(r.set_history(bad), Err(Error::Settings));
+        assert_eq!(r.usage().records(), 1532);
+    }
+    // The requested boundary at 17 s is dependent. Keep the IDR at 16 s.
+    r.set_history(15)?;
+    assert_eq!(r.usage().records(), 16 + 750);
+    assert_eq!(r.coverage(Save::Video)?.start(), at(16));
+    assert_eq!(r.coverage(Save::Video)?.shortage(), None);
+    assert_eq!(r.coverage(Save::Audio(Source::Game))?, audio_clip);
+    r.set_history(300)?;
+    assert_eq!(r.coverage(Save::Video)?.start(), at(16));
+    assert_eq!(
+        r.coverage(Save::Video)?.shortage(),
+        Some(Shortage::WarmingUp)
+    );
+    for i in 32..40 {
+        r.push(video(1, i, i % 2 == 0))?;
+    }
+    for i in 1500..1875 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    let retained = r.coverage(Save::Video)?;
+    assert_eq!(retained.ticks(), 24 * SECOND);
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    assert_eq!(r.set_history(15), Err(Error::Stale));
+    assert_eq!(r.coverage(Save::Video)?, retained);
+    assert_eq!(r.deadline(), Some(Duration::from_secs(7)));
+    r.pause();
+    assert_eq!(r.set_history(15), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn live_history_changes_leave_pending_and_sealed_ranges_pinned() -> Result<(), Error> {
+    let mut r = live(0)?;
+    for i in 0..32 {
+        r.push(video(1, i, true))?;
+    }
+    let cutoff = Time(32 * SECOND + 1);
+    let id = r.request(Save::Video, cutoff, ZERO)?;
+    r.set_history(20)?;
+    assert_eq!(r.coverage(Save::Video)?.start(), at(12));
+    assert_eq!(r.usage().records(), 32);
+    r.push(video(1, 32, true))?;
+    let job = r.seal(ZERO)?;
+    r.set_history(15)?;
+    assert_eq!(r.coverage(Save::Video)?.start(), at(18));
+    assert_eq!(r.usage().records(), 33);
+    assert!(!job.cancelled());
+    assert_eq!((job.range().start(), job.range().end()), (at(0), cutoff));
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.usage().records(), 15);
+    Ok(())
+}
+
+#[test]
 fn all_masks_preserve_offsets_and_interleave_without_outside_packets() -> Result<(), Error> {
     for mask in 0..8 {
         let mut r = live(mask)?;

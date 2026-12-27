@@ -218,6 +218,7 @@ struct Session<'a> {
     key: Key,
     quality: Quality,
     stats: live_video::Stats,
+    history: u16,
     #[cfg(test)]
     force_pressure: Cell<bool>,
     desktop: Option<&'a desktop::Bridge>,
@@ -262,6 +263,8 @@ impl<'a> Session<'a> {
             key: KEY,
             quality: options.quality,
             stats: live_video::Stats::default(),
+            history: u16::try_from(options.policy.history_ticks() / SECOND)
+                .map_err(|_| Error::Clock)?,
             #[cfg(test)]
             force_pressure: Cell::new(false),
             desktop: None,
@@ -379,6 +382,14 @@ impl<'a> Session<'a> {
         self.notify(false)?;
         if self.replay.state() == State::Idle {
             return Ok(false);
+        }
+        if let Some(ui) = self.desktop {
+            let seconds = ui.take_history();
+            if seconds != 0 && matches!(self.replay.state(), State::Ready | State::Buffering) {
+                self.replay.set_history(seconds)?;
+                self.history = seconds;
+                self.next_update = Duration::ZERO;
+            }
         }
         let event = if self.desktop.is_some() && self.controls.stopped() {
             Some(Event::Stop)
@@ -720,7 +731,7 @@ impl<'a> Session<'a> {
         let audio = self.options.enabled.map(|on| on.then_some([0x11, 0x90]));
         self.replay.start(
             Format::awaiting_video(self.key, self.quality.size(), audio)?,
-            self.options.policy,
+            Policy::new(self.history, self.options.policy.grace_seconds())?,
         )?;
         Ok(())
     }

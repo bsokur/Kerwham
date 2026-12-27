@@ -4,7 +4,7 @@ use super::*;
 use crate::approvals::{self, Game, Watch};
 
 impl App {
-    fn confirm(&self, title: &str, text: &str) -> bool {
+    pub(super) fn confirm(&self, title: &str, text: &str) -> bool {
         // SAFETY: STA-owned form and terminated strings live through this
         // synchronous dialog. Its nested pump never references the App.
         unsafe {

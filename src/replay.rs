@@ -81,6 +81,25 @@ impl Replay {
         Ok(())
     }
 
+    /// Change the live replay target in whole seconds. Shrinking immediately
+    /// evicts complete old groups. Growing retains future arrivals only. Pending
+    /// and sealed saves keep their own selections and charged references.
+    ///
+    /// # Errors
+    /// Returns [Error::Stale] outside a live session or [Error::Settings] for
+    /// a target outside 15–300 seconds. A refusal leaves history unchanged.
+    pub fn set_history(&mut self, seconds: u16) -> Result<(), Error> {
+        if !self.accepting() {
+            return Err(Error::Stale);
+        }
+        let policy = Policy::new(seconds, self.policy.grace_seconds())?;
+        if policy.history < self.policy.history {
+            self.index.shrink_history(policy);
+        }
+        self.policy = policy;
+        Ok(())
+    }
+
     /// Attach the initial SPS/PPS pair without interrupting independently authorized
     /// audio. A sealed audio-only snapshot keeps its original immutable format.
     ///
