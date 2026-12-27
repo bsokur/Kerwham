@@ -100,7 +100,8 @@ fn surface(frame: &Frame, size: SizeInt32) -> Result<ID3D11Texture2D, Error> {
     Ok(unsafe { access.GetInterface()? })
 }
 
-struct Pipeline {
+struct Pipeline<'a> {
+    writer: &'a crate::writer::Input,
     converter: Converter,
     encoder: Encoder,
     outputs: u32,
@@ -110,8 +111,12 @@ struct Pipeline {
     max_gap: i64,
 }
 
-impl Pipeline {
-    fn new(device: &ID3D11Device, size: SizeInt32) -> Result<Self, Error> {
+impl<'a> Pipeline<'a> {
+    fn new(
+        device: &ID3D11Device,
+        size: SizeInt32,
+        writer: &'a crate::writer::Input,
+    ) -> Result<Self, Error> {
         let converter = Converter::new(device, size)?;
         let dxgi = device.cast::<IDXGIDevice>()?;
         // SAFETY: the same owned D3D11 device backs WGC, video processing and the manager.
@@ -119,6 +124,7 @@ impl Pipeline {
         let encoder = Encoder::new(device, luid)?;
         Ok(Self {
             converter,
+            writer,
             encoder,
             outputs: 0,
             submitted: 0,
@@ -146,6 +152,7 @@ impl Pipeline {
             }
             self.bytes += packet.bytes.len() as u64;
             self.outputs += 1;
+            self.writer.push(packet)?;
         }
         Ok(())
     }
@@ -292,7 +299,7 @@ fn session(
     result.and(closed.map_err(Error::from))
 }
 
-pub(crate) fn record(source: &Source) -> Result<(), Error> {
+pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
     let size = source.item().Size()?;
     if !(2..=1920).contains(&size.Width) || !(2..=1080).contains(&size.Height) {
         return Err(Error::Size);
@@ -308,7 +315,7 @@ pub(crate) fn record(source: &Source) -> Result<(), Error> {
     );
     let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
-    let mut pipeline = Pipeline::new(&device, size)?;
+    let mut pipeline = Pipeline::new(&device, size, writer)?;
     // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
     // on the MTA and closed after session and frame pool on every return path.
     let wrapped =

@@ -3,12 +3,16 @@
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 
+mod avc;
 mod capture;
 mod encoder;
 mod gpu;
+mod mux;
+mod output;
 mod picker;
 mod stop;
 mod timing;
+mod writer;
 
 use std::{fmt, process::ExitCode};
 use windows::{
@@ -24,6 +28,12 @@ enum Error {
     Clock,
     Size,
     Device,
+    Destination,
+    Move(Native),
+    Avc,
+    Mux(mux::Error),
+    Writer,
+    Backlog,
     Encoder(encoder::Error),
     Windows(Native),
     Io(std::io::Error),
@@ -31,6 +41,11 @@ enum Error {
 impl From<encoder::Error> for Error {
     fn from(e: encoder::Error) -> Self {
         Self::Encoder(e)
+    }
+}
+impl From<mux::Error> for Error {
+    fn from(e: mux::Error) -> Self {
+        Self::Mux(e)
     }
 }
 impl From<Native> for Error {
@@ -51,7 +66,8 @@ impl From<std::io::Error> for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Windows(e) => Some(e),
+            Self::Windows(e) | Self::Move(e) => Some(e),
+            Self::Mux(e) => Some(e),
             Self::Encoder(e) => Some(e),
             Self::Source(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -62,6 +78,18 @@ impl std::error::Error for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Destination => f.write_str("Use a regular folder on a fixed local drive"),
+            Self::Move(e) => write!(
+                f,
+                "Cannot publish ({:?}). Choose an empty local directory and retry",
+                e.code()
+            ),
+            Self::Avc => {
+                f.write_str("Invalid or changing H.264 configuration. Retry on supported hardware")
+            }
+            Self::Mux(e) => e.fmt(f),
+            Self::Writer => f.write_str("Writer stopped. Check local storage and retry"),
+            Self::Backlog => f.write_str("Writer overloaded. Retry on faster local storage"),
             Self::Cancelled => f.write_str("Canceled"),
             Self::Source(e) => e.fmt(f),
             Self::PickerWorker => f.write_str("Picker thread failed. Retry"),
@@ -107,12 +135,14 @@ fn run() -> Result<(), Error> {
         .join()
         .map_err(|_| Error::PickerWorker)??
         .ok_or(Error::Cancelled)?;
-    capture::record(&source)
+    writer::run(std::env::current_dir()?, |input| {
+        capture::record(&source, input)
+    })
 }
 fn main() -> ExitCode {
     match run() {
         Ok(()) => {
-            println!("Kerwham capture test complete. No file written.");
+            println!("Kerwham! Saved Kerwham-M0.mp4. Verified 30 seconds of video only.");
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -1,0 +1,177 @@
+//! A fresh sibling on a fixed local drive. Only the owner may remove its temp.
+//! The final name is fixed for M0 so collisions are explicit failures.
+use crate::Error;
+use std::{
+    fs::{self, File, OpenOptions},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf, Prefix},
+};
+use windows::{
+    Win32::{Foundation::HANDLE, Storage::FileSystem::*},
+    core::PCWSTR,
+};
+
+fn wide(path: &Path) -> Result<Vec<u16>, Error> {
+    let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
+    if value.contains(&0) {
+        return Err(Error::Destination);
+    }
+    value.push(0);
+    Ok(value)
+}
+
+fn local(dir: &Path) -> Result<(), Error> {
+    let Some(Component::Prefix(prefix)) = dir.components().next() else {
+        return Err(Error::Destination);
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return Err(Error::Destination);
+    };
+    let root = [u16::from(letter), 58, 92, 0];
+    // SAFETY: local drive root is NUL terminated and borrowed only for the call.
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
+        return Err(Error::Destination);
+    }
+    for ancestor in dir.ancestors() {
+        let meta = fs::symlink_metadata(ancestor)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(Error::Destination);
+        }
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct FileId(u32, u32, u32);
+fn identity(file: &File) -> Result<FileId, Error> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: this thread owns a live file and an exclusive fixed-size out-slot.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| Error::Destination)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks != 1 {
+        return Err(Error::Destination);
+    }
+    Ok(FileId(
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+pub(crate) struct Temp {
+    path: PathBuf,
+    id: FileId,
+    moved: bool,
+}
+
+impl Temp {
+    pub(crate) fn create(dir: &Path) -> Result<(Self, File), Error> {
+        local(dir)?;
+        for n in 0..32 {
+            let path = dir.join(format!(".kerwham-{}-{n}.part", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let id = identity(&file)?;
+                    return Ok((
+                        Self {
+                            path,
+                            id,
+                            moved: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::Destination)
+    }
+
+    pub(crate) fn reopen(&self) -> Result<File, Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&self.path)?;
+        if identity(&file)? != self.id {
+            return Err(Error::Destination);
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn publish(mut self, cancelled: fn() -> bool) -> Result<(), Error> {
+        drop(self.reopen()?);
+        let from = wide(&self.path)?;
+        let to = wide(&self.path.with_file_name("Kerwham-M0.mp4"))?;
+        // This SeqCst check orders cancellation against the start of the move.
+        // From here its result is final, including if Ctrl+C arrives in the call.
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // SAFETY: live terminated sibling names. No replacement or copy flags.
+        // This owner keeps the temp on failure until its cleanup guard runs.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(Error::Move)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if !self.moved {
+            let cleanup = self.reopen().and_then(|file| {
+                drop(file);
+                Ok(fs::remove_file(&self.path)?)
+            });
+            if cleanup.is_err() {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"Kerwham temporary cleanup incomplete. Check the output folder.\n",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancel_and_collision_preserve_earlier_output() -> Result<(), Error> {
+        let dir = std::env::temp_dir().join(format!("kerwham-publish-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let final_path = dir.join("Kerwham-M0.mp4");
+        let (temp, file) = Temp::create(&dir)?;
+        drop(file);
+        assert!(matches!(temp.publish(|| true), Err(Error::Cancelled)));
+        assert!(!final_path.try_exists()?);
+        let (temp, mut file) = Temp::create(&dir)?;
+        std::io::Write::write_all(&mut file, b"sentinel")?;
+        drop(file);
+        temp.publish(|| false)?;
+        let (other, file) = Temp::create(&dir)?;
+        drop(file);
+        assert!(matches!(other.publish(|| false), Err(Error::Move(_))));
+        assert_eq!(fs::read(&final_path)?, b"sentinel");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_file(final_path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+}
