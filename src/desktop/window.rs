@@ -377,7 +377,7 @@ impl Form {
         )?;
         label(
             140,
-            "Open the folder below to review your clips.",
+            "Open the gallery below to review clips.",
             432,
             330,
             332,
@@ -425,9 +425,10 @@ impl Form {
         )?;
         button(TRACK, "Save sound from", 432, 367, 332, 36)?;
         label(24, "Clips folder", 44, 445, 412, 24, 0)?;
-        label(PATH_TEXT, "", 44, 473, 445, 22, 1)?;
-        button(BROWSE, "Change…", 512, 451, 116, 36)?;
-        button(OPEN, "Open folder", 640, 451, 124, 36)?;
+        label(PATH_TEXT, "", 44, 473, 335, 22, 1)?;
+        button(BROWSE, "Change…", 388, 451, 106, 36)?;
+        button(OPEN, "Open folder", 504, 451, 120, 36)?;
+        button(GALLERY, "Open gallery", 634, 451, 130, 36)?;
         label(NOTICE, "", 26, 520, 565, 55, 1)?;
         button(APPLY, "Save settings", 607, 521, 177, 40)?;
         Ok(())

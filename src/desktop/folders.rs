@@ -6,6 +6,7 @@ use std::{
     io::ErrorKind,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
 };
 use windows::{
     Win32::{
@@ -108,6 +109,35 @@ pub(super) fn browse(owner: HWND, initial: &Path) -> Result<Option<PathBuf>, Err
     };
     output::local(&selected)?;
     Ok(Some(selected))
+}
+
+/// Pass a single local directory argument. The editor is an independent
+/// desktop app. Dropping Child closes our process handle without waiting.
+pub(super) fn launch_editor(bin: &Path, clips: &Path) -> Result<Child, Error> {
+    output::local(clips)?;
+    output::local(bin)?;
+    let exe = bin.join("kerwham-editor.exe");
+    let meta = fs::symlink_metadata(&exe)?;
+    if !meta.is_file() || meta.is_symlink() {
+        return Err(Error::Destination);
+    }
+    Ok(Command::new(exe)
+        .current_dir(bin)
+        .arg("--gallery")
+        .arg(clips)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+pub(super) fn gallery(owner: HWND, clips: &Path) -> Result<(), Error> {
+    let exe = std::env::current_exe()?;
+    let bin = exe.parent().ok_or(Error::Destination)?;
+    match launch_editor(bin, clips) {
+        Ok(_app) => Ok(()),
+        Err(_) => open(owner, clips),
+    }
 }
 
 pub(super) fn open(owner: HWND, path: &Path) -> Result<(), Error> {

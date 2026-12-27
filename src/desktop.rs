@@ -58,6 +58,7 @@ const MIC: u16 = 110;
 const TRACK: u16 = 111;
 const BROWSE: u16 = 112;
 const OPEN: u16 = 113;
+const GALLERY: u16 = 117;
 const APPLY: u16 = 114;
 const SETTINGS: u16 = 115;
 const QUIT: u16 = 116;
@@ -728,6 +729,7 @@ impl App {
                 !active && self.draft.automatic && !self.draft.games.is_empty(),
             ),
             (0, "", false),
+            (GALLERY, "Open gallery", true),
             (OPEN, "Open clips folder", true),
             (SETTINGS, "Settings", true),
             (0, "", false),
@@ -776,6 +778,7 @@ impl App {
                 self.tick()
             }
             OPEN => folders::open(self.form.hwnd, &self.draft.folder),
+            GALLERY => folders::gallery(self.form.hwnd, &self.draft.folder),
             EXPORT => self.export_diagnostics(),
             RESCAN => self.scan(),
             page if PAGES.iter().any(|&(id, _)| page == id) => {
