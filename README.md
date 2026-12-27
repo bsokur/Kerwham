@@ -22,7 +22,9 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. A fresh profile starts idle.
+**M3 recording controls are implemented.** Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, Discord, rate reduction, storage limits and save sounds are all opt-in.
+
+The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
