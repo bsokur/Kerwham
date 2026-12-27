@@ -10,6 +10,35 @@
 //! assert_eq!(Time::from_counter(3, 2)?, Time(SECOND + SECOND / 2));
 //! # Ok::<(), kerwham::Error>(())
 //! ```
+//!
+//! A writer takes a sealed selection by value. This example uses the synthetic
+//! prefixes from the index tests. They illustrate framing only.
+//!
+//! ```
+//! use kerwham::{Format, Key, Limits, Outcome, Policy, Replay, Sample, Save, Time, Track, SECOND};
+//! use std::time::Duration;
+//!
+//! let key = Key::new(1, 1);
+//! let avcc = &[1,100,0,42,255,225,0,5,103,100,0,42,128,1,0,2,104,192];
+//! let mut replay = Replay::new(Limits::default());
+//! replay.start(Format::new(key, [1920, 1080], avcc, [None; 3])?, Policy::default())?;
+//! let idr = &[0,0,0,2,0x65,0xb8];
+//! replay.push(Sample::new(key, Track::Video, Time(0), Time(0), SECOND, idr))?;
+//! let now = Duration::from_secs(1);
+//! let id = replay.request(Save::Video, Time(SECOND), now)?;
+//! let mut job = replay.seal(now)?;
+//! replay.pause();
+//! assert_eq!(replay.usage().bytes(), idr.len());
+//! while let Some(view) = job.front() {
+//!     assert!(view.idr());
+//!     job.advance();
+//! }
+//! job.finish();
+//! let receipt = replay.take_receipt().map(|r| (r.id(), r.outcome()));
+//! assert_eq!(receipt, Some((id, Outcome::Drained)));
+//! assert_eq!(replay.usage().bytes(), 0);
+//! # Ok::<(), kerwham::Error>(())
+//! ```
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -21,16 +50,17 @@ mod index;
 mod index_tests;
 mod job;
 mod packet;
+mod policy;
+mod replay;
 #[cfg(test)]
 mod save_tests;
 mod saves;
+
 pub use job::{Job, Outcome, Receipt, View};
-pub use saves::Exit;
-mod policy;
-mod replay;
 pub use packet::{Format, Key, Limits, Packet, Pool, Sample, Source, Track, Usage};
 pub use policy::{Policy, Range, Save, Shortage};
 pub use replay::{Replay, State};
+pub use saves::Exit;
 
 /// Signed session ticks in one second.
 pub const SECOND: i64 = 10_000_000;

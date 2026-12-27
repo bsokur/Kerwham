@@ -392,3 +392,60 @@ fn shutdown_is_final_and_expiry_cannot_revoke_an_already_sealed_save() -> Result
     assert_eq!(r.usage(), Usage::default());
     Ok(())
 }
+
+#[test]
+fn static_heartbeat_closes_the_tail_and_long_audio_saves_use_whole_units() -> Result<(), Error> {
+    let mut r = live(1)?;
+    let mut unit = 0;
+    for t in 0..180 {
+        if t == 179 {
+            r.request_static(at(180), ZERO)?;
+            assert!(r.needs_heartbeat());
+        }
+        r.push(video(1, t, true))?;
+        while unit * 1024 * SECOND / 48_000 < (t + 1) * SECOND {
+            r.push(audio(Source::Game, unit, 0))?;
+            unit += 1;
+        }
+    }
+    let job = r.seal(Duration::from_millis(10))?;
+    // The old start remains latched while finalizing video and audio.
+    assert_eq!((job.range().start(), job.range().end()), (at(60), at(180)));
+    let id = job.id();
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    let now = Duration::from_millis(20);
+    let id = r.request(Save::Audio(Source::Game), at(180), now)?;
+    let mut job = r.seal(now)?;
+    let bounds = job.range();
+    assert!(bounds.start() >= at(165) && bounds.end() <= at(180));
+    assert_eq!(bounds.shortage(), Some(Shortage::PacketBoundary));
+    let mut audio = 0;
+    while let Some(v) = job.front() {
+        assert_eq!(v.track(), Track::Audio(Source::Game));
+        assert!(v.pts() >= at(165) && v.end() <= at(180));
+        audio += 1;
+        job.advance();
+    }
+    assert_eq!(audio, 702);
+    job.finish();
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn failed_clocks_and_explicit_cancellation_do_not_leave_a_pending_slot() -> Result<(), Error> {
+    let mut r = live(0)?;
+    r.push(video(1, 0, true))?;
+    let now = Duration::from_secs(1);
+    let id = r.request(Save::Video, at(1), now)?;
+    r.cancel(id + 1);
+    assert!(r.take_receipt().is_none());
+    r.cancel(id);
+    check(&mut r, id, Outcome::Cancelled)?;
+    let id = r.request(Save::Video, at(1), now)?;
+    assert_eq!(r.tick(ZERO), Err(Error::Clock));
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.state(), State::Faulted);
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}

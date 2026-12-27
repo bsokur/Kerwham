@@ -185,3 +185,39 @@ fn evicting_the_open_group_keeps_the_clock_and_reports_broken_dependencies() -> 
     assert_eq!(r.state(), State::Faulted);
     Ok(())
 }
+
+#[test]
+fn bounded_malformed_input_and_extreme_clocks_fail_without_reservation() -> Result<(), Error> {
+    let mut pool = Pool::new(Limits::new(64, 1)?);
+    let format = format(1, 0)?;
+    // All 16-bit NAL lengths, with a two-byte slice body available at most.
+    // Alternate valid and invalid time spans including both signed endpoints.
+    for n in 0..=u16::MAX {
+        let [hi, lo] = n.to_be_bytes();
+        let data = [0, 0, hi, lo, 0x65, 0xb8];
+        let pts = match n % 4 {
+            0 => Time(i64::MAX),
+            1 => Time(i64::MIN),
+            _ => at(0),
+        };
+        let unit = Sample::new(format.key(), Track::Video, pts, pts, SECOND, &data);
+        match pool.store(&format, unit) {
+            Ok(packet) => assert!(n == 2 && packet.idr()),
+            Err(e) => assert!(n != 2 && matches!(e, Error::Clock | Error::Packet)),
+        }
+        assert_eq!(pool.usage(), Usage::default());
+    }
+    let mut r = live(0)?;
+    let start = Time(i64::MIN);
+    r.push(Sample::new(
+        format.key(),
+        Track::Video,
+        start,
+        start,
+        1,
+        IDR,
+    ))?;
+    assert_eq!(r.coverage(Save::Video)?.ticks(), 1);
+    assert_eq!(r.range(Save::Video, Time(i64::MAX)), Err(Error::Waiting));
+    Ok(())
+}
