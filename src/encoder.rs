@@ -121,6 +121,47 @@ fn attributes() -> Result<IMFAttributes> {
     attrs.ok_or(Error::Invalid("Missing attribute store"))
 }
 
+// The ranked list can contain multiple registrations for one hardware MFT.
+// On the reference GPU activating the more specific registration retains three
+// handles per session. Keep Windows' filtered list and preferred class/device.
+// Only accept a strict subset of its attributes, including both identity keys.
+fn base_registration(candidate: &IMFAttributes, current: &IMFAttributes) -> Result<bool> {
+    // SAFETY: Both stores are live, read-only and local to this MTA. Compare
+    // checks every candidate key AND value without copying a device path out.
+    unsafe {
+        if candidate
+            .GetCount()
+            .map_err(native("Candidate attributes"))?
+            >= current.GetCount().map_err(native("Selected attributes"))?
+            || !candidate
+                .GetGUID(&MFT_TRANSFORM_CLSID_Attribute)
+                .is_ok_and(|id| id != GUID::zeroed())
+            || !candidate
+                .GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute)
+                .is_ok_and(|len| len > 0)
+        {
+            return Ok(false);
+        }
+        candidate
+            .Compare(current, MF_ATTRIBUTES_MATCH_OUR_ITEMS)
+            .map(|same| same.as_bool())
+            .map_err(native("Compare hardware registrations"))
+    }
+}
+
+fn choose_registration(entries: &mut [Option<IMFActivate>]) -> Result<IMFActivate> {
+    let mut ranked = entries.iter_mut().filter_map(Option::take);
+    let mut choice = ranked.next().ok_or(Error::Unsupported(
+        "No NV12 to H.264 hardware transform on this adapter",
+    ))?;
+    for candidate in ranked {
+        if base_registration(&candidate, &choice)? {
+            choice = candidate;
+        }
+    }
+    Ok(choice)
+}
+
 fn select(device: &ID3D11Device, luid: LUID) -> Result<IMFActivate> {
     let attrs = attributes()?;
     let mut items = ptr::null_mut();
@@ -173,21 +214,19 @@ fn select(device: &ID3D11Device, luid: LUID) -> Result<IMFActivate> {
         )
         .map_err(native("MFTEnum2"))?;
     }
-    let mut choice = None;
-    if !items.is_null() {
-        // SAFETY: MFTEnum2 returned count initialized, aligned, nullable COM slots.
-        // A u32 count times one pointer fits isize on x64. Move one reference out,
-        // drop all remaining references in place, then free the array exactly once.
-        unsafe {
-            let entries = std::slice::from_raw_parts_mut(items, count as usize);
-            choice = entries.iter_mut().find_map(Option::take);
-            ptr::drop_in_place(entries);
-            CoTaskMemFree(Some(items.cast()));
-        }
+    if items.is_null() {
+        return Err(Error::Unsupported("No hardware encoder list"));
     }
-    choice.ok_or(Error::Unsupported(
-        "No NV12 to H.264 hardware transform on this adapter",
-    ))
+    // SAFETY: MFTEnum2 returned count initialized, aligned, nullable COM slots.
+    // A u32 count times one pointer fits isize on x64. Taken entries become
+    // None. Release any unvisited entries and the array even if comparison fails.
+    unsafe {
+        let entries = std::slice::from_raw_parts_mut(items, count as usize);
+        let choice = choose_registration(entries);
+        ptr::drop_in_place(entries);
+        CoTaskMemFree(Some(items.cast()));
+        choice
+    }
 }
 
 struct Active {
@@ -949,6 +988,63 @@ fn ensure_header(bytes: &mut Vec<u8>, mft: &IMFTransform) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_only_a_strict_subset_with_the_same_hardware_identity() -> Result<()> {
+        let _runtime = Runtime::start()?;
+        let preferred = attributes()?;
+        let candidate = attributes()?;
+        // SAFETY: These independent test stores live on this MTA until before
+        // MFShutdown. Setters copy the GUIDs, test strings and scalar values.
+        unsafe {
+            preferred
+                .SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &MFVideoFormat_H264)
+                .map_err(native("Test class"))?;
+            preferred
+                .SetString(
+                    &MFT_ENUM_HARDWARE_URL_Attribute,
+                    windows::core::w!("fixture"),
+                )
+                .map_err(native("Test device"))?;
+            preferred
+                .SetUINT32(&MF_TRANSFORM_ASYNC, 1)
+                .map_err(native("Test capability"))?;
+            preferred
+                .SetUINT32(&MF_SA_D3D11_AWARE, 1)
+                .map_err(native("Test extra"))?;
+            candidate
+                .SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &MFVideoFormat_H264)
+                .map_err(native("Test class"))?;
+            assert!(!base_registration(&candidate, &preferred)?);
+            candidate
+                .SetString(&MFT_ENUM_HARDWARE_URL_Attribute, windows::core::w!("other"))
+                .map_err(native("Test different device"))?;
+            assert!(!base_registration(&candidate, &preferred)?);
+            candidate
+                .SetString(
+                    &MFT_ENUM_HARDWARE_URL_Attribute,
+                    windows::core::w!("fixture"),
+                )
+                .map_err(native("Test same device"))?;
+            assert!(base_registration(&candidate, &preferred)?);
+            candidate
+                .SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &MFVideoFormat_NV12)
+                .map_err(native("Test different class"))?;
+            assert!(!base_registration(&candidate, &preferred)?);
+            candidate
+                .SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &MFVideoFormat_H264)
+                .map_err(native("Test same class"))?;
+            candidate
+                .SetUINT32(&MF_TRANSFORM_ASYNC, 0)
+                .map_err(native("Test conflict"))?;
+            assert!(!base_registration(&candidate, &preferred)?);
+            preferred
+                .CopyAllItems(&candidate)
+                .map_err(native("Test identical stores"))?;
+            assert!(!base_registration(&candidate, &preferred)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn unsupported_hardware_never_admits_system_memory_or_sync_mode() {

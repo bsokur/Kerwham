@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -39,7 +40,23 @@ struct Counts {
     ULONG activation = 0;
 };
 
-HRESULT probe(const LUID& id, bool activate, Counts& refs) {
+// Match every candidate attribute, including the CLSID and opaque hardware
+// URL. Keep the preferred entry on missing identity, comparison failure or tie.
+bool simpler_alias(IMFActivate* candidate, IMFActivate* choice) {
+    GUID clsid{};
+    UINT32 length = 0, count = 0, current = 0;
+    BOOL matches = FALSE;
+    return SUCCEEDED(candidate->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid)) && clsid != GUID{} &&
+        SUCCEEDED(candidate->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &length)) &&
+        length != 0 && SUCCEEDED(candidate->GetCount(&count)) &&
+        SUCCEEDED(choice->GetCount(&current)) && count < current &&
+        SUCCEEDED(candidate->Compare(choice, MF_ATTRIBUTES_MATCH_OUR_ITEMS, &matches)) &&
+        matches;
+}
+
+enum class Mode { Enumerate, Activate, Matched };
+
+HRESULT probe(const LUID& id, Mode mode, Counts& refs) {
     ComPtr<IMFAttributes> attrs;
     HRESULT hr = MFCreateAttributes(&attrs, 1);
     if (FAILED(hr)) return hr;
@@ -57,16 +74,17 @@ HRESULT probe(const LUID& id, bool activate, Counts& refs) {
     if (!items) return MF_E_TOPO_CODEC_NOT_FOUND;
 
     // MFTEnum2 transfers one reference per entry and one task-allocated array.
-    // Retain only the first available candidate. No native array escapes.
+    // Only the matched phase may replace the first candidate with an alias.
     ComPtr<IMFActivate> choice;
     for (UINT32 i = 0; i < count; ++i) {
-        if (!items[i]) continue;
-        if (!choice) choice.Attach(items[i]);
-        else items[i]->Release();
+        ComPtr<IMFActivate> item;
+        item.Attach(items[i]);
+        if (item && (!choice || (mode == Mode::Matched && simpler_alias(item.Get(), choice.Get()))))
+            choice = std::move(item);
     }
     CoTaskMemFree(items);
     if (!choice) return MF_E_TOPO_CODEC_NOT_FOUND;
-    if (activate) {
+    if (mode != Mode::Enumerate) {
         ComPtr<IMFTransform> encoder;
         hr = choice->ActivateObject(IID_PPV_ARGS(&encoder));
         if (SUCCEEDED(hr)) hr = choice->ShutdownObject();
@@ -76,12 +94,12 @@ HRESULT probe(const LUID& id, bool activate, Counts& refs) {
     return hr;
 }
 
-HRESULT cycle(const LUID& id, bool activate, Counts& refs) {
+HRESULT cycle(const LUID& id, Mode mode, Counts& refs) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) return hr;
     hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (SUCCEEDED(hr)) {
-        hr = probe(id, activate, refs);
+        hr = probe(id, mode, refs);
         const HRESULT stopped = MFShutdown();
         if (SUCCEEDED(hr)) hr = stopped;
     }
@@ -93,16 +111,20 @@ HRESULT trace() {
     LUID id{};
     HRESULT hr = adapter_id(id);
     if (FAILED(hr)) return hr;
-    constexpr const char* phases[] = {"enumerate", "activate", "activate-new-thread"};
-    for (unsigned phase = 0; phase < 3; ++phase) {
+    constexpr const char* phases[] = {"enumerate", "activate", "activate-new-thread", "matched"};
+    for (unsigned phase = 0; phase < _countof(phases); ++phase) {
+        DWORD baseline = 0;
+        bool growth = false;
         for (unsigned i = 1; i <= 10; ++i) {
             Counts refs{};
             if (phase == 2) {
                 // Join before sampling or reading any of this thread's results.
-                std::thread worker([&] { hr = cycle(id, true, refs); });
+                std::thread worker([&] { hr = cycle(id, Mode::Activate, refs); });
                 worker.join();
             } else {
-                hr = cycle(id, phase == 1, refs);
+                const Mode mode = phase == 0 ? Mode::Enumerate :
+                    phase == 1 ? Mode::Activate : Mode::Matched;
+                hr = cycle(id, mode, refs);
             }
             if (FAILED(hr)) return hr;
             Sleep(300);
@@ -111,7 +133,10 @@ HRESULT trace() {
                 return HRESULT_FROM_WIN32(GetLastError());
             std::printf("%s %u handles=%lu transform_refs=%lu activation_refs=%lu\n",
                 phases[phase], i, handles, refs.transform, refs.activation);
+            if (i == 1) baseline = handles;
+            if (handles > baseline) growth = true;
         }
+        if (phase == 3 && growth) return E_FAIL;
     }
     return S_OK;
 }

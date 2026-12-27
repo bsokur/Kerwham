@@ -73,6 +73,19 @@ fn two_hour_trace() -> Result<(), Error> {
         return Ok(());
     }
     let _awake = Awake::request()?;
+    resource_trace(7200, 300)
+}
+
+#[test]
+#[ignore = "150 seconds of generated WGC motion, no keep-awake or global keys"]
+fn short_handle_trace() -> Result<(), Error> {
+    // After the same warm-up, compare two complete 15 s replay intervals.
+    resource_trace(150, 15)
+}
+
+fn resource_trace(samples: usize, window: usize) -> Result<(), Error> {
+    const WARMUP: usize = 120;
+    assert!(window > 0 && WARMUP + 2 * window <= samples);
     let _mta = crate::initialize()?;
     let child = Window::silent_motion()?;
     let source = child.source()?;
@@ -83,8 +96,7 @@ fn two_hour_trace() -> Result<(), Error> {
         std::env::temp_dir(),
         Controls::notifications_only()?,
     )?;
-    const N: usize = 7200;
-    let mut rows = Vec::with_capacity(N);
+    let mut rows = Vec::with_capacity(samples);
     let mut started = None;
     let mut worst = Duration::ZERO;
     let mut low = i64::MAX;
@@ -101,7 +113,7 @@ fn two_hour_trace() -> Result<(), Error> {
         peak[0] = peak[0].max(usage.bytes());
         peak[1] = peak[1].max(usage.records());
         let ticks = s.replay.coverage(Save::Video).map_or(0, |r| r.ticks());
-        if rows.len() >= 120 {
+        if rows.len() >= WARMUP {
             low = low.min(ticks);
         }
         rows.push(row);
@@ -116,16 +128,16 @@ fn two_hour_trace() -> Result<(), Error> {
             usage.records(),
             ticks
         );
-        if rows.len() == N {
+        if rows.len() == samples {
             return Err(Error::Cancelled);
         }
         Ok(())
     });
     session.close()?;
     result?;
-    assert_eq!(rows.len(), N);
-    let first = medians(&rows[120..420]);
-    let last = medians(&rows[N - 300..]);
+    assert_eq!(rows.len(), samples);
+    let first = medians(&rows[WARMUP..WARMUP + window]);
+    let last = medians(&rows[samples - window..]);
     println!(
         "Resource medians {first:?} -> {last:?}, max lateness {worst:?}, low ticks {low}, peak {peak:?}"
     );
@@ -145,7 +157,8 @@ fn two_hour_trace() -> Result<(), Error> {
 fn reset_trace() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
-    for index in 1..=10 {
+    let mut rows = [[0; 4]; 10];
+    for (index, row) in rows.iter_mut().enumerate() {
         {
             let child = Window::silent_motion()?;
             let source = child.source()?;
@@ -175,7 +188,14 @@ fn reset_trace() -> Result<(), Error> {
             assert_eq!(session.replay.usage().bytes(), 0);
         }
         thread::sleep(Duration::from_millis(300));
-        println!("After reset {index} {:?}", &sample()?[..3]);
+        *row = sample()?;
+        println!("After reset {} {:?}", index + 1, &row[..3]);
     }
+    // Compare after all session owners have dropped. Medians reject an
+    // isolated transient while still catching even one handle per reset.
+    let first = medians(&rows[..3])[2];
+    let last = medians(&rows[7..])[2];
+    println!("Post-reset handle medians {first} -> {last}");
+    assert!(last <= first, "Handle growth after ten source resets");
     Ok(())
 }
