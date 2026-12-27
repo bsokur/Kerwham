@@ -20,9 +20,11 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M2 is a working Windows console prototype. It has not passed verification.** The two-hour test completed, but the median Windows handle count rose from 1,417 to 1,420. Replay memory was released on stop. The handle increase remains unexplained.
+**M2 is a working Windows console prototype. Verification is still open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
-On a Radeon RX 6800M, Kerwham saved 100 consecutive clips that decoded and passed seek checks. Held F8 and F9 each produced one save in a controlled retest. Recovery worked when a disposable Windows application crashed.
+The [earlier two-hour test](evidence/M2.md#resource-and-regression-measurements) used a single encoder and failed when the median rose from 1,417 to 1,420. The cause of that late increase is still unknown. The two-hour test has not been repeated on the fix.
+
+In earlier tests, Kerwham saved 100 consecutive clips that decoded and passed seek checks. Held F8 and F9 each produced one save in a controlled retest. Recovery worked when a disposable Windows application crashed.
 
 The [M2 report](evidence/M2.md) separates hardware results from generated signals. The 30-minute sync test used distinct test tones. Timing and isolation with a real microphone and a remote Discord speaker still need verification. M0, M0b and the portable M1 core passed their earlier checks.
 
