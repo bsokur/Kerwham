@@ -1,0 +1,465 @@
+//! Inspect a read-pinned clip. Use FFprobe for the demuxer's packet positions,
+//! then check the original AVC bytes at those positions, not just key flags.
+use crate::{Error, Job, Result, Tool};
+use kerwham::edit::{Frame, Media, Plan, Track};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+#[path = "../avc_sample.rs"]
+mod avc_sample;
+
+const INVALID: Error = Error::Invalid("The clip has invalid or unsupported stream timing.");
+const UNSUPPORTED: Error = Error::Invalid(
+    "Choose H.264 without B-frames, AAC, PCM 16-bit WAV or MP3 with up to three mono or stereo tracks.",
+);
+const PICTURE: Error = Error::Invalid(
+    "The H.264 stream needs one stable SPS/PPS pair and an independent first frame.",
+);
+const LIMIT: Error = Error::Invalid("This clip exceeds the editor's size or duration limits.");
+
+fn probe(path: &Path, job: &Job, packets: bool) -> Result<String> {
+    let suffix = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .ok_or(UNSUPPORTED)?;
+    let container = match suffix.to_ascii_lowercase().as_str() {
+        "mp4" | "m4a" => "mov",
+        "wav" => "wav",
+        "mp3" => "mp3",
+        _ => return Err(UNSUPPORTED),
+    };
+    let mut args: Vec<OsString> = [
+        "-v",
+        "error",
+        "-max_alloc",
+        "67108864",
+        "-protocol_whitelist",
+        "file",
+        "-max_streams",
+        "4",
+        "-codec_whitelist",
+        "h264,aac,pcm_s16le,mp3,mp3float",
+        "-f",
+        container,
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if container == "mov" {
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"].map(OsString::from));
+    }
+    let cap = if packets {
+        args.extend(
+            [
+                "-show_entries",
+                "packet=stream_index,pts,dts,duration,size,pos,flags",
+                "-of",
+                "csv=p=0",
+            ]
+            .map(OsString::from),
+        );
+        8 * 1024 * 1024
+    } else {
+        // Flat output escapes newlines in untrusted tags. Never parse metadata
+        // as commands or display unrecognized handler names.
+        args.extend([
+            "-show_entries",
+            "stream=index,codec_name,codec_type,channels,width,height,has_b_frames,sample_rate,time_base,start_time,start_pts,duration_ts,extradata_size,extradata:stream_tags=handler_name:format=start_time,duration",
+            "-show_data", "-of", "flat",
+        ].map(OsString::from));
+        1024 * 1024
+    };
+    args.push("-i".into());
+    args.push(path.into());
+    String::from_utf8(job.run(Tool::Probe, &args, cap)?).map_err(|_| INVALID)
+}
+
+fn time(value: &str) -> Result<i64> {
+    if value == "N/A" {
+        return Ok(0);
+    }
+    let (s, us) = value.split_once('.').ok_or(INVALID)?;
+    if us.len() != 6 || !us.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    let whole: i64 = s.parse().map_err(|_| INVALID)?;
+    let part: i64 = us.parse().map_err(|_| INVALID)?;
+    if !(-600..=600).contains(&whole) {
+        return Err(LIMIT);
+    }
+    Ok(whole * 1_000_000 + if s.starts_with('-') { -part } else { part })
+}
+
+// FFprobe prints rows of 16 bytes in hex followed by an ASCII projection.
+// Read only the hex columns, even when the projection contains escape sequences.
+fn config(mut dump: &str, size: usize) -> Result<Vec<u8>> {
+    if !(7..=131_083).contains(&size) {
+        return Err(PICTURE);
+    }
+    let mut bytes = Vec::with_capacity(size);
+    for at in (0..size).step_by(16) {
+        let (_, row) = dump.split_once(&format!("\\n{at:08x}: ")).ok_or(PICTURE)?;
+        let (hex, rest) = row.split_at_checked(39).ok_or(PICTURE)?;
+        dump = rest;
+        for pair in hex.split_ascii_whitespace() {
+            if !pair.is_ascii() || !matches!(pair.len(), 2 | 4) {
+                return Err(PICTURE);
+            }
+            for offset in (0..pair.len()).step_by(2) {
+                bytes.push(u8::from_str_radix(&pair[offset..offset + 2], 16).map_err(|_| PICTURE)?);
+            }
+        }
+    }
+    if bytes.len() != size {
+        return Err(PICTURE);
+    }
+    // libx264 can append the High profile extension for 4:2:0 8-bit with
+    // zero additional SPSs. The replay parser takes just the base record.
+    if !avc_sample::valid_config(&bytes) {
+        if !bytes.ends_with(&[0xfd, 0xf8, 0xf8, 0]) {
+            return Err(PICTURE);
+        }
+        bytes.truncate(bytes.len() - 4);
+        if !avc_sample::valid_config(&bytes) {
+            return Err(PICTURE);
+        }
+    }
+    Ok(bytes)
+}
+
+enum Stream {
+    Video {
+        avcc: Vec<u8>,
+        ticks_per_sec: i64,
+    },
+    Audio {
+        index: usize,
+        copy_span: Option<std::ops::Range<i64>>,
+    },
+}
+
+struct Input {
+    media: Media,
+    origin_us: i64,
+    streams: Vec<Stream>,
+}
+
+fn metadata(flat: &str) -> Result<Input> {
+    let fields: BTreeMap<_, _> = flat
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k, v.trim_matches('"')))
+        .collect();
+    let origin_us = time(fields.get("format.start_time").ok_or(INVALID)?)?;
+    let duration_us = time(fields.get("format.duration").ok_or(INVALID)?)?;
+    if !(1..=600_000_000).contains(&duration_us) {
+        return Err(LIMIT);
+    }
+    let mut streams = Vec::new();
+    let mut audio = Vec::new();
+    let mut picture = false;
+    for n in 0..4 {
+        let field = |key: &str| {
+            fields
+                .get(format!("streams.stream.{n}.{key}").as_str())
+                .copied()
+        };
+        let Some(index) = field("index") else { break };
+        if index.parse::<usize>() != Ok(n) {
+            return Err(INVALID);
+        }
+        match (field("codec_type"), field("codec_name")) {
+            (Some("video"), Some("h264")) if !picture => {
+                let dimension = |key| field(key).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                if field("has_b_frames") != Some("0")
+                    || !(1..=3840).contains(&dimension("width"))
+                    || !(1..=2160).contains(&dimension("height"))
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let ticks_per_sec = field("time_base")
+                    .and_then(|v| v.strip_prefix("1/"))
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|v| (1..=1_000_000_000).contains(v))
+                    .ok_or(INVALID)?;
+                let size = field("extradata_size")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(PICTURE)?;
+                let avcc = config(field("extradata").ok_or(PICTURE)?, size)?;
+                streams.push(Stream::Video {
+                    avcc,
+                    ticks_per_sec,
+                });
+                picture = true;
+            }
+            (Some("audio"), Some(codec @ ("aac" | "mp3" | "pcm_s16le")))
+                if audio.len() < 3
+                    && matches!(field("sample_rate"), Some("44100" | "48000"))
+                    && matches!(field("channels"), Some("1" | "2")) =>
+            {
+                let index = audio.len();
+                let label = match field("tags.handler_name") {
+                    Some(name @ ("Game" | "Microphone" | "Discord")) => name.to_owned(),
+                    _ => format!("Audio {}", index + 1),
+                };
+                let start_us = time(field("start_time").ok_or(INVALID)?)? - origin_us;
+                let copy_span = if codec == "aac"
+                    && field("sample_rate") == Some("48000")
+                    && field("time_base") == Some("1/48000")
+                {
+                    let start = field("start_pts").and_then(|v| v.parse::<i64>().ok());
+                    let duration = field("duration_ts").and_then(|v| v.parse::<i64>().ok());
+                    start
+                        .zip(duration)
+                        .and_then(|(a, d)| Some(a..a.checked_add(d)?))
+                } else {
+                    None
+                };
+                streams.push(Stream::Audio { index, copy_span });
+                audio.push(Track {
+                    label,
+                    start_us,
+                    aac_samples: Vec::new(),
+                });
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+    }
+    if streams.is_empty() {
+        return Err(UNSUPPORTED);
+    }
+    Ok(Input {
+        origin_us,
+        media: Media {
+            duration_us,
+            video: Vec::new(),
+            audio,
+        },
+        streams,
+    })
+}
+
+struct Packet<'a> {
+    stream: usize,
+    pts: i64,
+    duration: i64,
+    size: usize,
+    pos: u64,
+    flags: &'a str,
+}
+
+fn packet(line: &str) -> Result<Packet<'_>> {
+    // The pinned FFprobe emits these seven numeric/flag fields in schema order.
+    let mut fields = line.split(',');
+    let mut next = || fields.next().ok_or(INVALID);
+    let stream = next()?.parse().map_err(|_| INVALID)?;
+    let pts = next()?.parse::<i64>().map_err(|_| INVALID)?;
+    let dts = next()?.parse::<i64>().map_err(|_| INVALID)?;
+    let duration = next()?.parse::<i64>().map_err(|_| INVALID)?;
+    let size = next()?.parse::<usize>().map_err(|_| INVALID)?;
+    let pos = next()?.parse::<u64>().map_err(|_| INVALID)?;
+    let flags = next()?;
+    if fields.next().is_some()
+        || pts != dts
+        || duration <= 0
+        || flags.contains('C')
+        || !(1..=8 * 1024 * 1024).contains(&size)
+    {
+        return Err(INVALID);
+    }
+    Ok(Packet {
+        stream,
+        pts,
+        duration,
+        size,
+        pos,
+        flags,
+    })
+}
+
+fn clock(ticks: i64, rate: i64, origin: i64) -> Result<i64> {
+    let us = (i128::from(ticks) * 1_000_000 + i128::from(ticks.signum()) * i128::from(rate) / 2)
+        / i128::from(rate)
+        - i128::from(origin);
+    if !(0..=600_000_000).contains(&us) {
+        return Err(INVALID);
+    }
+    i64::try_from(us).map_err(|_| INVALID)
+}
+
+// AAC packet durations can include encoder padding beyond the stream edit
+// list. Admit a direct copy only inside the presented span, in whole packets.
+fn audio_bounds(
+    p: &Packet<'_>,
+    span: &std::ops::Range<i64>,
+    origin_us: i64,
+    bounds: &mut Vec<i64>,
+) -> Result<()> {
+    if p.flags.contains('D')
+        || p.duration != 1024
+        || p.pts < span.start
+        || p.pts.checked_add(1024).ok_or(INVALID)? > span.end
+    {
+        return Ok(());
+    }
+    let offset = (origin_us * 48 + origin_us.signum() * 500) / 1000;
+    let pts = p.pts.checked_sub(offset).ok_or(INVALID)?;
+    if bounds.is_empty() {
+        bounds.push(pts);
+    } else if bounds.last() != Some(&pts) {
+        // Keep only the contiguous prefix. Gaps require an explicit mix.
+        return Ok(());
+    }
+    bounds.push(pts.checked_add(1024).ok_or(INVALID)?);
+    Ok(())
+}
+
+/// Source and containing directory remain pinned by the caller while the two
+/// bounded probes and this sequential access-unit check run.
+pub(super) fn inspect(path: &Path, job: &Job) -> Result<Media> {
+    let Input {
+        mut media,
+        origin_us,
+        streams,
+    } = metadata(&probe(path, job, false)?)?;
+    if streams.iter().all(|s| {
+        matches!(
+            s,
+            Stream::Audio {
+                copy_span: None,
+                ..
+            }
+        )
+    }) {
+        return Ok(media);
+    }
+    let packets = probe(path, job, true)?;
+    let mut source = File::open(path)?;
+    let mut buffer = Vec::new();
+    for (count, line) in packets.lines().enumerate() {
+        if count >= 131_072 {
+            return Err(LIMIT);
+        }
+        job.check()?;
+        let p = packet(line)?;
+        match streams.get(p.stream).ok_or(INVALID)? {
+            Stream::Audio {
+                index,
+                copy_span: Some(span),
+            } => {
+                audio_bounds(&p, span, origin_us, &mut media.audio[*index].aac_samples)?;
+            }
+            Stream::Audio { .. } => {}
+            Stream::Video {
+                avcc,
+                ticks_per_sec,
+            } => {
+                let start_us = clock(p.pts, *ticks_per_sec, origin_us)?;
+                let end_us = clock(
+                    p.pts.checked_add(p.duration).ok_or(INVALID)?,
+                    *ticks_per_sec,
+                    origin_us,
+                )?;
+                if p.flags.contains('D')
+                    || start_us >= end_us
+                    || media.video.last().is_some_and(|f| f.end_us != start_us)
+                {
+                    return Err(INVALID);
+                }
+                buffer.resize(p.size, 0);
+                source.seek(SeekFrom::Start(p.pos))?;
+                source.read_exact(&mut buffer)?;
+                let independent = avc_sample::inspect(avcc, &buffer).ok_or(PICTURE)?;
+                if independent != p.flags.contains('K') || (media.video.is_empty() && !independent)
+                {
+                    return Err(PICTURE);
+                }
+                media.video.push(Frame {
+                    start_us,
+                    end_us,
+                    independent,
+                });
+            }
+        }
+    }
+    if streams.iter().any(|s| matches!(s, Stream::Video { .. })) {
+        let end = media.video.last().ok_or(PICTURE)?.end_us;
+        media.duration_us = media.duration_us.max(end);
+    }
+    Ok(media)
+}
+
+/// Drop unselected packets before moving the survivors onto a continuous
+/// timeline. FFmpeg expression registers 0 and 1 hold the current and next
+/// timestamps in the original time base, preserving variable frame durations.
+pub(super) fn fast_filter(plan: &Plan) -> String {
+    let keep = plan
+        .intervals
+        .iter()
+        .map(|i| format!("between(n,{},{})", i.first, i.last.saturating_sub(1)))
+        .collect::<Vec<_>>()
+        .join("+");
+    format!(
+        "noise=drop='not({keep})',setts=ts='st(0,if(eq(N,0),0,ld(1)));st(1,ld(0)+DURATION);ld(0)'"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_copy_omits_priming_and_padded_tail() -> Result<()> {
+        let mut bounds = Vec::new();
+        let span = 0..2500;
+        for line in [
+            "0,-1024,-1024,1024,1,8,KD_",
+            "0,0,0,1024,1,9,K__",
+            "0,1024,1024,1024,1,10,K__",
+            "0,2048,2048,1024,1,11,K__",
+        ] {
+            audio_bounds(&packet(line)?, &span, 0, &mut bounds)?;
+        }
+        assert_eq!(bounds, [0, 1024, 2048]);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_corrupt_or_reordered_packets_and_bound_sizes() {
+        assert!(packet("0,512,512,512,513,3364,K__").is_ok());
+        for line in [
+            "0,512,511,512,513,3364,K__",
+            "0,0,0,1,8388609,0,___",
+            "0,0,0,1,7,0,K_C",
+            "0,0,0,1,7,N/A,K__",
+        ] {
+            assert!(packet(line).is_err());
+        }
+    }
+
+    #[test]
+    fn handler_tags_cannot_create_streams_or_inject_labels() -> Result<()> {
+        let flat = r#"streams.stream.0.index=0
+streams.stream.0.codec_name="aac"
+streams.stream.0.codec_type="audio"
+streams.stream.0.sample_rate="48000"
+streams.stream.0.channels=2
+streams.stream.0.time_base="1/48000"
+streams.stream.0.start_time="0.125000"
+streams.stream.0.tags.handler_name="Game\nstreams.stream.1.index=1"
+format.start_time="0.000000"
+format.duration="6.000000""#;
+        let info = metadata(flat)?;
+        assert_eq!(info.streams.len(), 1);
+        assert_eq!(info.media.audio[0].start_us, 125_000);
+        assert_eq!(info.media.audio[0].label, "Audio 1");
+        assert!(metadata(&flat.replace("aac", "ac3")).is_err());
+        assert!(metadata(&flat.replace("channels=2", "channels=6")).is_err());
+        Ok(())
+    }
+}

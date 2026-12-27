@@ -20,6 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !sdk.is_absolute() {
         return Err("KERWHAM_FFMPEG must be absolute".into());
     }
+    println!(
+        "cargo:rustc-env=KERWHAM_TOOLS={}",
+        sdk.join("bin").display()
+    );
     for dir in ["include", "lib", "bin"] {
         println!("cargo:rerun-if-changed={}", sdk.join(dir).display());
     }

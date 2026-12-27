@@ -1,0 +1,404 @@
+use super::*;
+use kerwham::edit::{Request, resolve};
+use std::{fs, path::PathBuf};
+
+fn request(format: Format) -> Request {
+    Request {
+        format,
+        mode: Mode::Fast,
+        start_us: 1,
+        end_us: 4_000_001,
+        cut: Some((2_000_000, 2_500_000)),
+        gains: vec![100, 50, 0],
+    }
+}
+
+#[test]
+fn rejects_extra_streams_wrong_duration_wrong_channels_and_priming() {
+    let plan = Plan {
+        intervals: vec![Interval {
+            start_us: 0,
+            end_us: 500_000,
+            first: 0,
+            last: 5,
+            start_sample: 0,
+            end_sample: 24_000,
+        }],
+        mode: Mode::Fast,
+        format: Format::Mp4,
+        gains: vec![100],
+        copy_audio: false,
+    };
+    let list = "stream|codec_name=h264|start_pts=0|duration=0.500000|nb_frames=5\n\
+                stream|codec_name=aac|channels=2|sample_rate=48000|time_base=1/48000|duration_ts=24000|start_pts=0\n";
+    assert!(check_streams(list.as_bytes(), &plan).is_ok());
+    for changed in [
+        format!("{list}stream|codec_name=aac\n"),
+        list.replace("duration=0.500000", "duration=0.501000"),
+        list.replace("channels=2", "channels=1"),
+        list.replace("start_pts=0", "start_pts=-1024"),
+        list.replace("24000", "23999"),
+        list.replace("frames=5", "frames=4"),
+    ] {
+        assert!(check_streams(changed.as_bytes(), &plan).is_err());
+    }
+}
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fixture {
+    fn create(job: &Job) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("Kerwham render & 音 {}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let fixture = Self(dir);
+        // Five one-second picture markers. Game steps by 100 Hz per marker,
+        // mic starts half a second late and Discord must not enter the mix.
+        let mut command = args(&["-hide_banner", "-loglevel", "error", "-nostdin", "-n"]);
+        for color in ["red", "green", "blue", "yellow", "magenta"] {
+            command.extend(args(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=64x48:r=10:d=1"),
+            ]));
+        }
+        for source in [
+            "aevalsrc=0.25*sin(2*PI*(400+100*floor(t))*t):s=48000:d=5",
+            "sine=frequency=1100:sample_rate=48000:duration=4.5",
+            "sine=frequency=1600:sample_rate=48000:duration=5",
+        ] {
+            command.extend(args(&["-f", "lavfi", "-i", source]));
+        }
+        command.extend(args(&[
+            "-filter_complex",
+            "[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v];\
+                [5:a]aformat=channel_layouts=stereo[g];\
+                [6:a]aformat=channel_layouts=stereo,asetpts=PTS+24000[m];\
+                [7:a]aformat=channel_layouts=stereo[d]",
+            "-map",
+            "[v]",
+            "-map",
+            "[g]",
+            "-map",
+            "[m]",
+            "-map",
+            "[d]",
+            "-metadata:s:a:0",
+            "handler_name=Game",
+            "-metadata:s:a:1",
+            "handler_name=Microphone",
+            "-metadata:s:a:2",
+            "handler_name=Discord",
+            "-metadata",
+            "title=EXCLUDED-TITLE",
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movie_timescale",
+            "48000",
+        ]));
+        command.push(fixture.input().into());
+        job.run(Tool::Ffmpeg, &command, 0)?;
+        Ok(fixture)
+    }
+
+    fn input(&self) -> PathBuf {
+        self.0.join("original & 音.mp4")
+    }
+
+    fn export(&self, media: &Media, request: &Request, file: &str, job: &Job) -> Result<PathBuf> {
+        let plan = resolve(media, request)?;
+        let path = self.0.join(file);
+        render(&self.input(), media, &plan, &path, job)?;
+        verify(&path, &plan, job)?;
+        assert!(
+            !fs::read(&path)?
+                .windows(b"EXCLUDED-TITLE".len())
+                .any(|title| title == b"EXCLUDED-TITLE")
+        );
+        Ok(path)
+    }
+}
+
+fn decode(job: &Job, path: &Path, options: &[&str]) -> Result<Vec<u8>> {
+    let mut command = args(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-n",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+    ]);
+    command.push(path.into());
+    command.extend(args(options));
+    command.push("pipe:1".into());
+    job.run(Tool::Ffmpeg, &command, 512 * 1024)
+}
+
+fn check_colors(job: &Job, path: &Path, per_side: usize) -> Result<()> {
+    let pixels = decode(
+        job,
+        path,
+        &[
+            "-map",
+            "0:v:0",
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+        ],
+    )?;
+    assert_eq!(pixels.len(), per_side * 2 * 3);
+    for (i, rgb) in pixels.as_chunks::<3>().0.iter().enumerate() {
+        // All frames must be green, then yellow, with no red, blue or magenta.
+        assert!(
+            if i < per_side {
+                rgb[0] < 20 && rgb[1] > 100 && rgb[1] < 150 && rgb[2] < 20
+            } else {
+                rgb[0] > 220 && rgb[1] > 220 && rgb[2] < 20
+            },
+            "frame {i} = {rgb:?}"
+        );
+    }
+    Ok(())
+}
+
+fn pcm(job: &Job, path: &Path) -> Result<Vec<f32>> {
+    let bytes = decode(
+        job,
+        path,
+        &["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le"],
+    )?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| f32::from_le_bytes(*w))
+        .collect())
+}
+
+// Measure a 100 ms tone away from codec edges. All marker frequencies
+// complete an integer number of periods in this window.
+fn tone(samples: &[f32], offset: usize, hz: u32) -> f64 {
+    let mut sin = 0.0;
+    let mut cos = 0.0;
+    for (i, &sample) in samples[offset..offset + 4800].iter().enumerate() {
+        let phase = std::f64::consts::TAU * f64::from(hz) * i as f64 / 48000.0;
+        sin += f64::from(sample) * phase.sin();
+        cos += f64::from(sample) * phase.cos();
+    }
+    sin.hypot(cos) / 2400.0
+}
+
+fn check_mix(samples: &[f32]) {
+    assert_eq!(samples.len(), 96_000);
+    for (offset, expected) in [(480, 500), (42_720, 500), (48_480, 700), (90_720, 700)] {
+        for hz in [400, 500, 600, 700, 800, 1100, 1600] {
+            let level = tone(samples, offset, hz);
+            let allowed = if hz == expected {
+                0.22..0.28
+            } else if hz == 1100 {
+                0.052..0.07
+            } else {
+                0.0..0.005
+            };
+            assert!(
+                allowed.contains(&level),
+                "offset {offset}, {hz} Hz, level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
+    let job = Job::default();
+    let fixture = Fixture::create(&job)?;
+    let source = fixture.input();
+    let before = fs::read(&source)?;
+    let media = inspect::inspect(&source, &job)?;
+    assert_eq!((media.video.len(), media.audio.len()), (50, 3));
+
+    let mut edit = request(Format::Mp4);
+    let preview = fixture.export(&media, &edit, "preview.mp4", &job)?;
+    let fast = fixture.export(&media, &edit, "fast.mp4", &job)?;
+    check_colors(&job, &fast, 10)?;
+    check_mix(&pcm(&job, &fast)?);
+    let hashes = ["-map", "0", "-f", "streamhash"];
+    assert_eq!(
+        decode(&job, &preview, &hashes)?,
+        decode(&job, &fast, &hashes)?
+    );
+
+    edit.mode = Mode::Precise;
+    edit.start_us = 1_150_000;
+    edit.end_us = 3_850_000;
+    edit.cut = Some((1_850_000, 3_150_000));
+    let exact = fixture.export(&media, &edit, "precise.mp4", &job)?;
+    check_colors(&job, &exact, 6)?;
+    assert_eq!(pcm(&job, &exact)?.len(), 57_600);
+    // A continuous re-encode can cross the 600 ms join without an IDR.
+    // That same stream must fail verification as a Fast copy.
+    let mut fake_copy = resolve(&media, &edit)?;
+    fake_copy.mode = Mode::Fast;
+    assert!(matches!(
+        check_pictures(&exact, &fake_copy, &job),
+        Err(Error::Invalid(BAD_OUTPUT))
+    ));
+    edit.gains.fill(0);
+    let silent = fixture.export(&media, &edit, "silent.mp4", &job)?;
+    let video = inspect::inspect(&silent, &job)?;
+    assert!(video.audio.is_empty());
+    edit.format = Format::Wav;
+    edit.gains.clear();
+    assert!(matches!(
+        resolve(&video, &edit),
+        Err(kerwham::edit::EditError::NoAudio)
+    ));
+
+    for (format, name) in [
+        (Format::Wav, "mix.wav"),
+        (Format::Mp3, "mix.mp3"),
+        (Format::M4a, "mix.m4a"),
+    ] {
+        let mut sound = request(format);
+        sound.start_us = 1_000_000;
+        sound.end_us = 4_000_000;
+        sound.cut = Some((2_000_000, 3_000_000));
+        let path = fixture.export(&media, &sound, name, &job)?;
+        check_mix(&pcm(&job, &path)?);
+        let opened = inspect::inspect(&path, &job)?;
+        assert!(opened.video.is_empty() && opened.audio.len() == 1);
+    }
+    let mut only = Request {
+        format: Format::Wav,
+        start_us: 0,
+        end_us: 1_000_000,
+        cut: None,
+        gains: vec![0, 100, 0],
+        ..request(Format::Wav)
+    };
+    let delayed = fixture.export(&media, &only, "delay.wav", &job)?;
+    let samples = pcm(&job, &delayed)?;
+    assert!(tone(&samples, 17500, 1100) < 0.0001);
+    assert!(tone(&samples, 24500, 1100) > 0.11);
+
+    only.format = Format::M4a;
+    only.gains = vec![100, 0, 0];
+    only.start_us = 1_024_000;
+    only.end_us = 1_536_000;
+    assert!(resolve(&media, &only)?.copy_audio);
+    let copied = fixture.export(&media, &only, "copy.m4a", &job)?;
+    let original = decode(
+        &job,
+        &source,
+        &[
+            "-map",
+            "0:a:0",
+            "-ss",
+            "1.024",
+            "-t",
+            "0.512",
+            "-c:a",
+            "copy",
+            "-f",
+            "streamhash",
+        ],
+    )?;
+    assert_eq!(
+        original,
+        decode(
+            &job,
+            &copied,
+            &["-map", "0:a:0", "-c:a", "copy", "-f", "streamhash"]
+        )?
+    );
+    assert!(render(&source, &media, &resolve(&media, &only)?, &source, &job).is_err());
+    assert_eq!(before, fs::read(source)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
+    let job = Job::default();
+    let dir = std::env::temp_dir().join(format!("Kerwham impulses {}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let fixture = Fixture(dir);
+    let source = fixture.0.join("impulses.wav");
+    let output = fixture.0.join("cut.wav");
+    // Deliberately overload both edges of each retained interval. Place more
+    // impulses just outside the boundaries and in the middle of the cut.
+    let mut command = args(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-n",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='if(eq(n,4799)+eq(n,4800)+eq(n,9599)+eq(n,9600)+eq(n,17000)+\
+         eq(n,23999)+eq(n,24000)+eq(n,28799)+eq(n,28800),0.9,0)':s=48000:d=1",
+        "-af",
+        "pan=stereo|FL=c0|FR=c0",
+        "-c:a",
+        "pcm_s16le",
+    ]);
+    command.push(source.clone().into());
+    job.run(Tool::Ffmpeg, &command, 0)?;
+    let before = fs::read(&source)?;
+    let media = inspect::inspect(&source, &job)?;
+    let plan = resolve(
+        &media,
+        &Request {
+            format: Format::Wav,
+            mode: Mode::Fast,
+            start_us: 100_000,
+            end_us: 600_000,
+            cut: Some((200_000, 500_000)),
+            gains: vec![200],
+        },
+    )?;
+    render(&source, &media, &plan, &output, &job)?;
+    verify(&output, &plan, &job)?;
+    let samples = decode(
+        &job,
+        &output,
+        &["-map", "0:a:0", "-af", "pan=mono|c0=c0", "-f", "f32le"],
+    )?;
+    assert_eq!(samples.len(), 9_600 * 4);
+    for (index, word) in samples.as_chunks::<4>().0.iter().enumerate() {
+        let level = f32::from_le_bytes(*word);
+        if matches!(index, 0 | 4799 | 4800 | 9599) {
+            assert!((level - 0.95).abs() < 1.0 / 32768.0);
+        } else {
+            assert_eq!(level, 0.0, "unexpected impulse at {index}");
+        }
+    }
+    assert_eq!(before, fs::read(source)?);
+    Ok(())
+}
