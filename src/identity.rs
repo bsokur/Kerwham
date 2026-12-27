@@ -11,11 +11,13 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, FILETIME, HANDLE, HWND,
+            WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Cryptography::{CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_ORGANIZATION_NAME},
@@ -144,8 +146,37 @@ impl Process {
         {
             return false;
         }
-        reported(self.pid, self.created, code).unwrap_or(false)
+        corroborated(|| reported(self.pid, self.created, code))
     }
+}
+
+// The process can signal before the corresponding event becomes readable.
+// Refresh only exhausted or timed-out snapshots, after capture has stopped.
+// No retry is allowed to move the deadline anchored to the last live step.
+fn corroborated(mut query: impl FnMut() -> windows::core::Result<bool>) -> bool {
+    let start = Instant::now();
+    let limit = Duration::from_millis(150);
+    for delay in [0, 10, 30, 60] {
+        let delay = Duration::from_millis(delay);
+        if start.elapsed() + delay >= limit || crate::stop::cancelled() {
+            return false;
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if start.elapsed() >= limit || crate::stop::cancelled() {
+            return false;
+        }
+        match query() {
+            Ok(found) => return found && start.elapsed() < limit,
+            Err(e)
+                if [ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT]
+                    .iter()
+                    .any(|code| e.code() == HRESULT::from_win32(code.0)) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn snapshot() -> Result<(HashMap<u32, u32>, Vec<u32>), Error> {
@@ -418,7 +449,7 @@ fn reported(pid: u32, created: u64, code: u32) -> windows::core::Result<bool> {
             EvtNext(
                 *query,
                 &mut item,
-                if index == 0 { 80 } else { 5 },
+                if index == 0 { 15 } else { 0 },
                 0,
                 &mut count,
             )?;
@@ -498,6 +529,27 @@ mod tests {
         assert!(!report.matches(7, 123, code + 1));
         report.values[2].Anonymous.StringVal = PCWSTR::null();
         assert!(!report.matches(7, 123, code));
+    }
+
+    #[test]
+    fn only_transient_crash_report_lag_can_be_retried() {
+        let mut attempts = 0;
+        assert!(corroborated(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0).into())
+            } else {
+                Ok(true)
+            }
+        }));
+        assert_eq!(attempts, 2);
+        assert!(!corroborated(|| Ok(false)));
+        let mut denied = 0;
+        assert!(!corroborated(|| {
+            denied += 1;
+            Err(windows::Win32::Foundation::E_ACCESSDENIED.into())
+        }));
+        assert_eq!(denied, 1);
     }
 
     #[test]

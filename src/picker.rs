@@ -163,6 +163,11 @@ impl Identity {
             }
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
             if monitor.is_invalid() {
+                // The window can disappear between the identity check and
+                // the monitor query. Retain Display for a live visible HWND.
+                if GetWindowThreadProcessId(hwnd, None) == 0 || !IsWindowVisible(hwnd).as_bool() {
+                    return Err(Error::SourceLost);
+                }
                 return Err(Error::Display);
             }
             Ok(Self {

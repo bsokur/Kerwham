@@ -456,6 +456,7 @@ impl<'a> Session<'a> {
                 unit: Vec::with_capacity(4 * MIB),
                 ..Default::default()
             };
+            let drive = &mut drive;
             live_video::run(
                 source,
                 move |packet| {
@@ -510,6 +511,9 @@ impl<'a> Session<'a> {
         }
         if let Err(Error::Source(
             cause @ (picker::Error::SourceLost
+            // Windows can hide the dying HWND before WER finishes. Visibility
+            // loss alone still fails the pinned-process and crash checks.
+            | picker::Error::Hidden
             | picker::Error::ItemClosed
             | picker::Error::ProcessExited),
         )) = &result
@@ -532,6 +536,8 @@ impl<'a> Session<'a> {
             if let State::Frozen { .. } = self.replay.state() {
                 println!("Game crash confirmed. Frozen history only. Ctrl+C discards.");
                 while self.service(false)? {
+                    #[cfg(test)]
+                    drive(self)?;
                     thread::sleep(Duration::from_millis(5));
                 }
                 return Ok(());
@@ -558,6 +564,8 @@ fn seconds(ticks: i64) -> f64 {
     ticks as f64 / SECOND as f64
 }
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod endurance;
 #[cfg(test)]

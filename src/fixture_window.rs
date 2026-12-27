@@ -89,6 +89,10 @@ impl Window {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?;
+        Self::from_child(child, &title)
+    }
+
+    pub(crate) fn from_child(child: Child, title: &str) -> Result<Self, Error> {
         let mut window = Self {
             child,
             handle: HWND::default(),
@@ -113,6 +117,15 @@ impl Window {
             std::thread::sleep(Duration::from_millis(20));
         }
         Err(picker::Error::SourceLost.into())
+    }
+
+    pub(crate) fn command(&mut self, action: u8) -> Result<(), Error> {
+        self.child
+            .stdin
+            .as_mut()
+            .ok_or(Error::Identity)?
+            .write_all(&[action])?;
+        Ok(())
     }
 
     fn owns_window(&self) -> bool {
