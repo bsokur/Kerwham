@@ -5,7 +5,7 @@ use crate::{
     capture::{self, Mode},
     encoder::Packet,
     picker::Source,
-    timing::{SECOND, credit_backoff},
+    timing::{Fault, SECOND, credit_backoff},
 };
 use std::{
     cell::Cell,
@@ -26,7 +26,9 @@ const POLL: Duration = Duration::from_millis(1);
 // Keep at most that one owned image for up to two nominal frame periods.
 fn scheduled(pts: i64, now: i64) -> Result<bool, Error> {
     if pts.saturating_sub(now) > SECOND / 30 {
-        return Err(Error::Clock);
+        return Err(Error::ReplayTiming(Fault::VideoLead(
+            pts.saturating_sub(now),
+        )));
     }
     Ok(pts > now)
 }
@@ -84,14 +86,16 @@ impl Cadence {
     fn check_progress(&self, now: i64) -> Result<(), Error> {
         let since = self.last.unwrap_or(self.started);
         if since < 0 || now < since || now - since > 2 * SECOND {
-            return Err(Error::Clock);
+            return Err(Error::ReplayTiming(Fault::VideoStall(
+                now.saturating_sub(since),
+            )));
         }
         Ok(())
     }
 
     fn update(&mut self, pts: i64, now: i64) -> Result<bool, Error> {
         if pts < 0 || pts > now || self.observed.is_some_and(|prior| pts <= prior) {
-            return Err(Error::Clock);
+            return Err(Error::ReplayTiming(Fault::VideoSequence));
         }
         self.arrival = Some(now);
         self.observed = Some(pts);
@@ -293,7 +297,14 @@ mod tests {
         assert!(clock.update(pts, pts)?);
         assert_eq!(clock.submit(pts)?, 0);
         assert_eq!(clock.absolute(0)?, pts);
-        assert!(scheduled(i64::MAX, SECOND).is_err());
+        assert!(matches!(
+            scheduled(i64::MAX, SECOND),
+            Err(Error::ReplayTiming(Fault::VideoLead(_)))
+        ));
+        assert!(matches!(
+            clock.update(pts, pts),
+            Err(Error::ReplayTiming(Fault::VideoSequence))
+        ));
         Ok(())
     }
 
@@ -345,7 +356,10 @@ mod tests {
         assert!(!clock.update(SECOND - 1, SECOND + 10)?);
         assert!(!clock.heartbeat(SECOND + 11, Some(SECOND + 5)));
         assert!(clock.update(SECOND + SECOND / 60, SECOND + QUIET)?);
-        assert!(clock.check_progress(3 * SECOND + 1).is_err());
+        assert!(matches!(
+            clock.check_progress(3 * SECOND + 1),
+            Err(Error::ReplayTiming(Fault::VideoStall(_)))
+        ));
         assert!(clock.update(4 * SECOND, 3 * SECOND).is_err());
         Ok(())
     }

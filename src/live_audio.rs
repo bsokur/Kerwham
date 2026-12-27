@@ -1,6 +1,6 @@
 //! Per-input clock and AAC state. No packet, endpoint or partial block is
 //! retained across a privacy stop. All native calls run on the capture MTA.
-use crate::{Error, aac, wasapi::Input};
+use crate::{Error, aac, timing::Fault, wasapi::Input};
 use kerwham::{SECOND, Source};
 const RATE: i64 = 48_000;
 const BLOCK: i64 = 1024;
@@ -8,7 +8,9 @@ const BLOCK: i64 = 1024;
 fn validate_age(time: i64, now: i64) -> Result<(), Error> {
     // Permit a 10 ms scheduling lead and at most the 250 ms scratch horizon.
     if !(-SECOND / 100..=SECOND / 4).contains(&now.saturating_sub(time)) {
-        return Err(Error::Clock);
+        return Err(Error::ReplayTiming(Fault::AudioAge(
+            now.saturating_sub(time),
+        )));
     }
     Ok(())
 }
@@ -30,7 +32,7 @@ impl Clock {
             || self.previous.is_some_and(|prev| time <= prev)
             || !(1..=12_000).contains(&frames)
         {
-            return Err(Error::Clock);
+            return Err(Error::ReplayTiming(Fault::AudioSequence));
         }
         let origin = *self.origin.get_or_insert(time);
         let delta = (time - origin) - ticks(self.frames)?;
@@ -38,7 +40,7 @@ impl Clock {
         // packets. Ignore sub-millisecond jitter. Slew at most a frame per
         // ordinary 10 ms packet using both channels on the same timeline.
         if delta.abs() > SECOND / 25 {
-            return Err(Error::Clock);
+            return Err(Error::ReplayTiming(Fault::AudioDrift(delta)));
         }
         let output = if frames >= 3 && delta.abs() > SECOND / 1000 {
             frames
@@ -111,7 +113,7 @@ impl Stream {
             let Some((time, frames)) = self.input.poll(scratch)? else {
                 let last = self.pipeline.clock.previous.unwrap_or(self.started);
                 if crate::qpc()?.saturating_sub(last) > SECOND / 2 {
-                    return Err(Error::Clock);
+                    return Err(Error::ReplayTiming(Fault::AudioStall));
                 }
                 break;
             };
@@ -189,15 +191,24 @@ mod tests {
                 assert!((479..=481).contains(&count));
                 assert!((ticks(clock.frames)? - t + SECOND - 100_000).abs() < 11_000);
             }
-            assert!(clock.align(SECOND, 480).is_err());
-            assert!(clock.align(2000 * SECOND, 480).is_err());
+            assert!(matches!(
+                clock.align(SECOND, 480),
+                Err(Error::ReplayTiming(Fault::AudioSequence))
+            ));
+            assert!(matches!(
+                clock.align(2000 * SECOND, 480),
+                Err(Error::ReplayTiming(Fault::AudioDrift(_)))
+            ));
         }
         Ok(())
     }
     #[test]
     fn absolute_offsets_and_small_packets() -> Result<(), Error> {
         assert!(validate_age(40 * SECOND, 10 * SECOND).is_err());
-        assert!(validate_age(9 * SECOND, 10 * SECOND).is_err());
+        assert!(matches!(
+            validate_age(9 * SECOND, 10 * SECOND),
+            Err(Error::ReplayTiming(Fault::AudioAge(SECOND)))
+        ));
         let mut clock = Clock::default();
         for n in 0..100_000 {
             let time = SECOND + n * 25_005;

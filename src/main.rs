@@ -47,6 +47,7 @@ enum Error {
     Source(picker::Error),
     PickerWorker,
     Clock,
+    ReplayTiming(timing::Fault),
     Size,
     Device,
     Destination,
@@ -144,6 +145,7 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("Canceled"),
             Self::Source(e) => e.fmt(f),
             Self::PickerWorker => f.write_str("Picker thread failed. Retry"),
+            Self::ReplayTiming(fault) => write!(f, "{fault}. Capture stopped. Select the window again to retry"),
             Self::Clock => {
                 f.write_str("Missing or invalid frame times. Retry with continuous motion")
             }

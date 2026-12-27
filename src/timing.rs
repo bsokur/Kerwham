@@ -3,6 +3,42 @@ use crate::Error;
 pub(crate) use kerwham::SECOND;
 use std::time::Duration;
 
+/// Timing stops use deltas in 100 ns units. Never report a device ID,
+/// an absolute capture time or a sample from the affected input.
+#[derive(Debug)]
+pub(crate) enum Fault {
+    AudioAge(i64),
+    AudioSequence,
+    AudioDrift(i64),
+    AudioStall,
+    VideoLead(i64),
+    VideoStall(i64),
+    VideoSequence,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AudioAge(age) => write!(
+                f,
+                "Audio packet age outside the capture window ({age} ticks)"
+            ),
+            Self::AudioSequence => f.write_str("Invalid or non-increasing audio packet"),
+            Self::AudioDrift(delta) => write!(f, "Audio drift exceeded 40 ms ({delta} ticks)"),
+            Self::AudioStall => f.write_str("No audio packet for over 500 ms"),
+            Self::VideoLead(delta) => write!(
+                f,
+                "Window frame more than two periods ahead ({delta} ticks)"
+            ),
+            Self::VideoStall(delta) => write!(
+                f,
+                "Window frame progress outside the two-second limit ({delta} ticks)"
+            ),
+            Self::VideoSequence => f.write_str("Invalid or non-increasing window timestamp"),
+        }
+    }
+}
+
 pub(crate) const END: i64 = 30 * SECOND;
 const FPS: i64 = 60;
 
