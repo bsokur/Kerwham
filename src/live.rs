@@ -1,0 +1,536 @@
+//! Single-session replay coordinator. Media stays on this MTA, while one
+//! worker consumes sealed packet references without blocking capture.
+use crate::{
+    Error,
+    avc::Avc,
+    controls::{Controls, Event},
+    encoder::Packet,
+    identity::Process,
+    live_audio::Stream,
+    live_video, picker, qpc, replay_writer, stop,
+    wasapi::{self, Input},
+};
+use kerwham::{
+    Exit, Format, Key, Limits, Policy, Replay, SECOND, Sample, Save, Source, State, Time, Track,
+};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io::{self, BufRead},
+    path::PathBuf,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const KEY: Key = Key::new(1, 1); // A launch owns one selection and never reattaches.
+const MIB: usize = 1024 * 1024;
+// Withhold the maximum input AU, a possible prefixed AU, AVCC staging,
+// codec configuration and transient AAC, in addition to the worker's reserve.
+const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
+
+struct Options {
+    enabled: [bool; 3],
+    chosen: Source,
+    video_key: u8,
+    audio_key: u8,
+    policy: Policy,
+}
+
+fn key(s: &str) -> Result<u8, Error> {
+    s.strip_prefix('F')
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=11).contains(n))
+        .ok_or(Error::Usage)
+}
+impl Options {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+        let mut enabled = [true, false, false];
+        let mut chosen = Source::Game;
+        let (mut video_key, mut audio_key, mut history, mut grace) = (8, 9, 120, 30);
+        while let Some(arg) = args.next() {
+            let mut next = || {
+                args.next()
+                    .and_then(|s| s.into_string().ok())
+                    .ok_or(Error::Usage)
+            };
+            match arg.to_str().ok_or(Error::Usage)? {
+                "--mic" => enabled[1] = true,
+                "--discord" => enabled[2] = true,
+                "--no-game" => enabled[0] = false,
+                "--history" => history = next()?.parse().map_err(|_| Error::Usage)?,
+                "--grace" => grace = next()?.parse().map_err(|_| Error::Usage)?,
+                "--video-key" => video_key = key(&next()?)?,
+                "--audio-key" => audio_key = key(&next()?)?,
+                "--audio" => {
+                    chosen = match next()?.as_str() {
+                        "game" => Source::Game,
+                        "mic" => Source::Microphone,
+                        "discord" => Source::Discord,
+                        _ => return Err(Error::Usage),
+                    }
+                }
+                _ => return Err(Error::Usage),
+            }
+        }
+        if enabled[chosen as usize] && video_key == audio_key {
+            return Err(Error::Usage);
+        }
+        Ok(Self {
+            enabled,
+            chosen,
+            video_key,
+            audio_key,
+            policy: Policy::new(history, grace)?,
+        })
+    }
+
+    fn audio_key(&self) -> Option<u8> {
+        self.enabled[self.chosen as usize].then_some(self.audio_key)
+    }
+}
+
+fn choose_microphone() -> Result<String, Error> {
+    let list = wasapi::microphones()?;
+    if list.is_empty() {
+        return Err(Error::NoAudio);
+    }
+    println!(
+        "Select a microphone. Nearby voices may be recorded. Enter a number or press Enter to cancel."
+    );
+    for (i, (_, name)) in list.iter().enumerate() {
+        println!("{}  {name}", i + 1);
+    }
+    let mut line = String::new();
+    std::io::Read::take(io::stdin().lock(), 32).read_line(&mut line)?;
+    let n = line
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .ok_or(Error::Cancelled)?;
+    let (id, label) = list.into_iter().nth(n).ok_or(Error::Cancelled)?;
+    println!("Microphone selected. {label}");
+    Ok(id)
+}
+
+pub(crate) fn start(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+    let options = Options::parse(args)?;
+    let _mta = crate::initialize()?;
+    println!("Kerwham M2. Capture off. Ctrl+C stops all inputs and discards history.");
+    if options.enabled[0] {
+        println!("Game audio includes child processes and in-game voice.");
+    }
+    if options.enabled[2] {
+        println!("Desktop Discord includes conversations, alerts and other app sounds.");
+    }
+    let mic = options.enabled[1].then(choose_microphone).transpose()?;
+    println!("Choose one SDR game window. Cancel to leave capture off.");
+    let source = crate::choose()?;
+    let mut session = Session::new(&options, std::env::current_dir()?)?;
+    let outcome = session.record(&source, mic.as_deref(), |_| Ok(()));
+    session.close()?;
+    outcome
+}
+
+#[derive(Default)]
+struct Video {
+    avc: Avc,
+    unit: Vec<u8>,
+    pending: Option<i64>,
+}
+
+fn admit(
+    session: &mut Session<'_>,
+    track: Track,
+    pts: i64,
+    duration: i64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    match session.replay.push(Sample::new(
+        KEY,
+        track,
+        Time(pts),
+        Time(pts),
+        duration,
+        bytes,
+    )) {
+        Ok(()) | Err(kerwham::Error::Waiting) => Ok(()),
+        Err(e @ (kerwham::Error::Gap | kerwham::Error::Bytes | kerwham::Error::Records)) => {
+            if session.drops == 0 {
+                eprintln!("Replay continuity lost. {e}. Buffering again.");
+            }
+            session.drops = session.drops.saturating_add(1);
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+impl Video {
+    fn push(&mut self, session: &mut Session<'_>, packet: Packet) -> Result<(), Error> {
+        if let Some(last) = self.pending {
+            admit(
+                session,
+                Track::Video,
+                last,
+                packet.pts.checked_sub(last).ok_or(Error::Clock)?,
+                &self.unit,
+            )?;
+        }
+        self.avc.convert(&packet.bytes, &mut self.unit)?;
+        if self.pending.is_none() {
+            session.replay.configure_video(KEY, &self.avc.config()?)?;
+        }
+        self.pending = Some(packet.pts);
+        Ok(())
+    }
+}
+
+struct Session<'a> {
+    options: &'a Options,
+    controls: Controls,
+    replay: Replay,
+    start: Instant,
+    dir: PathBuf,
+    worker: Option<JoinHandle<Result<String, Error>>>,
+    pending: Option<Time>,
+    last_status: Duration,
+    drops: u64,
+    #[cfg(test)]
+    busy: u32,
+    #[cfg(test)]
+    saved: Vec<String>,
+    #[cfg(test)]
+    posted: Cell<Option<Instant>>,
+    #[cfg(test)]
+    acknowledged: Vec<Duration>,
+}
+impl<'a> Session<'a> {
+    fn new(options: &'a Options, dir: PathBuf) -> Result<Self, Error> {
+        let controls = Controls::open(options.video_key, options.audio_key())?;
+        let mut replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
+        let audio = options.enabled.map(|on| on.then_some([0x11, 0x90]));
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], audio)?,
+            options.policy,
+        )?;
+        Ok(Self {
+            options,
+            controls,
+            replay,
+            start: Instant::now(),
+            dir,
+            worker: None,
+            pending: None,
+            last_status: Duration::ZERO,
+            drops: 0,
+            #[cfg(test)]
+            busy: 0,
+            #[cfg(test)]
+            saved: Vec::new(),
+            #[cfg(test)]
+            posted: Cell::new(None),
+            #[cfg(test)]
+            acknowledged: Vec::new(),
+        })
+    }
+
+    fn notify(&mut self, complete: bool) -> Result<(), Error> {
+        let mut file = None;
+        if let Some(worker) = &self.worker {
+            if !complete && !worker.is_finished() {
+                return Ok(());
+            }
+            let result = self
+                .worker
+                .take()
+                .ok_or(Error::Writer)?
+                .join()
+                .map_err(|_| Error::Writer)?;
+            match result {
+                Ok(name) => file = Some(name),
+                Err(e) => eprintln!("Save failed. {e}"),
+            }
+        }
+        if let Some(receipt) = self.replay.take_receipt() {
+            self.pending = None;
+            if let (Some(name), Some(range)) = (file, receipt.range()) {
+                println!(
+                    "Saved {name} ({:.3} s, {:?}).",
+                    seconds(range.ticks()),
+                    receipt.kind()
+                );
+                #[cfg(test)]
+                self.saved.push(name);
+            } else {
+                eprintln!(
+                    "Request {} ended {:?}. No file saved.",
+                    receipt.id(),
+                    receipt.outcome()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn seal(&mut self) -> Result<(), Error> {
+        if self.pending.is_none() {
+            return Ok(());
+        }
+        let mut job = match self.replay.seal(self.start.elapsed()) {
+            Ok(job) => job,
+            Err(kerwham::Error::Pending) => return Ok(()),
+            Err(e) => {
+                self.pending = None;
+                eprintln!("Cannot seal. {e}");
+                return self.notify(false);
+            }
+        };
+        self.pending = None;
+        let dir = self.dir.clone();
+        self.worker = Some(thread::Builder::new().name("replay-writer".into()).spawn(
+            move || {
+                let name = replay_writer::save(&dir, &mut job)?;
+                job.finish();
+                Ok(name)
+            },
+        )?);
+        Ok(())
+    }
+
+    fn service(&mut self, still: bool) -> Result<bool, Error> {
+        self.replay.tick(self.start.elapsed())?;
+        self.notify(false)?;
+        if self.replay.state() == State::Idle {
+            return Ok(false);
+        }
+        if let Some(event) = self.controls.poll() {
+            if event == Event::Stop {
+                self.replay.pause();
+                return Ok(false);
+            }
+            let h = Time(qpc()?);
+            let now = self.start.elapsed();
+            let request = match event {
+                Event::Stop => return Ok(false),
+                Event::Video if still => self.replay.request_static(h, now),
+                Event::Video => self.replay.request(Save::Video, h, now),
+                Event::Audio => self
+                    .replay
+                    .request(Save::Audio(self.options.chosen), h, now),
+            };
+            match request {
+                Ok(id) => {
+                    self.pending = Some(h);
+                    println!("Saving {event:?} (request {id}).");
+                    #[cfg(test)]
+                    if let Some(start) = self.posted.take() {
+                        self.acknowledged.push(start.elapsed());
+                    }
+                }
+                Err(e) => {
+                    #[cfg(test)]
+                    if e == kerwham::Error::Busy {
+                        self.busy += 1;
+                    }
+                    eprintln!("{event:?} unavailable. {e}");
+                }
+            }
+        }
+        if self.pending.is_some() && self.controls.stopped() {
+            self.replay.pause();
+            return Ok(false);
+        }
+        self.seal()?;
+        let now = self.start.elapsed();
+        if now.saturating_sub(self.last_status) >= Duration::from_secs(1) {
+            self.last_status = now;
+            if self.drops > 0 {
+                eprintln!(
+                    "Discarded {} encoded units this interval.",
+                    std::mem::take(&mut self.drops)
+                );
+            }
+            match self.replay.state() {
+                State::Frozen { until } => println!(
+                    "Inputs off. Frozen for {} more seconds. Ctrl+C discards.",
+                    until.saturating_sub(now).as_secs() + 1
+                ),
+                State::Buffering | State::Ready => {
+                    let usage = self.replay.usage();
+                    match self.replay.coverage(Save::Video) {
+                        Ok(r) => println!(
+                            "Live. {:.2} s history ({:?}), {} KiB, {} packets.",
+                            seconds(r.ticks()),
+                            r.shortage(),
+                            usage.bytes() / 1024,
+                            usage.records()
+                        ),
+                        Err(_) => println!("Live. Buffering."),
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    fn record(
+        &mut self,
+        source: &picker::Source,
+        mic: Option<&str>,
+        mut drive: impl FnMut(&Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let opts = self.options;
+        let game = Process::open(source.pid())?;
+        let discord = opts.enabled[2]
+            .then(|| Process::discord(game.pid()))
+            .transpose()?;
+        if opts.enabled[1] != mic.is_some() {
+            return Err(Error::NoAudio);
+        }
+        source.check()?;
+        if self.controls.stopped() {
+            return Err(Error::Cancelled);
+        }
+        println!(
+            "Capture active. F{} saves video. Ctrl+C stops and clears history.",
+            opts.video_key
+        );
+        if let Some(k) = opts.audio_key() {
+            println!("F{k} saves up to 15 s of {:?}.", opts.chosen);
+        } else {
+            println!("Audio shortcut disabled. {:?} is off.", opts.chosen);
+        }
+        let heartbeat = Cell::new(None);
+        let still = Cell::new(false);
+        let mut last_live = self.start.elapsed();
+        let result = {
+            let mut streams = Vec::with_capacity(3);
+            for s in Source::ALL {
+                if !opts.enabled[s as usize] {
+                    continue;
+                }
+                if self.controls.stopped() {
+                    return Err(Error::Cancelled);
+                }
+                let input = match s {
+                    Source::Game => Input::process(game.pid())?,
+                    Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
+                    Source::Discord => {
+                        Input::process(discord.as_ref().ok_or(Error::Identity)?.pid())?
+                    }
+                };
+                streams.push(Stream::open(s, input)?);
+            }
+            source.check()?;
+            if let Some(d) = &discord
+                && d.exited()?
+            {
+                return Err(Error::Identity);
+            }
+            let mut started = false;
+            let (session, game, discord, last_live) = (&mut *self, &game, &discord, &mut last_live);
+            let (heartbeat, still) = (&heartbeat, &still);
+            let mut scratch = vec![0i16; 24_000];
+            let mut video = Video {
+                unit: Vec::with_capacity(4 * MIB),
+                ..Default::default()
+            };
+            live_video::run(
+                source,
+                move |packet| {
+                    if session.controls.stopped() {
+                        session.replay.pause();
+                        return Ok(false);
+                    }
+                    if game.exited()? {
+                        return Err(picker::Error::SourceLost.into());
+                    }
+                    if let Some(d) = discord
+                        && d.exited()?
+                    {
+                        return Err(Error::Identity);
+                    }
+                    if !started {
+                        for stream in &mut streams {
+                            if session.controls.stopped() {
+                                return Err(Error::Cancelled);
+                            }
+                            stream.start()?;
+                        }
+                        started = true;
+                    }
+                    if let Some(packet) = packet {
+                        video.push(session, packet)?;
+                    }
+                    for input in &mut streams {
+                        input.pump(&mut scratch, |s, t, d, b| {
+                            admit(session, Track::Audio(s), t, d, b)
+                        })?;
+                    }
+                    drive(session)?;
+                    let keep = session.service(still.get())?;
+                    *last_live = session.start.elapsed();
+                    heartbeat.set(
+                        session
+                            .pending
+                            .filter(|_| session.replay.needs_heartbeat())
+                            .map(|h| h.0),
+                    );
+                    Ok(keep)
+                },
+                heartbeat,
+                still,
+            )
+        }; // release input clients, AAC transforms, partial blocks and cached pixels
+        println!("Capture off.");
+        if self.controls.stopped() || matches!(result, Err(Error::Cancelled)) {
+            self.replay.pause();
+            return Ok(());
+        }
+        if matches!(result, Err(Error::Source(picker::Error::SourceLost))) {
+            let other_live = match discord {
+                Some(d) => !d.exited()?,
+                None => true,
+            };
+            let confirmed = other_live
+                && opts.policy.grace_seconds() > 0
+                && game.exited()?
+                && game.crash_confirmed();
+            let exit = if confirmed && !self.controls.stopped() {
+                Exit::ConfirmedCrash
+            } else {
+                Exit::Discard
+            };
+            self.replay.exit(KEY, exit, last_live)?;
+            if let State::Frozen { .. } = self.replay.state() {
+                println!("Game crash confirmed. Frozen history only. Ctrl+C discards.");
+                while self.service(false)? {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                return Ok(());
+            }
+            println!("Source lost. History discarded.");
+            return Ok(());
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), Error> {
+        if stop::cancelled() {
+            self.replay.shutdown();
+        } else {
+            self.replay.pause();
+        }
+        self.notify(true)?;
+        self.replay.shutdown();
+        Ok(())
+    }
+}
+
+fn seconds(ticks: i64) -> f64 {
+    ticks as f64 / SECOND as f64
+}
+
+#[cfg(test)]
+mod tests;

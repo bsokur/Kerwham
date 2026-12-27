@@ -10,7 +10,6 @@ use std::{
     },
     path::{Component, Path, PathBuf, Prefix},
 };
-#[cfg(test)]
 use windows::{
     Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
     core::HRESULT,
@@ -132,7 +131,6 @@ impl Temp {
 
     /// Serialize one publication decision with the writer's cancellation gate.
     /// A collision can change only the suffix, never the verified input or folder.
-    #[cfg(test)]
     pub(crate) fn publish_replay(
         mut self,
         stamp: u128,

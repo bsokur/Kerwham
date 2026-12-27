@@ -171,7 +171,11 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn bind(item: GraphicsCaptureItem) -> Result<Self, Error> {
+    pub(crate) fn pid(&self) -> u32 {
+        self.id.pid
+    }
+
+    pub(crate) fn bind(item: GraphicsCaptureItem) -> Result<Self, Error> {
         let id = Identity::read(&item)?;
         // SAFETY: request only wait access. OpenProcess returns a fresh,
         // non-inheritable kernel handle on success. Transfer it immediately

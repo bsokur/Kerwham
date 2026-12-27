@@ -91,6 +91,9 @@ impl Avc {
                 6 | 9..=12 => {}
                 _ => return Err(INVALID),
             }
+            if sample.len() + 4 + nal.len() > 4 * 1024 * 1024 {
+                return Err(INVALID);
+            }
             sample.extend_from_slice(&u32::try_from(nal.len()).map_err(|_| INVALID)?.to_be_bytes());
             sample.extend_from_slice(nal);
         }

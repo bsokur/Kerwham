@@ -447,7 +447,8 @@ impl Input {
 }
 
 pub(crate) struct Packet {
-    /// PTS equals DTS in signed 100 ns units relative to the first accepted frame.
+    /// PTS equals DTS in signed 100 ns units. The encoder returns relative
+    /// timestamps. Live replay adds the session origin before delivery.
     pub(crate) pts: i64,
     /// Annex B access unit, including the sequence header on first output.
     pub(crate) bytes: Vec<u8>,
@@ -593,6 +594,16 @@ impl Encoder {
 
     /// Transfer a completed NV12 frame with a relative PTS in 100 ns units.
     pub(crate) fn submit(&mut self, input: Input, pts: i64) -> Result<()> {
+        self.submit_frame(input, pts, false)
+    }
+
+    /// A validated static heartbeat needs an independent start even when
+    /// a pending save requests it before the next normal one-second refresh.
+    pub(crate) fn heartbeat(&mut self, input: Input, pts: i64) -> Result<()> {
+        self.submit_frame(input, pts, true)
+    }
+
+    fn submit_frame(&mut self, input: Input, pts: i64, heartbeat: bool) -> Result<()> {
         if self.state != State::Encoding
             || self.credits == 0
             || !Rc::ptr_eq(&input.pool, &self.pool)
@@ -600,7 +611,7 @@ impl Encoder {
         {
             return Err(Error::Invalid("Invalid input credit or stale sample"));
         }
-        let force = force_keyframe(self.last, pts)?;
+        let force = force_keyframe(self.last, pts)? || heartbeat;
         // SAFETY: The sample lease belongs to this MTA pool and remains live
         // through ProcessInput. The transform must retain its own reference
         // for asynchronous work. Each timestamp setter copies a scalar.

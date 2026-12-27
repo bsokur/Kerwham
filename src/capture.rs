@@ -73,7 +73,7 @@ pub(crate) fn device() -> Result<ID3D11Device, Error> {
     output.ok_or(Error::Device)
 }
 
-fn check(gate: &Gate) -> Result<(), Error> {
+pub(crate) fn check(gate: &Gate) -> Result<(), Error> {
     if stop::cancelled() {
         return Err(Error::Cancelled);
     }
@@ -85,6 +85,15 @@ fn check(gate: &Gate) -> Result<(), Error> {
 
 struct Frame(Direct3D11CaptureFrame, bool);
 impl Frame {
+    fn next(pool: &Direct3D11CaptureFramePool) -> Result<Option<Self>, Error> {
+        match pool.TryGetNextFrame() {
+            Ok(f) => Ok(Some(Self(f, false))),
+            // WinRT success with a null object means the pool is empty.
+            Err(e) if e.code() == HRESULT(0) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn close(mut self) -> Result<(), Error> {
         self.1 = true;
         Ok(self.0.Close()?)
@@ -111,6 +120,26 @@ fn surface(frame: &Frame, size: SizeInt32) -> Result<ID3D11Texture2D, Error> {
     Ok(unsafe { access.GetInterface()? })
 }
 
+/// Preserve the latest valid image for live replay, even if pacing or input
+/// pressure prevents encoding this particular update. No WinRT lease escapes.
+pub(crate) fn remember_next(
+    source: &Source,
+    pool: &Direct3D11CaptureFramePool,
+    gate: &Gate,
+    size: SizeInt32,
+    converter: &mut Converter,
+) -> Result<Option<i64>, Error> {
+    let Some(frame) = Frame::next(pool)? else {
+        return Ok(None);
+    };
+    source.check()?;
+    check(gate)?;
+    let timestamp = frame.0.SystemRelativeTime()?.Duration;
+    converter.remember(&surface(&frame, size)?)?;
+    frame.close()?;
+    Ok(Some(timestamp))
+}
+
 struct Pipeline<'a> {
     writer: &'a crate::writer::Input,
     converter: Converter,
@@ -123,17 +152,8 @@ struct Pipeline<'a> {
 }
 
 impl<'a> Pipeline<'a> {
-    fn new(
-        device: &ID3D11Device,
-        size: SizeInt32,
-        writer: &'a crate::writer::Input,
-    ) -> Result<Self, Error> {
-        let converter = Converter::new(device, size)?;
-        let dxgi = device.cast::<IDXGIDevice>()?;
-        // SAFETY: the same owned D3D11 device backs WGC, video processing and the manager.
-        let luid = unsafe { dxgi.GetAdapter()?.GetDesc()? }.AdapterLuid;
-        let encoder = Encoder::new(device, luid)?;
-        Ok(Self {
+    fn new(converter: Converter, encoder: Encoder, writer: &'a crate::writer::Input) -> Self {
+        Self {
             converter,
             writer,
             encoder,
@@ -142,7 +162,7 @@ impl<'a> Pipeline<'a> {
             bytes: 0,
             last_idr: None,
             max_gap: 0,
-        })
+        }
     }
     fn poll(&mut self) -> Result<(), Error> {
         while let Some(packet) = self.encoder.poll()? {
@@ -235,17 +255,12 @@ fn frames(
             credit_timeouts += u64::from(!credited);
             submitted_at = None;
         }
-        let frame = match pool.TryGetNextFrame() {
-            Ok(f) => Frame(f, false),
-            // WinRT success with a null object means the pool is empty.
-            Err(e) if e.code() == HRESULT(0) => {
-                if last.elapsed() > Duration::from_millis(100) {
-                    source.check()?;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
+        let Some(frame) = Frame::next(pool)? else {
+            if last.elapsed() > Duration::from_millis(100) {
+                source.check()?;
             }
-            Err(e) => return Err(e.into()),
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         };
         last = Instant::now();
         source.check()?;
@@ -304,11 +319,17 @@ fn frames(
     check(gate)
 }
 
+pub(crate) enum Mode {
+    VideoOnly,
+    Replay,
+}
+
 fn session(
     source: &Source,
     device: &IDirect3DDevice,
     size: SizeInt32,
-    pipeline: &mut Pipeline,
+    mode: Mode,
+    run: impl FnOnce(&Direct3D11CaptureFramePool, &Gate) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         device,
@@ -349,12 +370,18 @@ fn session(
                         }
                         Err(e) => return Err(e.into()),
                     }
-                    println!(
-                        "Kerwham recording one {} x {} SDR window. Video only. Press Ctrl+C to stop.",
-                        size.Width, size.Height
-                    );
+                    match mode {
+                        Mode::VideoOnly => println!(
+                            "Kerwham recording one {} x {} SDR window. Video only. Press Ctrl+C to stop.",
+                            size.Width, size.Height
+                        ),
+                        Mode::Replay => println!(
+                            "Kerwham replay active on one {} x {} SDR window. Press Ctrl+C to stop.",
+                            size.Width, size.Height
+                        ),
+                    }
                     session.StartCapture()?;
-                    frames(source, &pool, &gate, size, pipeline)
+                    run(&pool, &gate)
                 })();
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
@@ -369,7 +396,13 @@ fn session(
     result.and(closed.map_err(Error::from))
 }
 
-pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
+pub(crate) struct Capture {
+    device: ID3D11Device,
+    pub(crate) size: SizeInt32,
+}
+
+/// Open the same hardware and format for both window capture paths.
+pub(crate) fn setup(source: &Source) -> Result<(Capture, Converter, Encoder), Error> {
     let size = source.item().Size()?;
     if !(2..=1920).contains(&size.Width) || !(2..=1080).contains(&size.Height) {
         return Err(Error::Size);
@@ -385,13 +418,36 @@ pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(
     );
     let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
-    let mut pipeline = Pipeline::new(&device, size, writer)?;
-    // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
-    // on the MTA and closed after session and frame pool on every return path.
-    let wrapped =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
-    let result = session(source, &wrapped, size, &mut pipeline)
-        .and(wrapped.Close().map_err(Error::from))
+    let converter = Converter::new(&device, size)?;
+    // SAFETY: the same owned D3D11 device backs WGC, processing and the manager.
+    let luid = unsafe { dxgi.GetAdapter()?.GetDesc()? }.AdapterLuid;
+    let encoder = Encoder::new(&device, luid)?;
+    Ok((Capture { device, size }, converter, encoder))
+}
+
+impl Capture {
+    pub(crate) fn stream(
+        &self,
+        source: &Source,
+        mode: Mode,
+        run: impl FnOnce(&Direct3D11CaptureFramePool, &Gate) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let dxgi = self.device.cast::<IDXGIDevice>()?;
+        // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
+        // on the MTA and closed after session and frame pool on every return path.
+        let wrapped =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
+        session(source, &wrapped, self.size, mode, run).and(wrapped.Close().map_err(Error::from))
+    }
+}
+
+pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
+    let (capture, converter, encoder) = setup(source)?;
+    let mut pipeline = Pipeline::new(converter, encoder, writer);
+    let result = capture
+        .stream(source, Mode::VideoOnly, |pool, gate| {
+            frames(source, pool, gate, capture.size, &mut pipeline)
+        })
         .and_then(|()| pipeline.drain());
     result.and(pipeline.encoder.close().map_err(Error::from))
 }

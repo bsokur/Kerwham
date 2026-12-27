@@ -135,7 +135,6 @@ impl Mux {
     }
 
     /// Replay uses a movie timescale exact for both 100 ns ticks and 48 kHz audio.
-    #[cfg(test)]
     pub(crate) fn replay(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
         Self::open(file, avcc, audio, true)
     }
@@ -212,7 +211,6 @@ pub(crate) fn verify(file: File, expected_packets: u32, audio: &[Audio]) -> Resu
 
 /// Reopen and check a variable-duration replay. The caller retains the job
 /// until all synchronous demuxing, decoding and seeks have completed.
-#[cfg(test)]
 pub(crate) fn verify_replay(
     file: File,
     expected_packets: u32,

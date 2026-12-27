@@ -1,0 +1,138 @@
+//! Opt-in integration tests only. Launch one synthetic child and bind WGC
+//! exclusively to its verified window. No desktop or arbitrary HWND fallback.
+use crate::{Error, picker, stop};
+use std::{
+    env,
+    io::{self, Write},
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+use windows::{
+    Graphics::Capture::GraphicsCaptureItem,
+    Win32::{
+        Foundation::{HANDLE, HWND, WAIT_TIMEOUT},
+        System::{
+            Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+            WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
+        },
+        UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible},
+    },
+    core::{HSTRING, factory},
+};
+
+pub(crate) struct Window {
+    child: Child,
+    handle: HWND,
+}
+
+impl Window {
+    pub(crate) fn start(still: bool) -> Result<Self, Error> {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let title = format!(
+            "Kerwham-M2-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = env::var_os("KERWHAM_FFMPEG")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("Set the FFmpeg SDK root for the window test"))?;
+        let graph = if still {
+            // Keep the first frame up for the entire three-minute static test.
+            "color=c=0x185534:s=960x540:r=1/600[out0];anullsrc=r=48000:cl=stereo[out1]"
+        } else {
+            "testsrc2=s=960x540:r=60[out0];sine=f=997:r=48000[out1]"
+        };
+        let child = Command::new(root.join("bin").join("ffplay.exe"))
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .env("SDL_RENDER_DRIVER", "direct3d11")
+            .env("SDL_RENDER_VSYNC", "1")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-noborder",
+                "-window_title",
+                &title,
+                "-volume",
+                "2",
+                "-f",
+                "lavfi",
+                "-i",
+                graph,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut window = Self {
+            child,
+            handle: HWND::default(),
+        };
+        let title = HSTRING::from(title);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if stop::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if window.child.try_wait()?.is_some() {
+                break;
+            }
+            // SAFETY: borrowed null-terminated title for a synchronous lookup.
+            // The handle is only a candidate until the process check succeeds.
+            if let Ok(hwnd) = unsafe { FindWindowW(None, &title) } {
+                window.handle = hwnd;
+                if window.owns_window() {
+                    return Ok(window);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(picker::Error::SourceLost.into())
+    }
+
+    fn owns_window(&self) -> bool {
+        let mut pid = 0;
+        // SAFETY: borrowed HWND and an exclusive PID slot. The child owns its
+        // original process handle. The zero-time wait rejects PID recycling.
+        unsafe {
+            GetWindowThreadProcessId(self.handle, Some(&mut pid)) != 0
+                && pid == self.child.id()
+                && IsWindowVisible(self.handle).as_bool()
+                && WaitForSingleObject(HANDLE(self.child.as_raw_handle()), 0) == WAIT_TIMEOUT
+        }
+    }
+
+    pub(crate) fn source(&self) -> Result<picker::Source, Error> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        if !self.owns_window() {
+            return Err(picker::Error::SourceLost.into());
+        }
+        // SAFETY: only the child's verified borrowed HWND is supplied on this
+        // WinRT thread. The owned item is revalidated before any session starts.
+        let item = unsafe { interop.CreateForWindow(self.handle)? };
+        let source = picker::Source::bind(item)?;
+        if source.pid() != self.child.id() || !self.owns_window() {
+            return Err(picker::Error::SourceLost.into());
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+        }
+        self.child.wait()?;
+        Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if self.stop().is_err() {
+            let _ = writeln!(io::stderr(), "Kerwham test child cleanup failed");
+        }
+    }
+}

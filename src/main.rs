@@ -1,4 +1,4 @@
-//! Windows x64 video capture (M0) and offline multitrack proof (M0b).
+//! Windows x64 capture, multitrack diagnostics and live replay.
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
@@ -8,24 +8,23 @@ mod aac;
 mod allocations;
 mod avc;
 mod capture;
-#[cfg(test)]
 mod controls;
 mod encoder;
+#[cfg(test)]
+mod fixture_window;
 mod gpu;
 mod hardware;
-#[cfg(test)]
 mod identity;
-#[cfg(test)]
+mod live;
 mod live_audio;
+mod live_video;
 mod m0b;
 mod mux;
 mod output;
 mod picker;
-#[cfg(test)]
 mod replay_writer;
 mod stop;
 mod timing;
-#[cfg(test)]
 mod wasapi;
 mod writer;
 
@@ -38,11 +37,9 @@ use windows::{
 #[derive(Debug)]
 enum Error {
     Usage,
-    #[cfg(test)]
     Shortcut(u8, Native),
-    #[cfg(test)]
     Identity,
-    #[cfg(test)]
+    Replay(kerwham::Error),
     Input(wasapi::Error),
     Aac(aac::Error),
     NoAudio,
@@ -62,7 +59,11 @@ enum Error {
     Windows(Native),
     Io(std::io::Error),
 }
-#[cfg(test)]
+impl From<kerwham::Error> for Error {
+    fn from(e: kerwham::Error) -> Self {
+        Self::Replay(e)
+    }
+}
 impl From<wasapi::Error> for Error {
     fn from(e: wasapi::Error) -> Self {
         Self::Input(e)
@@ -104,10 +105,8 @@ impl From<std::io::Error> for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Windows(e) | Self::Move(e) => Some(e),
-            #[cfg(test)]
-            Self::Shortcut(_, e) => Some(e),
-            #[cfg(test)]
+            Self::Windows(e) | Self::Move(e) | Self::Shortcut(_, e) => Some(e),
+            Self::Replay(e) => Some(e),
             Self::Input(e) => Some(e),
             Self::Mux(e) => Some(e),
             Self::Aac(e) => Some(e),
@@ -121,14 +120,12 @@ impl std::error::Error for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(test)]
+            Self::Replay(e) => e.fmt(f),
             Self::Input(e) => e.fmt(f),
-            #[cfg(test)]
-            Self::Shortcut(key, _) => write!(f, "F{key} unavailable. Choose another shortcut"),
-            #[cfg(test)]
-            Self::Identity => f.write_str("Process identity, signature or audio tree unavailable"),
+            Self::Shortcut(key, _) => write!(f, "F{key} unavailable. Choose another shortcut with --video-key or --audio-key"),
+            Self::Identity => f.write_str("Process identity, signature or audio tree unavailable. Check the selected game and desktop Discord before retrying"),
             Self::Usage => f.write_str(
-                "Use no arguments for M0, --m0b for the offline suite or --m0b-audio for M4A only",
+                "Use no arguments for M0, --m0b, --m0b-audio or --m2 [--mic] [--discord] [--no-game] [--audio game|mic|discord] [--history 15..300] [--grace 0..60] [--video-key F1..F11] [--audio-key F1..F11]",
             ),
             Self::Aac(e) => e.fmt(f),
             Self::NoAudio => f.write_str("Missing, disabled or incomplete AAC source"),
@@ -178,7 +175,6 @@ impl Drop for Apartment {
     }
 }
 
-#[cfg(test)]
 fn qpc() -> Result<i64, Error> {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -199,9 +195,7 @@ fn qpc() -> Result<i64, Error> {
     unsafe {
         QueryPerformanceCounter(&mut count)?;
     }
-    Ok(kerwham::Time::from_counter(count, frequency)
-        .map_err(|_| Error::Clock)?
-        .0)
+    Ok(kerwham::Time::from_counter(count, frequency)?.0)
 }
 
 fn initialize() -> Result<Apartment, Error> {
@@ -235,6 +229,10 @@ fn dispatch() -> Result<&'static str, Error> {
         (Some(mode), None) if mode == "--m0b" || mode == "--m0b-audio" => {
             m0b::run(mode == "--m0b")?;
             Ok("Kerwham M0b fixtures verified. Check playback and markers separately.")
+        }
+        (Some(mode), first) if mode == "--m2" => {
+            live::start(first.into_iter().chain(args))?;
+            Ok("Kerwham replay stopped. History cleared.")
         }
         _ => Err(Error::Usage),
     }

@@ -48,6 +48,7 @@ pub(crate) struct Converter {
     input: (u32, u32),
     immediate: ID3D11DeviceContext,
     bgra: ID3D11Texture2D,
+    initialized: bool,
 }
 impl Converter {
     pub(crate) fn new(device: &ID3D11Device, size: SizeInt32) -> Result<Self, Error> {
@@ -143,6 +144,7 @@ impl Converter {
                 input,
                 immediate,
                 bgra,
+                initialized: false,
             })
         }
     }
@@ -154,16 +156,20 @@ impl Converter {
         dst: &ID3D11Texture2D,
         slice: u32,
     ) -> Result<(), Error> {
+        self.remember(src)?;
+        self.convert(dst, slice)
+    }
+
+    /// Copy the valid rectangle into the single session-owned BGRA target.
+    /// A new frame replaces the cache, including on a paced update.
+    pub(crate) fn remember(&mut self, src: &ID3D11Texture2D) -> Result<(), Error> {
+        self.initialized = false;
         let mut a = D3D11_TEXTURE2D_DESC::default();
-        let mut b = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: exclusive descriptors, borrowed live textures and owned
-        // processor. GetDevice returns owned COM references released here.
+        // SAFETY: exclusive descriptor and live source on the media MTA.
+        // GetDevice returns owned COM references released here.
         unsafe {
             src.GetDesc(&mut a);
-            dst.GetDesc(&mut b);
-            if src.GetDevice()? != self.processor.GetDevice()?
-                || dst.GetDevice()? != self.processor.GetDevice()?
-            {
+            if src.GetDevice()? != self.processor.GetDevice()? {
                 return Err(Error::Device);
             }
         }
@@ -171,7 +177,42 @@ impl Converter {
             || a.SampleDesc.Count != 1
             || a.Width < self.input.0
             || a.Height < self.input.1
-            || b.Format != DXGI_FORMAT_NV12
+        {
+            return Err(Error::Size);
+        }
+        let rect = D3D11_BOX {
+            right: self.input.0,
+            bottom: self.input.1,
+            back: 1,
+            ..Default::default()
+        };
+        // SAFETY: Both resources are on this device. The source and the
+        // checked region live through submission. This immediate context
+        // orders copies and blits, with no lease on the capture pool.
+        unsafe {
+            self.immediate
+                .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, src, 0, Some(&rect));
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// Convert the latest owned image into a newly leased NV12 slice.
+    /// A static heartbeat never borrows a previously submitted encoder input.
+    pub(crate) fn convert(&mut self, dst: &ID3D11Texture2D, slice: u32) -> Result<(), Error> {
+        if !self.initialized {
+            return Err(Error::Device);
+        }
+        let mut b = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the caller owns the output lease through the blit.
+        // The local descriptor and returned device references do not escape.
+        unsafe {
+            dst.GetDesc(&mut b);
+            if dst.GetDevice()? != self.processor.GetDevice()? {
+                return Err(Error::Device);
+            }
+        }
+        if b.Format != DXGI_FORMAT_NV12
             || b.Width != 1920
             || b.Height != 1080
             || b.MipLevels != 1
@@ -206,14 +247,6 @@ impl Converter {
         // texture owners live through the synchronous command submission. D3D
         // orders GPU use on this context. These out-slots own their references.
         unsafe {
-            let rect = D3D11_BOX {
-                right: self.input.0,
-                bottom: self.input.1,
-                back: 1,
-                ..Default::default()
-            };
-            self.immediate
-                .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, src, 0, Some(&rect));
             self.video.CreateVideoProcessorInputView(
                 &self.bgra,
                 &self.formats,
@@ -274,12 +307,10 @@ fn target(device: &ID3D11Device) -> Result<ID3D11Texture2D, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "requires a hardware D3D11 video processor"]
-    fn hardware_blit_uses_one_device() -> Result<(), Error> {
-        let device = crate::capture::device()?;
+
+    fn cached_fixture(device: &ID3D11Device) -> Result<Converter, Error> {
         let mut converter = Converter::new(
-            &device,
+            device,
             SizeInt32 {
                 Width: 640,
                 Height: 480,
@@ -307,7 +338,74 @@ mod tests {
         };
         // SAFETY: single initialized BGRA plane with matching dimensions and pitch.
         unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
-        converter.blit(&texture.ok_or(Error::Device)?, &target(&device)?, 0)
+        assert!(matches!(
+            converter.convert(&target(device)?, 0),
+            Err(Error::Device)
+        ));
+        converter.blit(&texture.ok_or(Error::Device)?, &target(device)?, 0)?;
+        Ok(converter)
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D11 video processor"]
+    fn hardware_blit_uses_one_device() -> Result<(), Error> {
+        let device = crate::capture::device()?;
+        let mut converter = cached_fixture(&device)?;
+        // The temporary shader-only source above has gone away. A heartbeat
+        // must still work with a different output allocation on this device.
+        converter.convert(&target(&device)?, 0)
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 processor and same-device hardware AVC"]
+    fn cached_image_yields_independent_heartbeats() -> Result<(), Error> {
+        use crate::{avc::Avc, encoder::Encoder, timing::SECOND};
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+        let device = crate::capture::device()?;
+        let mut converter = cached_fixture(&device)?;
+        let dxgi = device.cast::<IDXGIDevice>()?;
+        // SAFETY: the device and owned adapter references outlive the LUID query.
+        let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
+        let mut encoder = Encoder::new(&device, luid)?;
+        let result = (|| {
+            let mut avc = Avc::default();
+            let mut scratch = Vec::new();
+            let (mut sent, mut received) = (0, 0);
+            let start = Instant::now();
+            // Include an on-demand refresh before the first periodic one.
+            let pts = |i: i64| match i {
+                0 => 0,
+                1 => SECOND / 4,
+                _ => (i - 1) * SECOND,
+            };
+            while !encoder.drained() {
+                if start.elapsed() > Duration::from_secs(15) {
+                    return Err(Error::Clock);
+                }
+                while let Some(packet) = encoder.poll()? {
+                    assert_eq!(packet.pts, pts(received));
+                    assert!(avc.convert(&packet.bytes, &mut scratch)?);
+                    received += 1;
+                }
+                if sent < 182
+                    && let Some(input) = encoder.acquire()?
+                {
+                    converter.convert(input.texture(), input.subresource())?;
+                    encoder.heartbeat(input, pts(sent))?;
+                    sent += 1;
+                    if sent == 182 {
+                        encoder.begin_drain()?;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(received, 182);
+            assert!((1..=3).contains(&encoder.peak()));
+            Ok(())
+        })();
+        result.and(encoder.close().map_err(Error::from))
     }
 
     #[test]
