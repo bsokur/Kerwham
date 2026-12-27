@@ -6,20 +6,38 @@
 </p>
 
 <p align="center">
-  <a href="#m0-status">Status</a> ·
+  <a href="#status">Status</a> ·
   <a href="#build">Build</a> ·
   <a href="#record-a-test-clip">Record</a> ·
   <a href="#verification">Verify</a> ·
-  <a href="evidence/M0.md">Hardware report</a>
+  <a href="evidence/M0.md">Video report</a> ·
+  <a href="evidence/M0b.md">Audio report</a>
 </p>
 
-Kerwham's first milestone tests a single recording path. Pick a moving window, record 30 seconds of video, and get a local H.264 MP4. The console shows when capture is active. You can cancel with **Ctrl+C**.
+Kerwham is a Windows recording prototype. The console can record a moving SDR window for 30 seconds and save a verified, video-only H.264 MP4. A separate offline mode tests three independent AAC tracks with generated video and audio.
 
-This build is a diagnostic tool. Audio, instant replay, hotkeys and editing are [planned for later milestones](docs/15-delivery.md).
+## Status
 
-## M0 status
+**M0 and M0b passed on the tested Windows 11 system with a Radeon RX 6800M.** The current build is a diagnostic tool.
 
-**Passed on the tested Windows 11 system with a Radeon RX 6800M.** All three 30-second recordings decoded in full and passed seeks at 15 and 29 seconds. Every source frame number between the first and last appeared exactly once.
+| Run | What it does |
+| :--- | :--- |
+| [`kerwham.exe`](#record-a-test-clip) | Opens the Windows picker and records one selected window. The console shows when recording is active. Press **Ctrl+C** to cancel. |
+| [`kerwham.exe --m0b`](#test-multitrack-audio) | Generates eight MP4s covering every combination of Game, Microphone and Discord, plus five single-source M4As. |
+| `kerwham.exe --m0b-audio` | Generates only the M4As. No video device is needed. |
+
+**The audio sources are synthetic.** None of these modes records your microphone, game audio or Discord conversations. Live inputs, replay and the F8/F9 shortcuts are [planned for M2](docs/15-delivery.md).
+
+### M0b · Multitrack audio
+
+The [multitrack report](evidence/M0b.md) covers 25 streams across 13 files. FFmpeg and Windows Media Foundation both recovered the expected markers within the 50 ms limit. The largest measured timing error was 10 ms in the Windows reader. Each full audio-only sample contains 14.976 seconds of complete AAC packets from the final 15 seconds.
+
+> [!NOTE]
+> Ordinary players may play only one track. The MP4 marks the first enabled audio track as default. On this Windows build, the player initially selected the last one and displayed blank names. Use the [verification tools](#verification) to identify each track by its signal.
+
+### M0 · Window capture
+
+All three 30-second recordings decoded in full and passed seeks at 15 and 29 seconds. Every source frame number between the first and last appeared exactly once.
 
 | Measurement | Release | Allocation trace | Independent D3D11 source |
 | :--- | ---: | ---: | ---: |
@@ -81,7 +99,36 @@ if (Test-Path -LiteralPath $clip) { Get-Item -LiteralPath $clip }
 
 Kerwham requests 1080p at 60 fps and 10 Mb/s. It converts captured frames to limited-range Rec. 709 NV12 on the GPU, encodes H.264 and writes the MP4 through libavformat. It closes and verifies the temporary file before saving `Kerwham-M0.mp4`. An existing file is never replaced.
 
+## Test multitrack audio
+
+After building, use PowerShell 7 from the repository root. Allow about 310 MB for the full set on a fixed local drive. The test window picker stays closed. Use `--m0b-audio` in place of `--m0b` to run just the audio-only cases.
+
+```powershell
+$exe = (Resolve-Path .\target\release\kerwham.exe).Path
+$trial = New-Item -ItemType Directory -Path (Join-Path .\M0-output ([guid]::NewGuid()))
+Push-Location $trial.FullName
+try {
+    & $exe --m0b
+    if ($LASTEXITCODE) { throw 'M0b stopped. Check the console output.' }
+} finally {
+    Pop-Location
+}
+```
+
+Open `Kerwham-M0b-7.mp4` in the new directory to try switching tracks. It contains a moving tile, white flashes and short test tones. Start with low playback volume. The [report](evidence/M0b.md#output-matrix) maps every filename to its sources. Each completed file survives a later failure or cancellation.
+
 ## Verification
+
+### Multitrack suite
+
+Run these checks on the full set in the same shell. The first command fully decodes the files, compares packet hashes and measures sync and isolation. The second tests Windows playback with the player muted. The [independent Windows decoder check](evidence/M0b.md#reproduce-the-trial) also measures video and audio marker times.
+
+```powershell
+.\tools\Verify-M0b.ps1 -Directory $trial.FullName
+.\tools\Test-M0bPlayer.ps1 -Directory $trial.FullName
+```
+
+### Window capture
 
 Inspect the clip from the same PowerShell session. The first command checks the video stream, timestamps, keyframes, full decode and seeks at 15 and 29 seconds. The second reads the numbered strip on the test pattern. Check `MissingIds`, `Duplicates` and `UnmatchedTimeSteps` separately. For a source with its own timestamps, see the [D3D11 test procedure](evidence/M0.md#independent-presentation-check).
 
@@ -90,19 +137,21 @@ Inspect the clip from the same PowerShell session. The first command checks the 
 .\tools\M0-Motion.ps1 -Path $clip
 ```
 
+### Development checks
+
 Run the device-independent tests with the same SDK configuration.
 
 ```powershell
 cargo test --locked
 ```
 
-Run the two hardware tests separately on a compatible GPU.
+Run the Windows AAC encoder test and the two GPU tests separately on a compatible system.
 
 ```powershell
 cargo test --release --locked -- --ignored --test-threads=1
 ```
 
-See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the [M0 brief](FIRST-TASK.md) for acceptance criteria.
+See [Contributing](CONTRIBUTING.md) for development checks, [media contracts](CONTRACTS.md) for timing and ownership rules, and the [M0](FIRST-TASK.md) and [M0b](templates/multitrack-proof.md) acceptance criteria.
 
 ## License
 

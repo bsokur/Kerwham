@@ -37,7 +37,7 @@ The owner approved all seven product decisions and related recommendations. The 
 
 ## Verification still needed
 
-- Test the reference GPU path, multitrack muxing and native dependencies on a real Windows machine.
+- Repeat the [video](evidence/M0.md) and [multitrack](evidence/M0b.md) proofs on other Windows configurations. Check reader support for track labels, defaults and delayed starts before relying on those behaviors for live audio. Native redistribution review remains open.
 - Verify how well the OS signals distinguish a crash from a normal exit, process replacement or a window that merely closed. When evidence is inconclusive, discard history.
 - Confirm editor playback and output accuracy with actual track labels, gain controls, middle cuts and common players.
 - Check trademarks, domain availability, artwork rights and the distribution channel before releasing binaries.
