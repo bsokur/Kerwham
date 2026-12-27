@@ -331,12 +331,29 @@ fn session(
     mode: Mode,
     run: impl FnOnce(&Direct3D11CaptureFramePool, &Gate) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        3,
-        size,
-    )?;
+    // The projected static method retains the first agile factory for the
+    // process lifetime. Each capture instead releases its factory on this MTA
+    // before RoUninitialize, including sequential sessions in one test process.
+    let factory = windows::core::factory::<
+        Direct3D11CaptureFramePool,
+        windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2,
+    >()?;
+    // SAFETY: use the typed WGC factory ABI with live, borrowed interfaces
+    // and one exclusive output slot. After success from_abi checks for null
+    // and takes the returned pool reference, closed below before the factory.
+    let pool: Direct3D11CaptureFramePool = unsafe {
+        let mut raw = std::ptr::null_mut();
+        (factory.vtable().CreateFreeThreaded)(
+            factory.as_raw(),
+            device.as_raw(),
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            3,
+            size,
+            &mut raw,
+        )
+        .ok()?;
+        windows::core::Type::from_abi(raw)?
+    };
     let result = (|| {
         let session = pool.CreateCaptureSession(source.item())?;
         let gate = Arc::new(Gate::default());

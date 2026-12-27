@@ -223,6 +223,18 @@ fn frozen_media_saves_without_live_producers() -> Result<(), Error> {
 #[test]
 #[ignore = "minimizes an owned synthetic window during live capture"]
 fn minimized_window_is_a_privacy_stop() -> Result<(), Error> {
+    // The first MTA can unload GraphicsCapture.dll. The next session must
+    // not use a cached activation factory from the old apartment.
+    for _ in 0..2 {
+        thread::Builder::new()
+            .spawn(minimize_and_close)?
+            .join()
+            .map_err(|_| Error::PickerWorker)??;
+    }
+    Ok(())
+}
+
+fn minimize_and_close() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let child = Window::start(true)?;
     let source = child.source()?;
