@@ -161,6 +161,7 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
         assert!(Policy::new(s, g).is_err());
     }
     let p = Policy::new(300, 0)?;
+    assert_eq!(p.history_ticks(), 300 * SECOND);
     assert_eq!(p.grace_seconds(), 0);
     assert_eq!(
         Policy::default().estimate(10, 1, Limits::default())?,

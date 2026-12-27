@@ -7,6 +7,24 @@ fn options(args: &str) -> Result<Options, Error> {
 }
 
 #[test]
+fn long_history_estimate_uses_the_actual_audio_mask_and_pool() -> Result<(), Error> {
+    assert_eq!(options("")?.limited_history()?, None);
+    for (flags, bps) in [
+        ("--history 300 --no-game", 10_000_000),
+        ("--history 300", 10_128_000),
+        ("--history 300 --mic --discord", 10_384_000),
+    ] {
+        let opts = options(flags)?;
+        assert_eq!(
+            opts.limited_history()?,
+            Some(PAYLOAD as i64 * 8 * SECOND / bps)
+        );
+        assert_eq!(opts.policy.history_ticks(), 300 * SECOND);
+    }
+    Ok(())
+}
+
+#[test]
 fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
     let o = options("")?;
     assert_eq!(o.enabled, [true, false, false]);

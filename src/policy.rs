@@ -31,6 +31,11 @@ impl Policy {
             grace,
         })
     }
+    /// Requested replay duration in 100 ns ticks, before retention limits.
+    pub fn history_ticks(self) -> i64 {
+        self.history
+    }
+
     /// Maximum time frozen history can remain available, in seconds.
     pub fn grace_seconds(self) -> u8 {
         self.grace

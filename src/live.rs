@@ -84,6 +84,14 @@ impl Options {
         })
     }
 
+    fn limited_history(&self) -> Result<Option<i64>, Error> {
+        let tracks = self.enabled.into_iter().map(u8::from).sum();
+        let estimate = self
+            .policy
+            .estimate(10, tracks, Limits::new(PAYLOAD, 65_536)?)?;
+        Ok((estimate < self.policy.history_ticks()).then_some(estimate))
+    }
+
     fn audio_key(&self) -> Option<u8> {
         self.enabled[self.chosen as usize].then_some(self.audio_key)
     }
@@ -117,6 +125,13 @@ pub(crate) fn start(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     let options = Options::parse(args)?;
     let _mta = crate::initialize()?;
     println!("Kerwham M2. Capture off. Ctrl+C stops all inputs and discards history.");
+    if let Some(ticks) = options.limited_history()? {
+        println!(
+            "Requested {:.0} s. At the configured bit rate, memory holds about {:.1} s. Live status shows actual history.",
+            seconds(options.policy.history_ticks()),
+            seconds(ticks)
+        );
+    }
     if options.enabled[0] {
         println!("Game audio includes child processes and in-game voice.");
     }
@@ -570,6 +585,8 @@ mod crash_tests;
 mod endurance;
 #[cfg(test)]
 mod keyboard;
+#[cfg(test)]
+mod pressure;
 #[cfg(test)]
 mod privacy;
 #[cfg(test)]
