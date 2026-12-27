@@ -21,8 +21,13 @@ pub(super) const REOPEN: u32 = WM_APP + 2;
 const RESTORE: u32 = WM_APP + 3;
 const POPUP: u32 = WM_APP + 4;
 const CHECK_TRAY: u32 = WM_APP + 5;
+pub(super) const INSPECT: u32 = WM_APP + 6;
 thread_local! {
     static EXPLORER:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    // Modal shell loops can dispatch these messages without Form::next.
+    // Never allow a discovery hint to overtake a privacy stop.
+    static SUSPENDED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static INSPECTION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -49,6 +54,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 post(CHECK_TRAY, 0);
+            }
+            WM_POWERBROADCAST | WM_WTSSESSION_CHANGE if crate::controls::privacy(msg, wp.0) => {
+                let _ = SUSPENDED.try_with(|v| v.set(true));
+                post(WM_NULL, 0);
+                return LRESULT(1);
+            }
+            INSPECT => {
+                let _ = INSPECTION.try_with(|v| v.set(true));
             }
             WM_COMMAND => {
                 let id = wp.0 as u16;
@@ -78,6 +91,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 pub(super) enum Action {
+    Inspect,
+    Suspend,
     Command(u16),
     Menu,
     Show,
@@ -108,6 +123,8 @@ impl Drop for Form {
         // SAFETY: destroying the parent first also destroys child windows
         // and any timers, before class and fonts are released.
         unsafe {
+            let _ =
+                windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(self.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -135,6 +152,8 @@ impl Form {
                 return Err(Native::from_thread().into());
             }
             EXPLORER.set(restart);
+            INSPECTION.set(false);
+            SUSPENDED.set(false);
             let mut work = RECT::default();
             SystemParametersInfoW(
                 SPI_GETWORKAREA,
@@ -190,6 +209,8 @@ impl Form {
                 4,
             );
             form.controls()?;
+            use windows::Win32::System::RemoteDesktop::*;
+            WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)?;
             Ok(form)
         }
     }
@@ -209,6 +230,35 @@ impl Form {
         button(RECORDING, "Recording", 24, 164, 144, 36)?;
         button(STORAGE, "Storage", 178, 164, 144, 36)?;
         button(ADVANCED, "Advanced", 332, 164, 144, 36)?;
+        button(GAMES, "Games", 486, 164, 144, 36)?;
+        label(159, "Startup", 44, 185, 330, 26, 2)?;
+        button(SIGN_IN, "Start at sign-in", 44, 221, 332, 34)?;
+        button(AUTO, "Record approved games", 44, 265, 332, 34)?;
+        label(WATCH_STATUS, "", 44, 316, 332, 24, 1)?;
+        button(RESUME, "Resume automatic detection", 44, 367, 332, 36)?;
+        label(160, "Approved games", 432, 185, 330, 26, 2)?;
+        button(REMEMBER, "Remember this game", 432, 221, 332, 34)?;
+        button(REVIEW, "Review or revoke", 432, 265, 332, 34)?;
+        label(
+            161,
+            "Choose a game window first to remember it.",
+            432,
+            315,
+            332,
+            21,
+            1,
+        )?;
+        label(162, "Approvals are saved on this PC.", 432, 339, 332, 21, 1)?;
+        label(
+            163,
+            "Revoking stops capture and clears history.",
+            432,
+            366,
+            332,
+            21,
+            1,
+        )?;
+        label(164, "Both switches apply immediately.", 44, 340, 332, 20, 1)?;
         label(147, "Hardware H.264", 44, 185, 330, 26, 2)?;
         button(PRESET, "Preset", 44, 221, 332, 34)?;
         button(HEIGHT_CHOICE, "Size", 44, 265, 160, 34)?;
@@ -474,6 +524,13 @@ impl Form {
     pub(super) fn next(&self) -> Result<Action, Error> {
         let mut msg = MSG::default();
         loop {
+            if SUSPENDED.replace(false) {
+                INSPECTION.set(false);
+                return Ok(Action::Suspend);
+            }
+            if INSPECTION.replace(false) {
+                return Ok(Action::Inspect);
+            }
             // SAFETY: this thread owns the queue and its stack MSG. Dispatch
             // is deliberately outside the application state machine.
             unsafe {
@@ -488,6 +545,10 @@ impl Form {
                         COMMAND => return Ok(Action::Command(msg.wParam.0 as u16)),
                         RESTORE => return Ok(Action::Restore),
                         CHECK_TRAY => return Ok(Action::Hide),
+                        INSPECT => {
+                            INSPECTION.set(true);
+                            continue;
+                        }
                         POPUP => return Ok(Action::Menu),
                         WM_TIMER if msg.wParam.0 == 1 => return Ok(Action::Tick),
                         _ => {}

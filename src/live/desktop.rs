@@ -17,6 +17,7 @@ pub(crate) struct Status {
     pub(crate) frozen: bool,
     pub(crate) published: u64,
     pub(crate) fps: u32,
+    pub(crate) game: Option<Arc<crate::approvals::Game>>,
 }
 
 #[derive(Default)]
@@ -143,6 +144,7 @@ impl Bridge {
         let mut status = self.status();
         status.line = "Stopped".into();
         status.source.clear();
+        status.game = None;
         status.video = false;
         status.audio = false;
         self.queued.store(0, Ordering::Release);
@@ -174,6 +176,17 @@ fn pick(ui: &Bridge, controls: &Controls) -> Result<(picker::Source, ()), Error>
 }
 
 impl Recorder {
+    pub(crate) fn approved(
+        settings: Settings,
+        mic: Option<String>,
+        candidate: crate::approvals::Candidate,
+    ) -> Result<Self, Error> {
+        let games = settings.games.clone();
+        Self::launch(settings, mic, !cfg!(test), move |_, _| {
+            Ok((candidate.bind(&games)?, ()))
+        })
+    }
+
     pub(crate) fn start(settings: Settings, mic: Option<String>) -> Result<Self, Error> {
         Self::launch(settings, mic, true, pick)
     }
@@ -246,6 +259,8 @@ impl Recorder {
                         status.source = label;
                     }
                     let limit = settings.limit_bytes();
+                    let game = crate::approvals::Game::selected(&source).ok().map(Arc::new);
+                    bridge.status().game = game;
                     let mut session = Session::with_controls(&options, settings.folder, controls)?;
                     session.storage = limit;
                     session.desktop = Some(&bridge);

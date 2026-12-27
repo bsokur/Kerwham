@@ -110,10 +110,51 @@ fn pump_until(app: &mut App, condition: impl Fn(&App) -> bool) -> Result<(), Err
         }
         match app.form.next()? {
             Action::Tick => app.tick()?,
+            Action::Inspect => app.discover()?,
             Action::Command(id) => app.command(id)?,
             _ => return Err(Error::Cancelled),
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "automatic selection of a silent generated FFplay window in an isolated profile"]
+fn automatic_capture_revalidates_revokes_and_stays_paused() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let child = crate::fixture_window::Window::silent_motion()?;
+    let source = child.source()?;
+    app.fixture = Some((source.pid(), source.window_id()));
+    let game = crate::approvals::Game::selected(&source)?;
+    app.permissions(false, vec![game.clone()])?;
+    app.arm()?;
+    assert!(app.watch.is_none());
+    app.permissions(true, vec![game])?;
+    app.arm()?;
+    assert!(app.watch.is_some());
+    // SAFETY: dispatch into our own form as a nested shell dialog would.
+    unsafe {
+        SendMessageW(app.form.hwnd, window::INSPECT, None, None);
+        SendMessageW(app.form.hwnd, WM_POWERBROADCAST, Some(WPARAM(4)), None);
+    }
+    assert!(matches!(app.form.next()?, Action::Suspend));
+    app.suspend()?;
+    app.discover()?;
+    assert!(app.worker.is_none());
+    app.arm()?;
+    app.form.timer(true)?;
+    pump_until(&mut app, |a| a.status.video && a.status.audio)?;
+    assert!(app.automatic_session && app.watch.is_none());
+    app.revoke(0)?;
+    pump_until(&mut app, |a| a.worker.is_none())?;
+    assert!(app.watch.is_none() && app.status.game.is_none());
+    assert!(Settings::load(&app.file, root.clone())?.games.is_empty());
+    app.discover()?;
+    assert!(app.worker.is_none());
+    drop(app);
+    drop(child);
+    fs::remove_file(root.join("settings.v1"))?;
+    fs::remove_dir(root)?;
     Ok(())
 }
 

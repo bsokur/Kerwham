@@ -1,4 +1,5 @@
 //! Versioned local preferences. A source choice grants no recording permission.
+use crate::approvals::Game;
 use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
 use kerwham::{Limits, Policy, SECOND, Source};
@@ -23,6 +24,8 @@ pub(crate) struct Settings {
     pub(crate) chime: bool,
     pub(crate) quality: Quality,
     pub(crate) adaptive: bool,
+    pub(crate) automatic: bool,
+    pub(crate) games: Vec<Game>,
 }
 
 impl Settings {
@@ -39,10 +42,21 @@ impl Settings {
             chime: false,
             quality: Quality::default(),
             adaptive: false,
+            automatic: false,
+            games: Vec::new(),
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.games.len() > 8
+            || self
+                .games
+                .iter()
+                .enumerate()
+                .any(|(i, game)| self.games[..i].contains(game))
+        {
+            return Err(Error::Settings("Keep up to eight distinct game approvals."));
+        }
         if !self.quality.valid() {
             return Err(Error::Settings(
                 "Choose 720p or 1080p, 30 or 60 fps and 1–20 Mb/s.",
@@ -118,6 +132,14 @@ impl Settings {
             Quality::Custom { height, fps, mbps } => format!("{height},{fps},{mbps}"),
         };
         text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
+        text.push_str(&format!(
+            "automatic={}\ngames={}\n",
+            self.automatic,
+            self.games.len()
+        ));
+        for game in &self.games {
+            text.push_str(&format!("game={}\n", game.encode()));
+        }
         if text.len() > MAX_BYTES {
             return Err(INVALID);
         }
@@ -161,6 +183,8 @@ impl Settings {
             chime: false,
             quality: Quality::default(),
             adaptive: false,
+            automatic: false,
+            games: Vec::new(),
         };
         // Original v1 files ended at the folder. Never accept a partial group.
         if let Some(limit) = lines.next() {
@@ -206,6 +230,29 @@ impl Settings {
                 .ok_or(INVALID)?
                 .parse()
                 .map_err(|_| INVALID)?;
+        }
+        if let Some(auto) = lines.next() {
+            settings.automatic = auto
+                .strip_prefix("automatic=")
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+            let count: usize = lines
+                .next()
+                .and_then(|s| s.strip_prefix("games="))
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+            if count > 8 {
+                return Err(INVALID);
+            }
+            for _ in 0..count {
+                let encoded = lines
+                    .next()
+                    .and_then(|s| s.strip_prefix("game="))
+                    .ok_or(INVALID)?;
+                settings.games.push(Game::decode(encoded)?);
+            }
         }
         if lines.next().is_some() {
             return Err(INVALID);
@@ -289,6 +336,9 @@ mod tests {
             mbps: 11,
         };
         s.adaptive = true;
+        s.automatic = true;
+        s.games
+            .push(Game::decode(r"12|64|72|Play|X:\Games\KerwhamFixture.exe")?);
         s.limit_gib = 42;
         assert_eq!(s.limit_bytes(), Some(42 * crate::storage::GIB));
         s.history = 15;
@@ -332,6 +382,10 @@ mod tests {
         for bytes in [
             valid.replace("Kerwham/1", "Kerwham/2").into_bytes(),
             valid.replace("history=120", "history=301").into_bytes(),
+            valid.replace("games=0", "games=1").into_bytes(),
+            valid
+                .replace("automatic=false", "automatic=yes")
+                .into_bytes(),
             valid.replace("limit=0", "limit=1000").into_bytes(),
             valid.replace("chime=false\n", "").into_bytes(),
             valid

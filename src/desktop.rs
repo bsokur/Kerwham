@@ -1,6 +1,7 @@
-//! M3 desktop. The STA owns the shell and native controls. One manually
-//! selected recording at a time runs on a joined MTA, with no UI references.
+//! M3 desktop. The STA owns the shell and native controls. One authorized
+//! selection at a time runs on a joined MTA, with no UI references.
 mod folders;
+mod games;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -61,6 +62,13 @@ const QUIT: u16 = 116;
 const RECORDING: u16 = 120;
 const STORAGE: u16 = 121;
 const ADVANCED: u16 = 122;
+const GAMES: u16 = 123;
+const SIGN_IN: u16 = 153;
+const AUTO: u16 = 154;
+const REMEMBER: u16 = 155;
+const REVIEW: u16 = 156;
+const RESUME: u16 = 157;
+const WATCH_STATUS: u16 = 158;
 const PRESET: u16 = 141;
 const HEIGHT_CHOICE: u16 = 142;
 const FPS: u16 = 143;
@@ -72,6 +80,23 @@ const CHIME: u16 = 131;
 const RESCAN: u16 = 132;
 const USAGE: u16 = 133;
 const PAGES: &[(u16, &[u16])] = &[
+    (
+        GAMES,
+        &[
+            SIGN_IN,
+            AUTO,
+            REMEMBER,
+            REVIEW,
+            RESUME,
+            WATCH_STATUS,
+            159,
+            160,
+            161,
+            162,
+            163,
+            164,
+        ],
+    ),
     (
         ADVANCED,
         &[
@@ -166,7 +191,7 @@ fn instance() -> Result<Option<OwnedHandle>, Error> {
     ))
 }
 
-fn run() -> Result<(), Error> {
+fn run(sign_in: bool) -> Result<(), Error> {
     let Some(_instance) = instance()? else {
         return Ok(());
     };
@@ -176,10 +201,10 @@ fn run() -> Result<(), Error> {
     }
     let _sta = Sta;
     let (file, default) = folders::paths()?;
-    App::create(file, default)?.run()
+    App::create(file, default)?.run(sign_in)
 }
 
-pub(super) fn launch() -> ExitCode {
+pub(super) fn launch(sign_in: bool) -> ExitCode {
     // SAFETY: desktop mode runs without a console. Detach only this process,
     // leaving the caller's terminal intact and its Ctrl+C handler independent
     // of the GUI worker's cancellation and writer drain.
@@ -188,7 +213,7 @@ pub(super) fn launch() -> ExitCode {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let _ = FreeConsole();
     }
-    match run() {
+    match run(sign_in) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // SAFETY: message text is borrowed synchronously, no user data.
@@ -222,6 +247,11 @@ fn on(value: bool) -> &'static str {
 }
 
 struct App {
+    #[cfg(test)]
+    fixture: Option<(u32, usize)>,
+    watch: Option<crate::approvals::Watch>,
+    saved: Settings,
+    automatic_session: bool,
     page: u16,
     scan: Option<std::thread::JoinHandle<(PathBuf, Result<u64, Error>)>>,
     worker: Option<Recorder>,
@@ -272,6 +302,11 @@ impl App {
         let form = Form::new()?;
         let tray = tray::Tray::new(form.hwnd, "Kerwham · Capture off")?;
         let mut app = Self {
+            #[cfg(test)]
+            fixture: None,
+            watch: None,
+            saved: draft.clone(),
+            automatic_session: false,
             page: RECORDING,
             scan: None,
             form,
@@ -302,6 +337,9 @@ impl App {
         app.form.text(NOTICE, &notice)?;
         app.preferences()?;
         app.sync()?;
+        if let Err(error) = app.arm() {
+            app.form.text(NOTICE, &error.to_string())?;
+        }
         Ok(app)
     }
 
@@ -467,6 +505,18 @@ impl App {
         let Some(w) = &self.worker else { return Ok(()) };
         let done = w.finished();
         let current = w.status();
+        if current.game != self.status.game || current.frozen != self.status.frozen {
+            self.form.enable(
+                REMEMBER,
+                !self.automatic_session && !current.frozen && current.game.is_some(),
+            )?;
+        }
+        if current.fps > 0 && self.status.fps == 0 && self.automatic_session {
+            self.tray.notice(&format!(
+                "Recording approved game · {}",
+                enabled_names(&self.draft)
+            ));
+        }
         if current.published > self.status.published && self.draft.chime {
             // SAFETY: play the user's asynchronous system notification. No
             // borrowed samples, input device, file path or volume changes.
@@ -493,8 +543,10 @@ impl App {
         }
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
+            self.automatic_session = false;
             self.form.timer(self.scan.is_some())?;
             self.sync()?;
+            self.games_status()?;
             result?;
             let message = if current.notice.is_empty() {
                 String::from("Capture off. Replay history cleared.")
@@ -547,7 +599,11 @@ impl App {
         self.status = current;
         Ok(())
     }
-    fn start_or_stop(&mut self) -> Result<(), Error> {
+    fn start_or_stop(
+        &mut self,
+        candidate: Option<crate::approvals::Candidate>,
+    ) -> Result<(), Error> {
+        self.watch = None;
         if let Some(worker) = &self.worker {
             worker.stop();
             self.form.text(
@@ -555,11 +611,17 @@ impl App {
                 "Stopping capture. An already sealed save can finish.",
             )?;
         } else {
+            self.games_status()?;
             self.read_numbers()?;
             self.draft.validate()?;
             let mic = self.mic.as_ref().map(|(id, _)| id.clone());
             self.form.timer(true)?;
-            match Recorder::start(self.draft.clone(), mic) {
+            self.automatic_session = candidate.is_some();
+            let started = match candidate {
+                Some(game) => Recorder::approved(self.draft.clone(), mic, game),
+                None => Recorder::start(self.draft.clone(), mic),
+            };
+            match started {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
                     self.form.timer(self.scan.is_some())?;
@@ -568,10 +630,15 @@ impl App {
             }
             self.form.text(
                 NOTICE,
-                "Choose one SDR window. If prompted, click the picker window first.",
+                if self.automatic_session {
+                    "Checking the approved window and audio sources…"
+                } else {
+                    "Choose one SDR window. If prompted, click the picker window first."
+                },
             )?;
             self.sync()?;
         }
+        self.games_status()?;
         self.tick()
     }
 
@@ -619,7 +686,8 @@ impl App {
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
         match id {
-            START => self.start_or_stop(),
+            START => self.start_or_stop(None),
+            SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME => self.game_control(id),
             VIDEO | AUDIO => {
                 if !self
                     .worker
@@ -641,6 +709,9 @@ impl App {
                 if page == STORAGE {
                     self.scan()?;
                 }
+                if page == GAMES {
+                    self.games_status()?;
+                }
                 Ok(())
             }
             SETTINGS => {
@@ -659,6 +730,7 @@ impl App {
             APPLY => {
                 self.read_numbers()?;
                 self.draft.save(&self.file)?;
+                self.saved = self.draft.clone();
                 self.form.text(
                     NOTICE,
                     "Settings saved locally. Microphone and Discord reset on exit.",
@@ -830,8 +902,10 @@ impl App {
         }
     }
 
-    fn run(mut self) -> Result<(), Error> {
-        self.form.show();
+    fn run(mut self, sign_in: bool) -> Result<(), Error> {
+        if !sign_in || !self.tray.available() {
+            self.form.show();
+        }
         loop {
             let action = self.form.next()?;
             let result = match action {
@@ -846,6 +920,8 @@ impl App {
                     }
                 }
                 _ if self.quitting => Ok(()),
+                Action::Inspect => self.discover(),
+                Action::Suspend => self.suspend(),
                 Action::Command(id) => self.command(id),
                 Action::Menu => self.menu(),
                 Action::Show => {

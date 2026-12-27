@@ -22,7 +22,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. Recording starts only after you choose a window.
+**M3 is in progress.** The [focused tray and settings tests](evidence/M3.md) passed on Windows 11. Kerwham opens a native Windows settings window and runs in the notification area. A fresh profile starts idle.
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 
@@ -127,6 +127,10 @@ Start-Process .\target\release\kerwham.exe
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
+
+On **Games**, **Start at Windows sign-in** launches this copy in the tray for your Windows account. **Record approved games** independently enables automatic selection. Both switches default to off and apply immediately. To approve a game, select it manually and choose **Remember this game** while recording. The local list holds up to eight executable identities and window classes. Only approve dedicated games. A browser or shared launcher can show private content.
+
+Automatic recording needs one verified, visible match. If there are multiple matches or the game has changed, select a window manually. Use **Review or revoke** to inspect approvals. Revoking stops recording and clears history. Use **Resume automatic detection** after pausing, locking or ending a session. Kerwham never switches a live capture to another game.
 
 **Auto 60 → 30 fps** is off by default. When enabled, capacity skips above 5% in each of two consecutive five-second intervals restart recording at 30 fps. This clears live replay history and preserves the source, audio choices, size and bitrate. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
 

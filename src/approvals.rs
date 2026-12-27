@@ -1,0 +1,456 @@
+//! Automatic selection grants access to a specific local executable and
+//! top-level window class. A name match only narrows the search. A process
+//! handle and its executable stay pinned across the handoff to the recorder.
+mod startup;
+mod watch;
+pub(crate) use startup::{set_sign_in, sign_in};
+pub(crate) use watch::{Watch, unlocked};
+
+use crate::{Error, identity::Process, output, picker};
+use std::{
+    fs::{File, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Component, Path, Prefix},
+};
+use windows::{
+    Graphics::Capture::GraphicsCaptureItem,
+    Win32::{
+        Foundation::{ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Storage::FileSystem::*,
+        System::{Diagnostics::ToolHelp::*, WinRT::Graphics::Capture::IGraphicsCaptureItemInterop},
+        UI::WindowsAndMessaging::*,
+    },
+    core::{BOOL, HRESULT, Owned, factory},
+};
+
+const UNCERTAIN: Error =
+    Error::Settings("Cannot identify one approved game. Choose a window manually.");
+const INVALID: Error = Error::Settings("Invalid game approval. Review approved games.");
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Game {
+    image: String,
+    class: String,
+    volume: u64,
+    file: u128,
+    changed: u64,
+}
+
+impl std::fmt::Debug for Game {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Game(<private>)")
+    }
+}
+
+impl Game {
+    /// The user approved this exact item through the system picker. Check
+    /// both sides of the independent executable and class lookup.
+    pub(crate) fn selected(source: &picker::Source) -> Result<Self, Error> {
+        source.check()?;
+        let window = Window::read(hwnd(source.window_id()))?.ok_or(UNCERTAIN)?;
+        if window.pid != source.pid() {
+            return Err(UNCERTAIN);
+        }
+        let process = Process::open(window.pid)?;
+        let (game, _file) = Self::inspect(window, &process)?;
+        source.check()?;
+        Ok(game)
+    }
+
+    fn inspect(window: Window, process: &Process) -> Result<(Self, File), Error> {
+        let path = process.image()?;
+        let image = path.to_str().ok_or(UNCERTAIN)?.to_owned();
+        let class = window.class()?;
+        if !valid_strings(&image, &class) {
+            return Err(UNCERTAIN);
+        }
+        output::local(path.parent().ok_or(UNCERTAIN)?)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)?;
+        let mut id = FILE_ID_INFO::default();
+        let mut info = FILE_BASIC_INFO::default();
+        let mut link = BY_HANDLE_FILE_INFORMATION::default();
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: this method owns the read-only file, denies writes and
+        // replacement, and provides the matching exclusive slots and sizes.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )?;
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )?;
+            GetFileInformationByHandle(handle, &mut link)?;
+        }
+        let game = Game {
+            image,
+            class,
+            volume: id.VolumeSerialNumber,
+            file: u128::from_le_bytes(id.FileId.Identifier),
+            changed: u64::try_from(info.ChangeTime).map_err(|_| UNCERTAIN)?,
+        };
+        if link.nNumberOfLinks != 1
+            || info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
+                != 0
+            || game.file == 0
+            || game.changed == 0
+            || game.changed > process.created()
+            || Window::read(hwnd(window.id))? != Some(window)
+            || process.pid() != window.pid
+            || process.exited()?
+        {
+            return Err(UNCERTAIN);
+        }
+        Ok((game, file))
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        &self.image
+    }
+
+    pub(crate) fn description(&self) -> String {
+        format!("{} · {} · {}", self.class, self.changed, self.label())
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.volume, self.file, self.changed, self.class, self.image
+        )
+    }
+
+    pub(crate) fn decode(value: &str) -> Result<Self, Error> {
+        let mut fields = value.split('|');
+        let mut next = || fields.next().ok_or(INVALID);
+        let game = Self {
+            volume: next()?.parse().map_err(|_| INVALID)?,
+            file: next()?.parse().map_err(|_| INVALID)?,
+            changed: next()?.parse().map_err(|_| INVALID)?,
+            class: next()?.into(),
+            image: next()?.into(),
+        };
+        if game.file == 0
+            || game.changed == 0
+            || !valid_strings(&game.image, &game.class)
+            || fields.next().is_some()
+        {
+            return Err(INVALID);
+        }
+        Ok(game)
+    }
+}
+
+fn valid_strings(image: &str, class: &str) -> bool {
+    let path = Path::new(image);
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    matches!(prefix.kind(), Prefix::Disk(_))
+        && path.is_absolute()
+        && image.len() <= 3072
+        && !class.is_empty()
+        && class.encode_utf16().count() < 256
+        && !class.contains('|')
+        && !image.contains(['|', '*', '?', '<', '>', '"'])
+        && !class.chars().chain(image.chars()).any(char::is_control)
+        && image.get(2..).is_some_and(|suffix| !suffix.contains(':'))
+        && !path.components().any(|c| c == Component::ParentDir)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !matches!(
+            class,
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "ApplicationFrameWindow"
+        )
+}
+
+fn hwnd(id: usize) -> HWND {
+    HWND(std::ptr::without_provenance_mut(id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Window {
+    id: usize,
+    pid: u32,
+    thread: u32,
+}
+
+impl Window {
+    fn read(handle: HWND) -> Result<Option<Self>, Error> {
+        let mut pid = 0;
+        let mut cloaked = 0u32;
+        // SAFETY: query only scalar properties of a system-validated HWND.
+        // No foreign window text or user input is read. The writable slots
+        // are local to the calls and the handle is never dereferenced here.
+        unsafe {
+            let thread = GetWindowThreadProcessId(handle, Some(&mut pid));
+            if thread == 0
+                || pid == 0
+                || pid == std::process::id()
+                || handle == GetShellWindow()
+                || handle == GetDesktopWindow()
+                || GetAncestor(handle, GA_ROOTOWNER) != handle
+                || !IsWindowVisible(handle).as_bool()
+                || IsIconic(handle).as_bool()
+                || (GetWindowLongW(handle, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0
+            {
+                return Ok(None);
+            }
+            DwmGetWindowAttribute(handle, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4)?;
+            Ok((cloaked == 0).then_some(Self {
+                id: handle.0.addr(),
+                pid,
+                thread,
+            }))
+        }
+    }
+
+    fn class(self) -> Result<String, Error> {
+        let mut name = [0u16; 257];
+        // SAFETY: fixed writable UTF-16 array. Only the returned prefix is
+        // decoded. The window remains borrowed and is validated again later.
+        let n = unsafe { GetClassNameW(hwnd(self.id), &mut name) };
+        String::from_utf16(name.get(..n as usize).ok_or(UNCERTAIN)?).map_err(|_| UNCERTAIN)
+    }
+}
+
+/// Single-use handoff. No raw process or window pointer is shared.
+pub(crate) struct Candidate {
+    game: Game,
+    process: Process,
+    window: Window,
+    _file: File,
+}
+
+impl Candidate {
+    #[cfg(test)]
+    pub(crate) fn fixture(&self) -> (u32, usize) {
+        (self.window.pid, self.window.id)
+    }
+
+    /// Re-enumerate on the receiving MTA and require the exact same match.
+    pub(crate) fn bind(self, approved: &[Game]) -> Result<picker::Source, Error> {
+        let current = find(approved)?.ok_or(UNCERTAIN)?;
+        if self.window != current.window
+            || self.game != current.game
+            || !self
+                .process
+                .matches_instance(current.process.pid(), current.process.created())?
+        {
+            return Err(UNCERTAIN);
+        }
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        // SAFETY: the pinned process still owns this eligible window.
+        // Revalidate the newly owned WGC item before starting any capture.
+        let item = unsafe { interop.CreateForWindow(hwnd(self.window.id))? };
+        let source = picker::Source::bind(item)?;
+        if source.window_id() != self.window.id
+            || source.pid() != self.window.pid
+            || Game::selected(&source)? != self.game
+            || self.process.exited()?
+            || !unlocked()
+        {
+            return Err(UNCERTAIN);
+        }
+        Ok(source)
+    }
+}
+
+// Narrow by executable name before opening process handles. Never infer
+// permission from the snapshot. A same-named inaccessible app fails closed.
+fn candidates(approved: &[Game]) -> Result<Vec<u32>, Error> {
+    let mut item = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: successful snapshot ownership transfers once to CloseHandle.
+    // The initialized PROCESSENTRY32W is writable until enumeration ends.
+    let snapshot = unsafe { Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?) };
+    // SAFETY: snapshot and exclusive sized output outlive this call.
+    unsafe {
+        Process32FirstW(*snapshot, &mut item)?;
+    }
+    let mut pids = Vec::new();
+    for _ in 0..32768 {
+        let end = item
+            .szExeFile
+            .iter()
+            .position(|&v| v == 0)
+            .ok_or(UNCERTAIN)?;
+        let name = String::from_utf16_lossy(&item.szExeFile[..end]);
+        if approved.iter().any(|game| {
+            Path::new(&game.image)
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+        }) {
+            if pids.len() >= 128 {
+                return Err(UNCERTAIN);
+            }
+            pids.push(item.th32ProcessID);
+        }
+        // SAFETY: same snapshot and exclusive output as first read.
+        if let Err(e) = unsafe { Process32NextW(*snapshot, &mut item) } {
+            if e.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                return Ok(pids);
+            }
+            return Err(e.into());
+        }
+    }
+    Err(UNCERTAIN)
+}
+
+struct Windows {
+    ids: Vec<HWND>,
+    pids: Vec<u32>,
+}
+
+unsafe extern "system" fn collect(handle: HWND, context: LPARAM) -> BOOL {
+    let valid = std::panic::catch_unwind(|| {
+        let mut pid = 0;
+        // SAFETY: USER32 validates the borrowed HWND. EnumWindows lends one
+        // live Windows for synchronous callbacks on this thread. No call
+        // back to Windows while holding its exclusive reference.
+        unsafe {
+            GetWindowThreadProcessId(handle, Some(&mut pid));
+            let windows = &mut *(context.0 as *mut Windows);
+            if windows.pids.contains(&pid) {
+                if windows.ids.len() >= 512 {
+                    return false;
+                }
+                windows.ids.push(handle);
+            }
+        }
+        true
+    });
+    BOOL::from(valid.unwrap_or(false))
+}
+
+pub(crate) fn find(approved: &[Game]) -> Result<Option<Candidate>, Error> {
+    if approved.is_empty() {
+        return Ok(None);
+    }
+    if approved.len() > 8 || !unlocked() {
+        return Err(UNCERTAIN);
+    }
+    let mut windows = Windows {
+        ids: Vec::new(),
+        pids: candidates(approved)?,
+    };
+    if windows.pids.is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: the context is an exclusive stack local until synchronous
+    // enumeration returns. Callback rejection also rejects the entire scan.
+    unsafe {
+        EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)).map_err(|_| UNCERTAIN)?;
+    }
+    let mut found = None;
+    for handle in windows.ids {
+        let Some(window) = Window::read(handle)? else {
+            continue;
+        };
+        let process = Process::open(window.pid)?;
+        let (game, file) = Game::inspect(window, &process)?;
+        if !approved.contains(&game) || found.is_some() {
+            return Err(UNCERTAIN);
+        }
+        found = Some(Candidate {
+            window,
+            game,
+            process,
+            _file: file,
+        });
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_pid_with_a_different_creation_time_is_a_different_instance() -> Result<(), Error> {
+        let process = Process::open(std::process::id())?;
+        assert!(process.matches_instance(process.pid(), process.created())?);
+        assert!(!process.matches_instance(process.pid(), process.created() ^ 1)?);
+        assert!(!process.matches_instance(process.pid() ^ 1, process.created())?);
+        Ok(())
+    }
+
+    #[test]
+    fn approval_is_bounded_and_has_no_implicit_wildcards() -> Result<(), Error> {
+        let encoded = r"21|67|13|GameClass|X:\Games\オフライン.exe";
+        let game = Game::decode(encoded)?;
+        assert_eq!(game.encode(), encoded);
+        assert_eq!(game.label(), r"X:\Games\オフライン.exe");
+        assert!(!format!("{game:?}").contains("Games"));
+        for invalid in [
+            "game.exe",
+            r"21|67|13|GameClass|\\network\share\game.exe",
+            r"21|67|13|GameClass|X:\Games\..\game.exe",
+            r"21|67|13|GameClass|X:\game.exe:other.exe",
+            r"21|67|13|GameClass|X:\*.exe",
+            r"21|67|13|GameClass|X:\game.exe|",
+            r"21|0|13|GameClass|X:\game.exe",
+            r"21|67|0|GameClass|X:\game.exe",
+            r"21|67|13|Progman|X:\game.exe",
+            r"21|67|13||X:\game.exe",
+            "21|67|13|GameClass|X:\\broken\nname.exe",
+        ] {
+            assert!(Game::decode(invalid).is_err());
+        }
+        for altered in [
+            encoded.replace("21|", "22|"),
+            encoded.replace("|67|", "|68|"),
+            encoded.replace("|13|", "|14|"),
+            encoded.replace("GameClass", "OtherClass"),
+            encoded.replace("オフライン", "renamed"),
+        ] {
+            assert_ne!(Game::decode(&altered)?, game);
+        }
+        assert!(find(&[])?.is_none());
+        assert!(find(&vec![game; 9]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked desktop and two generated FFplay windows. No recording"]
+    fn only_one_revalidated_game_can_bind() -> Result<(), Error> {
+        use crate::fixture_window::Window;
+        let _mta = crate::initialize()?;
+        assert!(unlocked());
+        let mut first = Window::silent_motion()?;
+        let source = first.source()?;
+        let approved = [Game::selected(&source)?];
+        let candidate = || find(&approved)?.ok_or(UNCERTAIN);
+        let verified = candidate()?.bind(&approved)?;
+        assert_eq!(verified.pid(), source.pid());
+        assert_eq!(verified.window_id(), source.window_id());
+        drop(verified);
+        let revoked = candidate()?;
+        assert!(revoked.bind(&[]).is_err());
+        let mut replaced = approved.clone();
+        replaced[0].file ^= 1;
+        assert!(find(&replaced).is_err());
+        let mut reused = candidate()?;
+        reused.window.thread ^= 1;
+        assert!(reused.bind(&approved).is_err());
+        let stale = candidate()?;
+        let second = Window::silent_motion()?;
+        assert!(find(&approved).is_err());
+        first.stop()?;
+        assert!(stale.bind(&approved).is_err());
+        assert_eq!(candidate()?.bind(&approved)?.pid(), second.source()?.pid());
+        Ok(())
+    }
+}

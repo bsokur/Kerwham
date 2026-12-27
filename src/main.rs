@@ -6,6 +6,7 @@ compile_error!("Kerwham M0 requires x86_64-pc-windows-msvc");
 mod aac;
 #[cfg(feature = "allocation-trace")]
 mod allocations;
+mod approvals;
 mod avc;
 mod capture;
 mod controls;
@@ -252,11 +253,12 @@ fn dispatch() -> Result<&'static str, Error> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args
-        .next()
-        .is_none_or(|arg| arg == "--m3" && args.next().is_none())
-    {
-        return desktop::launch();
+    match (args.next(), args.next()) {
+        (None, None) => return desktop::launch(false),
+        (Some(arg), None) if arg == "--m3" || arg == "--sign-in" => {
+            return desktop::launch(arg == "--sign-in");
+        }
+        _ => {}
     }
     let outcome = dispatch();
     #[cfg(feature = "allocation-trace")]

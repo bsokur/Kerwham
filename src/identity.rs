@@ -96,7 +96,15 @@ impl Process {
         }
     }
 
-    fn image(&self) -> Result<PathBuf, Error> {
+    pub(crate) fn created(&self) -> u64 {
+        self.created
+    }
+
+    pub(crate) fn matches_instance(&self, pid: u32, created: u64) -> Result<bool, Error> {
+        Ok(self.pid == pid && self.created == created && !self.exited()?)
+    }
+
+    pub(crate) fn image(&self) -> Result<PathBuf, Error> {
         let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
         // SAFETY: The live process handle has limited query rights. The

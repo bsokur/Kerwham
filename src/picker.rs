@@ -186,6 +186,10 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    pub(crate) fn window_id(&self) -> usize {
+        self.id.window
+    }
+
     pub(crate) fn pid(&self) -> u32 {
         self.id.pid
     }

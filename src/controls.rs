@@ -14,7 +14,7 @@ const CLASS: windows::core::PCWSTR = w!("KerwhamReplayNotifications");
 static STOP: AtomicBool = AtomicBool::new(false);
 const SUSPEND: usize = 4; // PBT_APMSUSPEND
 
-fn privacy(message: u32, parameter: usize) -> bool {
+pub(crate) fn privacy(message: u32, parameter: usize) -> bool {
     match message {
         WM_WTSSESSION_CHANGE => matches!(
             parameter as u32,
