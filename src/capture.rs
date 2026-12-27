@@ -208,6 +208,8 @@ fn frames(
     let mut received = 0_u64;
     let mut paced = 0_u64;
     let mut pressure = 0_u64;
+    let mut first_submission: Option<Instant> = None;
+    let mut startup_wait = Duration::ZERO;
     let mut last = Instant::now();
     let start = last;
     #[cfg(feature = "allocation-trace")]
@@ -218,6 +220,19 @@ fn frames(
             return Err(Error::Clock);
         }
         pipeline.poll()?;
+        // The first ProcessInput can finish just before the second WGC frame.
+        // Give the async MFT one frame period to return credit. Keep pumping
+        // events and checking cancellation, with no frame or lease checked out.
+        if let Some(sent) = first_submission {
+            startup_wait = sent.elapsed();
+            if let Some(delay) =
+                crate::timing::startup_backoff(startup_wait, pipeline.encoder.has_input_credit())
+            {
+                std::thread::sleep(delay);
+                continue;
+            }
+            first_submission = None;
+        }
         let frame = match pool.TryGetNextFrame() {
             Ok(f) => Frame(f, false),
             // WinRT success with a null object means the pool is empty.
@@ -261,6 +276,9 @@ fn frames(
                     check(gate)?;
                     pipeline.encoder.submit(input, pts.0)?;
                     pipeline.submitted += 1;
+                    if pipeline.submitted == 1 {
+                        first_submission = Some(Instant::now());
+                    }
                 } else {
                     frame.close()?;
                     pressure += 1;
@@ -275,6 +293,10 @@ fn frames(
     #[cfg(feature = "allocation-trace")]
     crate::allocations::mark("cutoff");
     clock.report();
+    println!(
+        "Second input credit check after {} us",
+        startup_wait.as_micros()
+    );
     println!(
         "WGC received={received} paced={paced} capacity skips={pressure} accepted={}",
         pipeline.submitted

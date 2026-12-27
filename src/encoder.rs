@@ -527,12 +527,17 @@ impl Encoder {
         self.peak
     }
 
+    /// NeedInput permits a submission. Allocator availability is independent.
+    pub(crate) fn has_input_credit(&self) -> bool {
+        self.credits != 0
+    }
+
     /// None means no input credit or no free surface. Drop the raw frame.
     pub(crate) fn acquire(&mut self) -> Result<Option<Input>> {
         if self.state != State::Encoding {
             return Err(Error::Invalid("Acquisition after end of stream"));
         }
-        if self.credits == 0
+        if !self.has_input_credit()
             || self.pending.len() >= MAX_PENDING
             || Rc::strong_count(&self.pool) != 1
         {
