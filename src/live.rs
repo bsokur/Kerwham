@@ -571,6 +571,8 @@ mod endurance;
 #[cfg(test)]
 mod keyboard;
 #[cfg(test)]
+mod privacy;
+#[cfg(test)]
 mod real_inputs;
 #[cfg(test)]
 mod tests;

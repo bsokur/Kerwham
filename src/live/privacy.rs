@@ -1,0 +1,88 @@
+//! Simulate just the notification or failing operation, keeping the real
+//! control window, session and release path. Never change system settings.
+use super::*;
+use crate::fixture_window::Window;
+
+#[test]
+#[ignore = "registers F8/F9 and posts privacy messages to this test window only"]
+fn lock_and_sleep_clear_live_and_frozen_before_queued_saves() -> Result<(), Error> {
+    let options = Options::parse(std::iter::empty())?;
+    let dir = std::env::temp_dir().join(format!("kerwham-privacy-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    for frozen in [false, true] {
+        for suspend in [false, true] {
+            let mut session = Session::new(&options, dir.clone())?;
+            let audio = Track::Audio(Source::Game);
+            // A warm-up audio request is already eligible even before video.
+            admit(&mut session, audio, 0, 213_333, &[1])?;
+            assert!(session.replay.coverage(Save::Audio(Source::Game)).is_ok());
+            if frozen {
+                session
+                    .replay
+                    .exit(KEY, Exit::ConfirmedCrash, Duration::ZERO)?;
+                assert!(matches!(session.replay.state(), State::Frozen { .. }));
+            }
+            session.controls.press(true)?;
+            session.controls.post_privacy_stop(suspend)?;
+            assert!(!session.service(false)?);
+            assert_eq!(session.replay.state(), State::Paused);
+            assert_eq!(session.replay.usage(), kerwham::Usage::default());
+            assert!(session.worker.is_none() && session.pending.is_none());
+            assert!(matches!(
+                admit(&mut session, audio, 213_333, 213_333, &[1]),
+                Err(Error::Replay(kerwham::Error::Stale))
+            ));
+            session.controls.press(false)?;
+            assert!(!session.service(false)?);
+            session.close()?;
+            assert!(session.acknowledged.is_empty() && session.saved.is_empty());
+        }
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "invalidates a poll during generated game loopback and WGC, no microphone"]
+fn losing_an_endpoint_stops_the_whole_session() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    // A removed selection must fail activation without choosing a default.
+    assert!(matches!(
+        Input::microphone("kerwham-missing-endpoint"),
+        Err(wasapi::Error::Native("microphone activation", _))
+    ));
+    let child = Window::silent_motion()?;
+    let source = child.source()?;
+    let options = Options::parse(std::iter::empty())?;
+    let mut session = Session::with_controls(
+        &options,
+        std::env::temp_dir(),
+        Controls::notifications_only()?,
+    )?;
+    let mut triggered = false;
+    let outcome = session.record(&source, None, |s| {
+        if s.start.elapsed() > Duration::from_secs(10) {
+            return Err(Error::Clock);
+        }
+        if s.replay.state() == State::Ready {
+            assert!(!triggered);
+            triggered = true;
+            wasapi::INVALIDATE_NEXT_POLL.set(true);
+        }
+        Ok(())
+    });
+    session.close()?;
+    assert!(triggered && !wasapi::INVALIDATE_NEXT_POLL.get());
+    assert!(
+        matches!(
+            outcome,
+            Err(Error::Input(wasapi::Error::Native("capture", ref e)))
+                if e.code().0 == wasapi::DEVICE_INVALIDATED
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(session.replay.state(), State::Stopping);
+    assert_eq!(session.replay.usage(), kerwham::Usage::default());
+    assert!(session.saved.is_empty() && session.worker.is_none());
+    Ok(())
+}

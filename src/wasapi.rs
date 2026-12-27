@@ -9,6 +9,14 @@ use std::{
 };
 use windows::core::{Error as Native, HRESULT};
 
+#[cfg(test)]
+thread_local! {
+    // A one-shot failure on the capture MTA. Never changes the device.
+    pub(crate) static INVALIDATE_NEXT_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) const DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32; // AUDCLNT_E_DEVICE_INVALIDATED
+
 #[derive(Debug)]
 pub(crate) enum Error {
     Native(&'static str, Native),
@@ -184,6 +192,12 @@ impl Input {
                 &mut frames,
                 &mut flags,
             )
+        };
+        #[cfg(test)]
+        let status = if INVALIDATE_NEXT_POLL.replace(false) && status >= 0 {
+            DEVICE_INVALIDATED
+        } else {
+            status
         };
         check("capture", status)?;
         if status == 1 {

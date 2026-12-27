@@ -182,6 +182,19 @@ impl Controls {
     }
 
     #[cfg(test)]
+    pub(crate) fn post_privacy_stop(&self, suspend: bool) -> Result<(), Error> {
+        let (message, parameter) = if suspend {
+            (WM_POWERBROADCAST, SUSPEND)
+        } else {
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize)
+        };
+        // SAFETY: only the recorder's own live test window receives this
+        // message. No broadcast, session lock or change to the power plan.
+        unsafe { PostMessageW(self.window, message, WPARAM(parameter), LPARAM(0))? };
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn press(&self, audio: bool) -> Result<(), Error> {
         // SAFETY: test posts only to its own live window. No keyboard input.
         unsafe {
