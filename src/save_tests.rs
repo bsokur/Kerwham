@@ -449,3 +449,76 @@ fn failed_clocks_and_explicit_cancellation_do_not_leave_a_pending_slot() -> Resu
     assert_eq!(r.usage(), Usage::default());
     Ok(())
 }
+
+#[test]
+fn audio_can_seal_while_the_first_hardware_idr_is_pending() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    r.start(
+        Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]), None, None])?,
+        Policy::default(),
+    )?;
+    assert_eq!(r.push(video(1, 0, true)), Err(Error::Waiting));
+    for i in 0..47 {
+        r.push(audio(Source::Game, i, 0))?;
+    }
+    let id = r.request(Save::Audio(Source::Game), at(1), ZERO)?;
+    let job = r.seal(ZERO)?;
+    assert_eq!(
+        job.track_info(Track::Audio(Source::Game)),
+        Some((at(0), 46))
+    );
+    assert_eq!(job.track_info(Track::Video), None);
+    r.configure_video(KEY, AVC)?;
+    r.push(video(1, 0, true))?;
+    assert!(job.format().avcc().is_empty());
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.state(), State::Ready);
+    assert_eq!(r.configure_video(KEY, AVC), Err(Error::Format));
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn cancellation_and_publication_have_one_winner() -> Result<(), Error> {
+    for before in [true, false] {
+        let mut r = live(0)?;
+        r.push(video(1, 0, true))?;
+        let id = r.request(Save::Video, at(1), ZERO)?;
+        let mut job = r.seal(ZERO)?;
+        assert!(!job.begin_publication());
+        job.advance();
+        let barrier = Arc::new(Barrier::new(2));
+        let gate = Arc::clone(&barrier);
+        let writer = thread::spawn(move || {
+            if before {
+                gate.wait();
+            }
+            let won = job.begin_publication();
+            if !before {
+                gate.wait();
+            }
+            let again = job.begin_publication();
+            job.finish();
+            (won, again)
+        });
+        if before {
+            r.cancel(id);
+        }
+        barrier.wait();
+        if !before {
+            r.shutdown();
+        }
+        assert_eq!(writer.join().map_err(|_| Error::Gap)?, (!before, false));
+        check(
+            &mut r,
+            id,
+            if before {
+                Outcome::Cancelled
+            } else {
+                Outcome::Drained
+            },
+        )?;
+    }
+    Ok(())
+}

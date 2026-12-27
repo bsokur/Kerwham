@@ -81,6 +81,26 @@ impl Replay {
         Ok(())
     }
 
+    /// Attach the initial SPS/PPS pair without interrupting independently authorized
+    /// audio. A sealed audio-only snapshot keeps its original immutable format.
+    ///
+    /// # Errors
+    /// Rejects stale sessions and faults on malformed or changed configuration.
+    pub fn configure_video(&mut self, key: crate::Key, avcc: &[u8]) -> Result<(), Error> {
+        let current = self.format.as_ref().ok_or(Error::Stale)?;
+        if !self.accepting() || current.key() != key {
+            return Err(Error::Stale);
+        }
+        if !current.avcc().is_empty() {
+            return Err(self.invalidate(Error::Format));
+        }
+        let audio = crate::Source::ALL.map(|s| current.audio(s));
+        let format =
+            Format::new(key, current.size(), avcc, audio).map_err(|e| self.invalidate(e))?;
+        self.format = Some(Arc::new(format));
+        Ok(())
+    }
+
     /// Immediately clear unsealed history and close intake, even with a full queue.
     pub fn pause(&mut self) {
         self.clear(State::Paused);

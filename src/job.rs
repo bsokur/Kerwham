@@ -3,10 +3,16 @@
 use crate::{Error, Format, Key, Packet, Range, Save, Time, Track, index::Packets};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
 use std::time::Duration;
+
+// One atomic decision. Cancellation can win up to the first attempted move.
+// Once publishing, only the operating system's move result can decide the outcome.
+const OPEN: u8 = 0;
+const CANCELLED: u8 = 1;
+const PUBLISHING: u8 = 2;
 
 /// Terminal result of a core selection. File verification and publication are
 /// separate responsibilities of the native writer.
@@ -154,7 +160,7 @@ pub struct Job {
     format: Arc<Format>,
     range: Range,
     packets: [Packets; 4],
-    cancelled: Arc<AtomicBool>,
+    gate: Arc<AtomicU8>,
     result: SyncSender<Outcome>,
     finished: bool,
 }
@@ -177,8 +183,26 @@ impl Job {
     }
     /// Cooperative stop signal. A blocked writer keeps its permits until release.
     pub fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.gate.load(Ordering::SeqCst) == CANCELLED
     }
+    /// First unread presentation timestamp and remaining packet count for one
+    /// selected track. Query before advancing when constructing container metadata.
+    pub fn track_info(&self, track: Track) -> Option<(Time, usize)> {
+        let packets = &self.packets[track.slot()];
+        Some((packets.front()?.pts(), packets.len()))
+    }
+
+    /// Reserve the one publication attempt after draining and verifying the temp.
+    /// Returns false on cancellation, a repeated attempt or any unread packet.
+    /// After success, report the actual result, even if shutdown intervenes.
+    pub fn begin_publication(&self) -> bool {
+        self.front().is_none()
+            && self
+                .gate
+                .compare_exchange(OPEN, PUBLISHING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
     /// Borrow the earliest unread unit in decode order. Equal times use file order.
     pub fn front(&self) -> Option<View<'_>> {
         let packet = self
@@ -224,7 +248,7 @@ impl Drop for Job {
 enum Phase {
     Pending(Pending),
     Writing {
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<AtomicU8>,
         result: Receiver<Outcome>,
     },
     Done(Outcome),
@@ -267,7 +291,7 @@ impl Flight {
     pub fn cancel(&mut self) {
         self.cancel_pending(Outcome::Cancelled);
         if let Phase::Writing { cancel, .. } = &self.phase {
-            cancel.store(true, Ordering::Relaxed);
+            let _ = cancel.compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
     pub fn seal(&mut self, format: &Arc<Format>, range: Range) -> Result<Job, Error> {
@@ -276,14 +300,14 @@ impl Flight {
         };
         let packets = std::mem::take(&mut p.selection.packets);
         let (tx, rx) = mpsc::sync_channel(1);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicU8::new(OPEN));
         let job = Job {
             id: self.id,
             kind: self.kind,
             format: Arc::clone(format),
             range,
             packets,
-            cancelled: Arc::clone(&cancel),
+            gate: Arc::clone(&cancel),
             result: tx,
             finished: false,
         };

@@ -71,6 +71,29 @@ pub struct Format {
 }
 
 impl Format {
+    /// Start with independently negotiated AAC sources while awaiting the
+    /// first hardware AVC configuration. Video admission remains unavailable.
+    ///
+    /// # Errors
+    /// Rejects unsupported sizes or an incompatible AudioSpecificConfig.
+    pub fn awaiting_video(
+        key: Key,
+        size: [u16; 2],
+        audio: [Option<[u8; 2]>; 3],
+    ) -> Result<Self, Error> {
+        if !matches!(size, [1280, 720] | [1920, 1080])
+            || audio.iter().flatten().any(|c| *c != [0x11, 0x90])
+        {
+            return Err(Error::Format);
+        }
+        Ok(Self {
+            key,
+            size,
+            avcc: Box::default(),
+            audio,
+        })
+    }
+
     /// Copy the decoder configuration once. `audio` follows [Source::ALL].
     ///
     /// # Errors
@@ -82,19 +105,12 @@ impl Format {
         avcc: &[u8],
         audio: [Option<[u8; 2]>; 3],
     ) -> Result<Self, Error> {
-        if !matches!(size, [1280, 720] | [1920, 1080])
-            || avcc.len() > 11 + 2 * usize::from(u16::MAX)
-            || !avc_sample::valid_config(avcc)
-            || audio.iter().flatten().any(|c| *c != [0x11, 0x90])
-        {
+        let mut format = Self::awaiting_video(key, size, audio)?;
+        if avcc.len() > 11 + 2 * usize::from(u16::MAX) || !avc_sample::valid_config(avcc) {
             return Err(Error::Format);
         }
-        Ok(Self {
-            key,
-            size,
-            avcc: avcc.into(),
-            audio,
-        })
+        format.avcc = avcc.into();
+        Ok(format)
     }
     /// Required session and format identity.
     pub fn key(&self) -> Key {
@@ -104,7 +120,7 @@ impl Format {
     pub fn size(&self) -> [u16; 2] {
         self.size
     }
-    /// AVC decoder configuration for four-byte NAL lengths.
+    /// AVC decoder configuration for four-byte NAL lengths, empty during video startup.
     pub fn avcc(&self) -> &[u8] {
         &self.avcc
     }
@@ -128,6 +144,9 @@ impl Format {
         }
         match sample.track {
             Track::Video => {
+                if self.avcc.is_empty() {
+                    return Err(Error::Waiting);
+                }
                 if sample.duration > 2 * SECOND {
                     return Err(Error::Clock);
                 }
