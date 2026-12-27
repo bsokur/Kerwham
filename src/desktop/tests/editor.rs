@@ -126,6 +126,56 @@ fn profile(exe: &Path) -> Result<&Path, Error> {
 }
 
 #[test]
+#[ignore = "close Kerwham first. Uses a temporary tray, an empty folder and both release binaries"]
+fn second_launch_and_gallery_close_leave_recording_idle() -> Result<(), Error> {
+    let _first = instance()?.ok_or(Error::Device)?;
+    let (_sta, root, mut app) = fixture()?;
+    let exe = std::env::current_exe()?;
+    let bin = profile(&exe)?;
+    // The named instance is held until the second process exits. It can
+    // only post REOPEN. The first instance uses the disposable profile.
+    let second = std::process::Command::new(bin.join("kerwham.exe"))
+        .arg("--m3")
+        .status()?;
+    assert!(second.success());
+    app.form.timer(true)?;
+    // Setting the initial edit fields queues EN_CHANGE before REOPEN.
+    // Process those messages exactly as the normal UI loop would.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match app.form.next()? {
+            Action::Show => break,
+            Action::Command(id) => app.command(id)?,
+            Action::Tick => app.tick()?,
+            _ => return Err(Error::Cancelled),
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Clock);
+        }
+    }
+    assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
+    let mut gallery = Gallery(folders::launch_editor(bin, &root)?);
+    gallery.wait(&mut app, 4, "Suspiciously quiet")?;
+    gallery.close(&mut app)?;
+    drop(gallery);
+    let (start, before) = diagnostics::process()?;
+    let clock = Instant::now();
+    pump_until(&mut app, |_| clock.elapsed() >= Duration::from_secs(2))?;
+    let (end, after) = diagnostics::process()?;
+    eprintln!(
+        "Idle {:?}, process CPU {} ticks (100 ns), private bytes {before} -> {after}",
+        clock.elapsed(),
+        end.saturating_sub(start)
+    );
+    assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
+    assert!(!app.status.video && !app.status.audio && app.status.metrics.is_none());
+    assert!(fs::read_dir(&root)?.next().is_none());
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "build both release binaries first. Uses generated silent WGC and an isolated gallery"]
 fn replay_continues_while_editing_a_fresh_save() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;

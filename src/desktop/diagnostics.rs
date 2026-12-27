@@ -15,7 +15,7 @@ use windows::Win32::System::{
 const MB: f64 = 1_000_000.;
 const MIB: f64 = 1_048_576.;
 
-fn process() -> Result<(u64, usize), Error> {
+pub(super) fn process() -> Result<(u64, usize), Error> {
     let mut memory = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
