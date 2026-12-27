@@ -1,11 +1,11 @@
 //! Folder budgets for local, completed media. The writer reserves one folder
 //! only during an explicit save. There is no persistent lock or media index.
-use crate::{Error, output};
+use super::{Error, output};
 use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::Storage::FileSystem::{
@@ -21,14 +21,14 @@ const LOCK: &str = ".kerwham-write.lock";
 
 /// Open from the fixed drive root down. No component may be a junction or
 /// renamed beneath the writer while its directory handles deny delete sharing.
-struct Folder<'a> {
-    path: &'a Path,
+pub(crate) struct Folder {
+    path: PathBuf,
     _ancestors: Vec<File>,
 }
 
-impl<'a> Folder<'a> {
-    fn pin(path: &'a Path) -> Result<Self, Error> {
-        output::local(path)?;
+impl Folder {
+    pub(crate) fn pin(path: &Path) -> Result<Self, Error> {
+        output::drive(path)?;
         let mut ancestors = Vec::new();
         for dir in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let handle = OpenOptions::new()
@@ -43,7 +43,7 @@ impl<'a> Folder<'a> {
             ancestors.push(handle);
         }
         Ok(Self {
-            path,
+            path: path.into(),
             _ancestors: ancestors,
         })
     }
@@ -52,7 +52,7 @@ impl<'a> Folder<'a> {
         // Windows directory entries supply metadata without following links.
         // Count logical sizes by completed name, including external exports.
         let mut bytes = 0_u64;
-        for entry in fs::read_dir(self.path)? {
+        for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(ext) = Path::new(&name).extension() else {
@@ -73,7 +73,7 @@ impl<'a> Folder<'a> {
     }
 
     fn available(&self) -> Result<u64, Error> {
-        let name = output::wide(self.path)?;
+        let name = output::wide(&self.path)?;
         let mut available = 0;
         // SAFETY: Local, NUL-terminated directory string and exclusive u64
         // output remain valid through this synchronous call. No handle escapes.
@@ -90,14 +90,14 @@ pub(crate) fn usage(dir: &Path) -> Result<u64, Error> {
 /// A process-independent, nonwaiting writer slot. CREATE_NEW never opens or
 /// removes someone else's file. Windows removes our marker on handle close,
 /// including on worker failure or process termination.
-pub(crate) struct Reservation<'a> {
+pub(crate) struct Reservation {
     _lock: File,
-    folder: Folder<'a>,
+    folder: Folder,
     limit: Option<u64>,
 }
 
-impl<'a> Reservation<'a> {
-    pub(crate) fn acquire(dir: &'a Path, limit: Option<u64>, payload: u64) -> Result<Self, Error> {
+impl Reservation {
+    pub(crate) fn acquire(dir: &Path, limit: Option<u64>, payload: u64) -> Result<Self, Error> {
         let folder = Folder::pin(dir)?;
         let lock = OpenOptions::new()
             .write(true)
@@ -116,12 +116,12 @@ impl<'a> Reservation<'a> {
         };
         // The packet bytes are a lower bound. Reserve the whole writer slot
         // instead of guessing MP4 overhead and refusing an exact fit.
-        slot.check(payload, payload)?;
+        slot.check(payload, payload, limit)?;
         Ok(slot)
     }
 
-    fn check(&self, charge: u64, free_needed: u64) -> Result<(), Error> {
-        if let Some(max) = self.limit
+    fn check(&self, charge: u64, free_needed: u64, limit: Option<u64>) -> Result<(), Error> {
+        if let Some(max) = limit
             && self
                 .folder
                 .used()?
@@ -140,7 +140,12 @@ impl<'a> Reservation<'a> {
     /// actual muxed size and external changes, refusing a full volume without
     /// charging for a second copy on the same-volume rename.
     pub(crate) fn check_final(&self, bytes: u64) -> Result<(), Error> {
-        self.check(bytes, 1)
+        self.check_current(bytes, self.limit)
+    }
+
+    /// A second process can lower the budget during an editor export.
+    pub(crate) fn check_current(&self, bytes: u64, limit: Option<u64>) -> Result<(), Error> {
+        self.check(bytes, 1, limit)
     }
 }
 
@@ -187,6 +192,10 @@ mod tests {
         assert!(Reservation::acquire(&dir, None, u64::MAX).is_err());
         let slot = Reservation::acquire(&dir, Some(10), 2)?;
         slot.check_final(2)?;
+        assert!(matches!(
+            slot.check_current(2, Some(9)),
+            Err(Error::Storage)
+        ));
         let external = dir.join("external.mp3");
         fs::write(&external, [7])?;
         assert!(matches!(slot.check_final(2), Err(Error::Storage)));
@@ -217,10 +226,7 @@ mod tests {
         let child = std::process::Command::new(std::env::current_exe()?)
             .current_dir(&dir)
             .env(CHILD, "1")
-            .args([
-                "--exact",
-                "storage::tests::competing_process_cannot_reserve_the_same_folder",
-            ])
+            .arg("storage::tests::competing_process_cannot_reserve_the_same_folder")
             .status()?;
         assert!(child.success());
         drop(slot);
