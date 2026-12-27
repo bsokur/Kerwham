@@ -131,7 +131,7 @@ impl Converter {
             context.VideoProcessorSetOutputColorSpace1(&processor, YUV);
             context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             println!(
-                "D3D11 BGRA to NV12 1920 × 1080, Rec.709 limited. Active {} × {}",
+                "D3D11 BGRA to NV12 1920 x 1080, Rec.709 limited. Active {} x {}",
                 dest.right - dest.left,
                 dest.bottom - dest.top
             );

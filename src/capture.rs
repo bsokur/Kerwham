@@ -83,10 +83,21 @@ fn check(gate: &Gate) -> Result<(), Error> {
     Ok(())
 }
 
-struct Frame(Direct3D11CaptureFrame);
+struct Frame(Direct3D11CaptureFrame, bool);
+impl Frame {
+    fn close(mut self) -> Result<(), Error> {
+        self.1 = true;
+        Ok(self.0.Close()?)
+    }
+}
 impl Drop for Frame {
     fn drop(&mut self) {
-        let _ = self.0.Close();
+        if !self.1 && self.0.Close().is_err() {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"Kerwham frame cleanup failed.\n",
+            );
+        }
     }
 }
 
@@ -195,6 +206,7 @@ fn frames(
 ) -> Result<(), Error> {
     let mut clock = Clock::default();
     let mut received = 0_u64;
+    let mut cadence = crate::timing::Cadence::default();
     let mut paced = 0_u64;
     let mut pressure = 0_u64;
     let mut last = Instant::now();
@@ -206,9 +218,12 @@ fn frames(
         }
         pipeline.poll()?;
         let frame = match pool.TryGetNextFrame() {
-            Ok(f) => Frame(f),
+            Ok(f) => Frame(f, false),
             // WinRT success with a null object means the pool is empty.
             Err(e) if e.code() == HRESULT(0) => {
+                if last.elapsed() > Duration::from_millis(100) {
+                    source.check()?;
+                }
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -220,9 +235,20 @@ fn frames(
         if frame.0.ContentSize()? != size {
             return Err(Error::Size);
         }
-        match clock.next(frame.0.SystemRelativeTime()?.Duration)? {
-            Decision::End => break,
-            Decision::Pace => paced += 1,
+        let timestamp = frame.0.SystemRelativeTime()?.Duration;
+        if !cadence.update(timestamp)? {
+            frame.close()?;
+            continue;
+        }
+        match clock.next(timestamp)? {
+            Decision::End => {
+                frame.close()?;
+                break;
+            }
+            Decision::Pace => {
+                frame.close()?;
+                paced += 1;
+            }
             Decision::Take(pts) => {
                 if let Some(input) = pipeline.encoder.acquire()? {
                     let texture = surface(&frame, size)?;
@@ -230,11 +256,12 @@ fn frames(
                         .converter
                         .blit(&texture, input.texture(), input.subresource())?;
                     drop(texture);
-                    drop(frame);
+                    frame.close()?;
                     check(gate)?;
                     pipeline.encoder.submit(input, pts.0)?;
                     pipeline.submitted += 1;
                 } else {
+                    frame.close()?;
                     pressure += 1;
                     if pipeline.submitted == 0 {
                         clock = Clock::default();
@@ -244,6 +271,7 @@ fn frames(
         }
         received += 1;
     }
+    cadence.report();
     println!(
         "WGC received={received} paced={paced} capacity skips={pressure} accepted={}",
         pipeline.submitted
@@ -280,7 +308,7 @@ fn session(
                     check(&gate)?;
                     session.SetIsCursorCaptureEnabled(false)?;
                     println!(
-                        "Kerwham recording one {} × {} SDR window. Video only. Press Ctrl+C to stop.",
+                        "Kerwham recording one {} x {} SDR window. Video only. Press Ctrl+C to stop.",
                         size.Width, size.Height
                     );
                     session.StartCapture()?;
@@ -288,6 +316,7 @@ fn session(
                 })();
                 gate.stop();
                 let revoked = source.item().RemoveClosed(token);
+
                 gate.retire();
                 active.and(revoked.map_err(Error::from)).and(check(&gate))
             }
