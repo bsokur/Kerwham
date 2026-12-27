@@ -1,0 +1,230 @@
+//! The last group alone accepts dependent frames. Audio uses independent deques.
+use crate::{Error, Format, Packet, Policy, Range, SECOND, Save, Shortage, Source, Time, Track};
+use std::{collections::VecDeque, sync::Arc};
+
+pub(crate) type Packets = VecDeque<Arc<Packet>>;
+
+pub(crate) struct Group {
+    pub start: Time,
+    pub frames: Vec<Arc<Packet>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Index {
+    pub video: VecDeque<Group>,
+    pub audio: [Packets; 3],
+    // Admission order must survive even eviction of the entire open group.
+    expected: [Option<Time>; 4],
+    pressure: bool,
+    gap: bool,
+}
+
+impl Index {
+    pub fn reset(&mut self) {
+        *self = Self {
+            gap: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn last(&self, track: Track) -> Option<Time> {
+        match track {
+            Track::Video => self.video.back()?.frames.last(),
+            Track::Audio(s) => self.audio[s as usize].back(),
+        }
+        .map(|p| p.end())
+    }
+
+    pub fn append(&mut self, packet: Arc<Packet>, policy: Policy) -> Result<(), Error> {
+        let pts = packet.pts();
+        let end = packet.end();
+        let slot = packet.track().slot();
+        if let Some(last) = self.expected[slot] {
+            if pts < last {
+                return Err(Error::Clock);
+            }
+            if pts > last {
+                return Err(Error::Gap);
+            }
+        }
+        match packet.track() {
+            Track::Video => {
+                if packet.idr() {
+                    self.video.push_back(Group {
+                        start: pts,
+                        frames: Vec::new(),
+                    });
+                }
+                let group = self
+                    .video
+                    .back_mut()
+                    .ok_or(if self.expected[slot].is_some() {
+                        Error::Gap
+                    } else {
+                        Error::Waiting
+                    })?;
+                if end.0.abs_diff(group.start.0) > (2 * SECOND) as u64 {
+                    return Err(Error::Gap);
+                }
+                group.frames.push(packet);
+                let target = Time(end.0.saturating_sub(policy.history));
+                while self
+                    .video
+                    .get(1)
+                    .is_some_and(|second| second.start <= target)
+                {
+                    self.video.pop_front();
+                }
+            }
+            Track::Audio(s) => self.audio[s as usize].push_back(packet),
+        }
+        self.expected[slot] = Some(end);
+        self.trim_audio();
+        Ok(())
+    }
+
+    fn trim_audio(&mut self) {
+        for track in &mut self.audio {
+            let Some(last) = track.back() else { continue };
+            let audio_floor = Time(last.end().0.saturating_sub(15 * SECOND));
+            // F9 can precede the earliest remaining video IDR. Never borrow
+            // the video tail to manufacture coverage for a missing audio source.
+            let floor = self
+                .video
+                .front()
+                .map_or(audio_floor, |g| g.start.min(audio_floor));
+            while track.front().is_some_and(|p| p.pts() < floor) {
+                track.pop_front();
+            }
+        }
+    }
+
+    /// Drop one whole group and its expired audio before sacrificing F9 history.
+    pub fn evict(&mut self) -> bool {
+        self.pressure = true;
+        if self.video.pop_front().is_some() {
+            self.trim_audio();
+            return true;
+        }
+        if let Some(track) = self
+            .audio
+            .iter_mut()
+            .filter(|q| !q.is_empty())
+            .min_by_key(|q| q.front().map(|p| p.pts()))
+        {
+            track.pop_front();
+            return true;
+        }
+        false
+    }
+
+    pub fn complete(&self, kind: Save, format: &Format) -> Option<Time> {
+        match kind {
+            Save::Audio(s) => self.last(Track::Audio(s)),
+            Save::Video => {
+                let mut end = self.last(Track::Video)?;
+                for s in Source::ALL {
+                    if format.audio(s).is_some() {
+                        end = end.min(self.last(Track::Audio(s))?);
+                    }
+                }
+                Some(end)
+            }
+        }
+    }
+
+    pub fn start(
+        &self,
+        kind: Save,
+        cutoff: Time,
+        policy: Policy,
+        format: &Format,
+    ) -> Result<Time, Error> {
+        match kind {
+            Save::Video => {
+                let target = Time(cutoff.0.saturating_sub(policy.history));
+                let earliest = Time(target.0.saturating_sub(2 * SECOND));
+                let pos = self.video.partition_point(|g| g.start <= target);
+                let before = pos.checked_sub(1).and_then(|i| self.video.get(i));
+                before
+                    .filter(|g| g.start >= earliest)
+                    .or_else(|| self.video.get(pos))
+                    .filter(|g| g.start < cutoff)
+                    .map(|g| g.start)
+                    .ok_or(Error::Waiting)
+            }
+            Save::Audio(s) => {
+                format.audio(s).ok_or(Error::Disabled)?;
+                let floor = Time(cutoff.0.saturating_sub(15 * SECOND));
+                let track = &self.audio[s as usize];
+                track
+                    .get(track.partition_point(|p| p.pts() < floor))
+                    .filter(|p| p.end() <= cutoff)
+                    .map(|p| p.pts())
+                    .ok_or(Error::Waiting)
+            }
+        }
+    }
+
+    pub fn range(
+        &self,
+        kind: Save,
+        cutoff: Time,
+        policy: Policy,
+        format: &Format,
+    ) -> Result<Range, Error> {
+        let start = self.start(kind, cutoff, policy, format)?;
+        if self.complete(kind, format).is_none_or(|end| end < cutoff) {
+            return Err(Error::Waiting);
+        }
+        let (end, target) = match kind {
+            Save::Video => {
+                for s in Source::ALL {
+                    if format.audio(s).is_none() {
+                        continue;
+                    }
+                    let track = &self.audio[s as usize];
+                    if track
+                        .get(track.partition_point(|p| p.pts() < start))
+                        .is_none_or(|p| p.end() > cutoff)
+                    {
+                        return Err(Error::Waiting);
+                    }
+                }
+                (cutoff, policy.history)
+            }
+            Save::Audio(s) => {
+                let track = &self.audio[s as usize];
+                let n = track.partition_point(|p| p.end() <= cutoff);
+                let last = n
+                    .checked_sub(1)
+                    .and_then(|i| track.get(i))
+                    .ok_or(Error::Waiting)?;
+                (last.end(), 15 * SECOND)
+            }
+        };
+        Ok(Range {
+            start,
+            end,
+            shortage: self.shortage(start, end, target, kind),
+        })
+    }
+
+    pub fn shortage(&self, start: Time, end: Time, target: i64, kind: Save) -> Option<Shortage> {
+        let length = end.0.abs_diff(start.0);
+        if length >= target as u64 {
+            return None;
+        }
+        Some(
+            if matches!(kind, Save::Audio(_)) && target as u64 - length < 2 * 213_334 {
+                Shortage::PacketBoundary
+            } else if self.pressure {
+                Shortage::Capacity
+            } else if self.gap {
+                Shortage::Gap
+            } else {
+                Shortage::WarmingUp
+            },
+        )
+    }
+}

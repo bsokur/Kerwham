@@ -1,0 +1,227 @@
+//! One coordinator serializes admission, loss recovery and session changes.
+use crate::{
+    Error, Format, Limits, Policy, Pool, Range, Sample, Save, Time, Track, Usage,
+    index::{Index, Packets},
+};
+use std::sync::Arc;
+
+/// Observed state. Readiness is independent for each save kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    /// No source is attached.
+    Idle,
+    /// Accepting data, waiting for playable video and all required audio.
+    Buffering,
+    /// At least one complete video selection is available.
+    Ready,
+    /// Privacy stop. Only a new explicit session can resume intake.
+    Paused,
+    /// Retired after an incompatible format or bad clock.
+    Faulted,
+}
+
+/// Single mutable owner of the budget, bounded handoff and live index.
+/// Call from the coordinator. No method waits for a writer or touches a device.
+pub struct Replay {
+    pub(crate) pool: Pool,
+    pub(crate) format: Option<Arc<Format>>,
+    generation: Option<u64>,
+    pub(crate) policy: Policy,
+    pub(crate) index: Index,
+    pub(crate) queue: Packets,
+    pub(crate) state: State,
+    fault: Option<Error>,
+}
+
+impl Replay {
+    /// Create an idle recorder without allocating any payloads.
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            pool: Pool::new(limits),
+            format: None,
+            generation: None,
+            policy: Policy::default(),
+            index: Index::default(),
+            queue: Packets::new(),
+            state: State::Idle,
+            fault: None,
+        }
+    }
+
+    /// Attach a newly approved session. The adapter must revalidate source identities first.
+    ///
+    /// # Errors
+    /// Refuses implicit replacement or reuse of any past generation.
+    pub fn start(&mut self, format: Format, policy: Policy) -> Result<(), Error> {
+        if self.format.is_some() {
+            return Err(Error::Busy);
+        }
+        let generation = format.key().generation();
+        if self.generation.is_some_and(|prior| generation <= prior) {
+            return Err(Error::Stale);
+        }
+        self.generation = Some(generation);
+        self.policy = policy;
+        self.format = Some(Arc::new(format));
+        self.fault = None;
+        self.state = State::Buffering;
+        Ok(())
+    }
+
+    /// Immediately clear unsealed history and close intake, even with a full queue.
+    pub fn pause(&mut self) {
+        self.clear(State::Paused);
+    }
+
+    pub(crate) fn clear(&mut self, state: State) {
+        self.state = state;
+        self.format = None;
+        self.queue.clear();
+        self.index = Index::default();
+    }
+
+    /// Current lifecycle phase, with F8 readiness based on common coverage.
+    pub fn state(&self) -> State {
+        if self.state == State::Buffering && self.coverage(Save::Video).is_ok() {
+            State::Ready
+        } else {
+            self.state
+        }
+    }
+    /// Last discontinuity or refusal requiring recovery, until a new session.
+    pub fn last_fault(&self) -> Option<Error> {
+        self.fault
+    }
+
+    /// Global counters including in-flight and retained writer references.
+    pub fn usage(&self) -> Usage {
+        self.pool.usage()
+    }
+
+    /// Current number of charged packets awaiting index admission.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Notify the coordinator that an encoded packet was lost before admission.
+    /// Raw capture skips with preserved timing must not use this path.
+    ///
+    /// # Errors
+    /// Rejects stale producers without disturbing the current generation.
+    pub fn lost(&mut self, key: crate::Key) -> Result<(), Error> {
+        if !self.accepting() || self.format.as_ref().is_none_or(|f| f.key() != key) {
+            return Err(Error::Stale);
+        }
+        self.invalidate(Error::Gap);
+        Ok(())
+    }
+
+    fn accepting(&self) -> bool {
+        self.state == State::Buffering
+    }
+
+    fn invalidate(&mut self, error: Error) -> Error {
+        match error {
+            Error::Stale | Error::Disabled | Error::Waiting | Error::Busy | Error::Settings => {
+                return error;
+            }
+            Error::Format | Error::Clock => self.clear(State::Faulted),
+            Error::Gap | Error::QueueFull | Error::Bytes | Error::Records | Error::Packet => {
+                self.queue.clear();
+                self.index.reset();
+            }
+        }
+        self.fault = Some(error);
+        error
+    }
+
+    /// Validate and charge one access unit before copying. At most 32 video and
+    /// 64 audio units combined across sources can await dequeue.
+    ///
+    /// # Errors
+    /// Rejects invalid producers or units. Overflow breaks continuity. Neither
+    /// queue nor memory pressure can block waiting for a resource to return.
+    pub fn enqueue(&mut self, sample: Sample<'_>) -> Result<(), Error> {
+        if !self.accepting() {
+            return Err(Error::Stale);
+        }
+        let format = self.format.as_ref().ok_or(Error::Stale)?;
+        let idr = match format.check(sample) {
+            Ok(idr) => idr,
+            Err(e) => return Err(self.invalidate(e)),
+        };
+        let video = sample.track == Track::Video;
+        let bound = if video { 32 } else { 64 };
+        if self
+            .queue
+            .iter()
+            .filter(|p| (p.track() == Track::Video) == video)
+            .count()
+            >= bound
+        {
+            return Err(self.invalidate(Error::QueueFull));
+        }
+        while let Err(limit) = self.pool.fits(sample.bytes.len()) {
+            if !self.index.evict() {
+                return Err(self.invalidate(limit));
+            }
+        }
+        let packet = self.pool.copy_checked(sample, idr)?;
+        self.queue.push_back(Arc::new(packet));
+        Ok(())
+    }
+
+    /// Admit the oldest queued packet after rechecking session and format.
+    /// A false result means the queue was empty.
+    ///
+    /// # Errors
+    /// Rejects stale work, missing IDRs, gaps and invalid time order.
+    pub fn dequeue(&mut self) -> Result<bool, Error> {
+        let Some(packet) = self.queue.pop_front() else {
+            return Ok(false);
+        };
+        if !self.accepting() || self.format.as_ref().is_none_or(|f| f.key() != packet.key()) {
+            return Err(Error::Stale);
+        }
+        match self.index.append(packet, self.policy) {
+            Ok(()) => Ok(true),
+            Err(e) => Err(self.invalidate(e)),
+        }
+    }
+
+    /// Synchronous handoff for an already serialized producer.
+    ///
+    /// # Errors
+    /// Same refusals as [Self::enqueue] and [Self::dequeue]. Drain earlier
+    /// queued work before switching to synchronous admission.
+    pub fn push(&mut self, sample: Sample<'_>) -> Result<(), Error> {
+        if !self.queue.is_empty() {
+            return Err(Error::Busy);
+        }
+        self.enqueue(sample)?;
+        self.dequeue().map(|_| ())
+    }
+
+    /// Measure the interval currently available at the last common end.
+    ///
+    /// # Errors
+    /// Returns [Error::Waiting] when any required stream lacks a complete interval.
+    pub fn coverage(&self, kind: Save) -> Result<Range, Error> {
+        let format = self.format.as_ref().ok_or(Error::Waiting)?;
+        let cutoff = self.index.complete(kind, format).ok_or(Error::Waiting)?;
+        self.range(kind, cutoff)
+    }
+
+    /// Inspect an exclusive cutoff without pinning payloads. Never extends a tail.
+    ///
+    /// # Errors
+    /// Rejects disabled sources and cutoffs without full coverage.
+    pub fn range(&self, kind: Save, cutoff: Time) -> Result<Range, Error> {
+        self.index.range(
+            kind,
+            cutoff,
+            self.policy,
+            self.format.as_ref().ok_or(Error::Waiting)?,
+        )
+    }
+}

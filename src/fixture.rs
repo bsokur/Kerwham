@@ -22,3 +22,31 @@ pub fn video(generation: u64, second: i64, idr: bool) -> Sample<'static> {
         if idr { IDR } else { P },
     )
 }
+
+pub fn at(n: i64) -> Time {
+    Time(n * SECOND)
+}
+
+pub fn audio(source: Source, unit: i64, origin: i64) -> Sample<'static> {
+    let tick = |i: i64| origin + i * 1024 * SECOND / 48_000;
+    let pts = Time(tick(unit));
+    let data: &[u8] = match source {
+        Source::Game => &[1],
+        Source::Microphone => &[2],
+        Source::Discord => &[3],
+    };
+    Sample::new(
+        Key::new(1, 1),
+        Track::Audio(source),
+        pts,
+        pts,
+        tick(unit + 1) - pts.0,
+        data,
+    )
+}
+
+pub fn live(mask: u8) -> Result<Replay, Error> {
+    let mut r = Replay::new(Limits::default());
+    r.start(format(1, mask)?, Policy::default())?;
+    Ok(r)
+}

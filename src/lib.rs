@@ -16,8 +16,15 @@
 mod avc_sample;
 #[cfg(test)]
 mod fixture;
+mod index;
+#[cfg(test)]
+mod index_tests;
 mod packet;
+mod policy;
+mod replay;
 pub use packet::{Format, Key, Limits, Packet, Pool, Sample, Source, Track, Usage};
+pub use policy::{Policy, Range, Save, Shortage};
+pub use replay::{Replay, State};
 
 /// Signed session ticks in one second.
 pub const SECOND: i64 = 10_000_000;
@@ -42,6 +49,14 @@ impl Time {
 /// Typed refusals. No variant implies that a file was published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// A required complete stream or independent start is missing.
+    Waiting,
+    /// A packet was lost, exceeded the maximum GOP length or broke continuity.
+    Gap,
+    /// The bounded handoff overflowed and invalidated dependent history.
+    QueueFull,
+    /// Explicitly end the current session or drain queued packets first.
+    Busy,
     /// Invalid policy or quota.
     Settings,
     /// Invalid timestamps, duration or arithmetic overflow.

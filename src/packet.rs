@@ -30,6 +30,15 @@ pub enum Track {
     Audio(Source),
 }
 
+impl Track {
+    pub(crate) fn slot(self) -> usize {
+        match self {
+            Self::Video => 0,
+            Self::Audio(source) => source as usize + 1,
+        }
+    }
+}
+
 /// The generation identifies one approved session, including its source identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key {
@@ -188,6 +197,10 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Configured byte ceiling.
+    pub fn bytes(self) -> usize {
+        self.0.bytes
+    }
     /// Lower one or both hard ceilings for a constrained recorder or a test.
     ///
     /// # Errors
