@@ -89,12 +89,12 @@ fn consume(dir: PathBuf, rx: Receiver<Message>) -> Result<Temp, Error> {
                 }
                 let (guard, file) = Temp::create(&dir)?;
                 temp = Some(guard);
-                writer = Some(Mux::new(file, &avc.config()?)?);
+                writer = Some(Mux::new(file, &avc.config()?, &[])?);
             }
             writer
                 .as_mut()
                 .ok_or(Error::Writer)?
-                .write(&sample, packet.pts, duration, idr)?;
+                .write(0, &sample, packet.pts, duration, idr)?;
             count += 1;
         }
         if next.is_none() {
@@ -108,7 +108,7 @@ fn consume(dir: PathBuf, rx: Receiver<Message>) -> Result<Temp, Error> {
         return Err(Error::Cancelled);
     }
     println!("Kerwham checking MP4, full decode and seeks.");
-    mux::verify(temp.reopen()?, count)?;
+    mux::verify(temp.reopen()?, count, &[])?;
     Ok(temp)
 }
 

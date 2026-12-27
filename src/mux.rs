@@ -1,4 +1,4 @@
-//! Single-owner MP4 writer and post-capture decoder for the pinned FFmpeg SDK.
+//! Single-owner MP4/M4A writer and post-capture decoder for the pinned FFmpeg SDK.
 //! Only compressed bytes cross this boundary. AVIO borrows the local Windows
 //! file handle for synchronous calls and never interprets filenames as URLs.
 use std::{
@@ -10,10 +10,36 @@ use std::{
     ptr::{self, NonNull},
 };
 
+/// Ordered by source (0 Game, 1 Microphone, 2 Discord). The verifier
+/// expects exactly these raw AAC units and offsets on the 48 kHz clock.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Audio {
+    pub(crate) source: u32,
+    pub(crate) start_sample: u32,
+    pub(crate) units: u32,
+    pub(crate) asc: [u8; 2],
+}
+
+fn track_count(tracks: &[Audio]) -> Result<u32, Error> {
+    u32::try_from(tracks.len())
+        .ok()
+        .filter(|&n| n <= 3)
+        .ok_or(Error::InvalidSize)
+}
+
 unsafe extern "C" {
-    fn kw_open(file: RawHandle, avcc: *const u8, size: i32, out: *mut *mut c_void) -> i32;
+    fn kw_open(
+        file: RawHandle,
+        avcc: *const u8,
+        size: i32,
+        audio: *const Audio,
+        tracks: u32,
+        out: *mut *mut c_void,
+    ) -> i32;
     fn kw_write(
         mux: *mut c_void,
+        stream: u32,
         bytes: *const u8,
         size: i32,
         pts: i64,
@@ -22,7 +48,13 @@ unsafe extern "C" {
     ) -> i32;
     fn kw_finish(mux: *mut c_void) -> i32;
     fn kw_free(mux: *mut c_void);
-    fn kw_verify(file: RawHandle, count: u32, stage: *mut u32) -> i32;
+    fn kw_verify(
+        file: RawHandle,
+        count: u32,
+        audio: *const Audio,
+        tracks: u32,
+        stage: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -41,7 +73,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Native(stage, code) => write!(f, "{stage} failed (FFmpeg {code})"),
-            Self::InvalidSize => f.write_str("invalid H.264 data size"),
+            Self::InvalidSize => f.write_str("invalid media size or track count"),
             Self::File(stage, cause) => write!(f, "{stage} failed ({cause})"),
         }
     }
@@ -92,23 +124,36 @@ pub(crate) struct Mux {
 }
 
 impl Mux {
-    /// Begin one stream using AVCDecoderConfigurationRecord and a new local
-    /// synchronous file. On failure both the context and file are released.
-    pub(crate) fn new(file: File, avcc: &[u8]) -> Result<Self, Error> {
+    /// Begin one synchronous file. An empty AVC configuration selects a
+    /// single-track M4A. Otherwise add the AAC tracks after the AVC stream.
+    pub(crate) fn new(file: File, avcc: &[u8], audio: &[Audio]) -> Result<Self, Error> {
         let size = i32::try_from(avcc.len()).map_err(|_| Error::InvalidSize)?;
+        let n = track_count(audio)?;
         let mut raw = ptr::null_mut();
-        // SAFETY: avcc covers size bytes and is copied before return. raw is
+        // SAFETY: Both slices cover the given lengths. C copies configuration
+        // before returning, never dereferencing empty slices. raw is
         // writable and unique. Only the borrowed handle remains in the context.
-        let code = unsafe { kw_open(file.as_raw_handle(), avcc.as_ptr(), size, &mut raw) };
-        check("MP4 header", code)?;
-        let context = Context(NonNull::new(raw).ok_or(Error::Native("MP4 allocation", code))?);
+        let code = unsafe {
+            kw_open(
+                file.as_raw_handle(),
+                avcc.as_ptr(),
+                size,
+                audio.as_ptr(),
+                n,
+                &mut raw,
+            )
+        };
+        check("container header", code)?;
+        let context =
+            Context(NonNull::new(raw).ok_or(Error::Native("container allocation", code))?);
         Ok(Self { context, file })
     }
 
-    /// Append one length-prefixed access unit. PTS equals DTS. Both time
-    /// arguments are 100 ns ticks relative to the first IDR.
+    /// Append an AVCC sample or raw AAC unit in DTS order. PTS equals DTS.
+    /// Both times use 100 ns ticks relative to the common output origin.
     pub(crate) fn write(
         &mut self,
+        stream: u32,
         packet: &[u8],
         pts: i64,
         duration: i64,
@@ -120,6 +165,7 @@ impl Mux {
         let code = unsafe {
             kw_write(
                 self.context.0.as_ptr(),
+                stream,
                 packet.as_ptr(),
                 size,
                 pts,
@@ -127,7 +173,7 @@ impl Mux {
                 idr.into(),
             )
         };
-        check("MP4 packet", code)
+        check("media packet", code)
     }
 
     /// Finalize and flush, retire FFmpeg, sync and check the handle close.
@@ -136,25 +182,36 @@ impl Mux {
         // and this is the sole trailer attempt before context destruction.
         let code = unsafe { kw_finish(self.context.0.as_ptr()) };
         drop(self.context);
-        check("MP4 trailer or flush", code)?;
+        check("container trailer or flush", code)?;
         self.file.sync_all().map_err(|e| Error::File("sync", e))?;
         close(self.file)
     }
 }
 
-/// Reopen the finished job through its supplied read handle. Verify one video
-/// track, exact sample count, duration, IDRs, decode and seeks at 15 and 29 s.
+/// Verify exact AAC track order, sample offsets, count and decode. A nonzero
+/// video count also requires AVC duration, IDRs, decode and seeks at 15 and 29 s.
 /// This runs after capture. CPU decoding checks the encoded file only.
-pub(crate) fn verify(file: File, expected_packets: u32) -> Result<(), Error> {
+pub(crate) fn verify(file: File, expected_packets: u32, audio: &[Audio]) -> Result<(), Error> {
+    let n = track_count(audio)?;
     let mut stage = 0;
-    // SAFETY: this thread owns the file and stage output. The verifier
+    // SAFETY: this thread owns the file and stage output. The audio
+    // slice stays valid for all n records throughout this call. The verifier
     // releases all decoder, demuxer and AVIO state before returning.
-    let code = unsafe { kw_verify(file.as_raw_handle(), expected_packets, &mut stage) };
+    let code = unsafe {
+        kw_verify(
+            file.as_raw_handle(),
+            expected_packets,
+            audio.as_ptr(),
+            n,
+            &mut stage,
+        )
+    };
     let action = match stage {
         1 => "full H.264 decode or timing",
         2 => "15 s seek and decode",
         3 => "29 s seek and decode",
-        _ => "MP4 metadata",
+        4 => "AAC metadata, timing or decode",
+        _ => "container metadata",
     };
     check(action, code)?;
     close(file)
@@ -179,14 +236,67 @@ mod tests {
                 .open(&path)
         };
         assert!(matches!(
-            Mux::new(create()?, &[1, 2]),
-            Err(Error::Native("MP4 header", _))
+            Mux::new(create()?, &[1, 2], &[]),
+            Err(Error::Native("container header", _))
         ));
         assert!(matches!(
-            verify(create()?, 1),
-            Err(Error::Native("MP4 metadata", _))
+            verify(create()?, 1, &[]),
+            Err(Error::Native("container metadata", _))
         ));
         assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    const MICROPHONE: Audio = Audio {
+        source: 1,
+        start_sample: 0,
+        units: 2,
+        asc: [0x11, 0x90],
+    };
+    // One stereo AAC-LC silence unit from the pinned SDK's anullsrc fixture.
+    const SILENCE: &[u8] = &[0x21, 0x10, 0, 0, 0, 0x1c];
+
+    #[test]
+    fn m4a_checks_label_count_and_trailer_before_publication() -> Result<(), crate::Error> {
+        use crate::output::Temp;
+        unsafe extern "C" {
+            fn kw_fail_trailer(mux: *mut c_void);
+        }
+        let dir = env::temp_dir().join(format!("kerwham-audio-{}", process::id()));
+        std::fs::create_dir(&dir)?;
+        for fail in [true, false] {
+            let (temp, file) = Temp::create(&dir)?;
+            let mut mux = Mux::new(file, &[], &[MICROPHONE])?;
+            mux.write(0, SILENCE, 0, 213333, true)?;
+            mux.write(0, SILENCE, 213333, 213334, true)?;
+            if fail {
+                // SAFETY: unique live test context. The callback only returns
+                // an error and retains no pointer beyond synchronous trailer I/O.
+                unsafe { kw_fail_trailer(mux.context.0.as_ptr()) };
+                assert!(matches!(
+                    mux.finish(),
+                    Err(Error::Native("container trailer or flush", _))
+                ));
+            } else {
+                mux.finish()?;
+                verify(temp.reopen()?, 0, &[MICROPHONE])?;
+                for wrong in [
+                    Audio {
+                        source: 0,
+                        ..MICROPHONE
+                    },
+                    Audio {
+                        units: 1,
+                        ..MICROPHONE
+                    },
+                ] {
+                    assert!(verify(temp.reopen()?, 0, &[wrong]).is_err());
+                }
+            }
+            drop(temp);
+            assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        }
+        std::fs::remove_dir(dir)?;
         Ok(())
     }
 }

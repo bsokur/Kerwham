@@ -85,18 +85,31 @@ void kw_free(Mux *m) {
     free(m);
 }
 
-int kw_open(HANDLE file, const uint8_t *avcc, int size, Mux **out) {
-    if (!sdk_matches()) return AVERROR(ENOSYS);
+// This proof accepts only two-byte AAC-LC AudioSpecificConfig at 48 kHz,
+// stereo. Keep one independent configuration and timeline per input.
+typedef struct {
+    uint32_t source, start_sample, units;
+    uint8_t asc[2];
+} Audio;
+_Static_assert(sizeof(Audio) == 16, "Rust Audio layout");
+static const char *const labels[] = { "Game", "Microphone", "Discord" };
+
+static int valid_audio(const Audio *a, uint32_t n, int video) {
+    if (n > 3 || (!video && n != 1)) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (a[i].source >= 3 || (i && a[i-1].source >= a[i].source)
+            || a[i].asc[0] != 0x11 || a[i].asc[1] != 0x90 || !a[i].units
+            || a[i].units > 1406 || a[i].start_sample > 30*48000 - 1024*a[i].units
+            || (!video && (a[i].start_sample || a[i].units > 703))) return 0;
+    }
+    return 1;
+}
+
+static int add_video(AVFormatContext *fmt, const uint8_t *avcc, int size) {
     if (size < 7 || size > 131072 || avcc[0] != 1 || (avcc[4] & 3) != 3)
         return AVERROR_INVALIDDATA;
-
-    Mux *m = calloc(1, sizeof(*m));
-    if (!m) return AVERROR(ENOMEM);
-    int ret = avformat_alloc_output_context2(&m->format, NULL, "mp4", NULL);
-    if (ret < 0) goto fail;
-    ret = AVERROR(ENOMEM);
-    AVStream *s = avformat_new_stream(m->format, NULL);
-    if (!s) goto fail;
+    AVStream *s = avformat_new_stream(fmt, NULL);
+    if (!s) return AVERROR(ENOMEM);
     s->time_base = clock_base;
     s->avg_frame_rate = (AVRational){60,1};
     s->sample_aspect_ratio = (AVRational){1,1};
@@ -114,38 +127,91 @@ int kw_open(HANDLE file, const uint8_t *avcc, int size, Mux **out) {
     p->color_space = AVCOL_SPC_BT709;
     p->field_order = AV_FIELD_PROGRESSIVE;
     p->extradata = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!p->extradata) goto fail;
+    if (!p->extradata) return AVERROR(ENOMEM);
     memcpy(p->extradata, avcc, (size_t)size);
     p->extradata_size = size; // owned by codecpar until avformat_free_context
+    return 0;
+}
+
+static int add_audio(AVFormatContext *fmt, const Audio *a, int first) {
+    AVStream *s = avformat_new_stream(fmt, NULL);
+    if (!s) return AVERROR(ENOMEM);
+    s->time_base = (AVRational){1,48000};
+    s->disposition = first ? AV_DISPOSITION_DEFAULT : 0;
+    AVCodecParameters *p = s->codecpar;
+    p->codec_type = AVMEDIA_TYPE_AUDIO;
+    p->codec_id = AV_CODEC_ID_AAC;
+    p->profile = AV_PROFILE_AAC_LOW;
+    p->sample_rate = 48000;
+    p->frame_size = 1024;
+    p->bit_rate = 128000;
+    av_channel_layout_default(&p->ch_layout, 2);
+    p->extradata = av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!p->extradata) return AVERROR(ENOMEM);
+    memcpy(p->extradata, a->asc, 2);
+    p->extradata_size = 2;
+    return av_dict_set(&s->metadata, "handler_name", labels[a->source], 0);
+}
+
+int kw_open(HANDLE file, const uint8_t *avcc, int size, const Audio *audio,
+            uint32_t n, Mux **out) {
+    if (!sdk_matches()) return AVERROR(ENOSYS);
+    if (!valid_audio(audio, n, size != 0)) return AVERROR_INVALIDDATA;
+    Mux *m = calloc(1, sizeof(*m));
+    if (!m) return AVERROR(ENOMEM);
+    AVDictionary *options = NULL;
+    // The iPod muxer checks the suffix for its M4A brand. Only custom AVIO
+    // performs I/O. No user path is passed to FFmpeg.
+    int ret = avformat_alloc_output_context2(&m->format, NULL, size ? "mp4" : "ipod",
+                                              size ? NULL : "audio.m4a");
+    if (ret < 0) goto fail;
+    if (size && (ret = add_video(m->format, avcc, size)) < 0) goto fail;
+    for (uint32_t i = 0; i < n; ++i) {
+        ret = add_audio(m->format, &audio[i], i == 0);
+        if (ret < 0) goto fail;
+    }
+    // Preserve nonzero audio starts in whole samples, including edit lists.
+    if (n) {
+        ret = av_dict_set(&options, "movie_timescale", "48000", 0);
+        if (ret < 0) goto fail;
+        ret = av_dict_set(&options, "use_editlist", "1", 0);
+        if (ret < 0) goto fail;
+    }
+    ret = AVERROR(ENOMEM);
     m->io = open_io(file, 1);
     m->packet = av_packet_alloc();
     if (!m->io || !m->packet) goto fail;
     m->format->pb = m->io;
     m->format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    ret = avformat_write_header(m->format, NULL);
+    ret = avformat_write_header(m->format, &options);
+    if (ret >= 0 && options) ret = AVERROR(EINVAL);
     if (ret >= 0) ret = m->io->error;
     if (ret < 0) goto fail;
     *out = m;
     return 0;
 fail:
+    av_dict_free(&options);
     kw_free(m);
     return ret;
 }
 
-int kw_write(Mux *m, const uint8_t *bytes, int size, int64_t pts, int64_t duration, int idr) {
-    if (size <= 0 || size > MAX_PACKET || pts < 0 || pts >= TARGET || duration <= 0
+int kw_write(Mux *m, uint32_t stream, const uint8_t *bytes, int size, int64_t pts, int64_t duration, int idr) {
+    if (stream >= m->format->nb_streams || size <= 0 || size > MAX_PACKET || pts < 0 || pts >= TARGET || duration <= 0
         || duration > TARGET - pts + TOLERANCE) return AVERROR(EINVAL);
+    AVStream *s = m->format->streams[stream];
+    if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && size > 8192) return AVERROR(EINVAL);
     AVPacket *p = m->packet;
     int ret = av_new_packet(p, size);
     if (ret < 0) return ret;
     // One bounded copy. av_write_frame borrows this padded reference-counted
-    // packet. Single stream means no interleaving queue is necessary.
+    // packet. Rust merges in DTS order so no interleaving queue is necessary.
     memcpy(p->data, bytes, (size_t)size);
     p->pts = p->dts = pts;
     p->duration = duration;
     p->flags = idr ? AV_PKT_FLAG_KEY : 0;
-    p->stream_index = 0;
-    av_packet_rescale_ts(p, clock_base, m->format->streams[0]->time_base);
+    p->stream_index = (int)stream;
+    av_packet_rescale_ts(p, clock_base, s->time_base);
+    p->duration = av_rescale_q(pts + duration, clock_base, s->time_base) - p->pts;
     ret = p->duration > 0 ? av_write_frame(m->format, p) : AVERROR_INVALIDDATA;
     av_packet_unref(p);
     return ret < 0 ? ret : m->io->error;
@@ -214,6 +280,10 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target) {
         ret = av_read_frame(fmt, p);
         int eof = ret == AVERROR_EOF;
         if (ret < 0 && !eof) goto done;
+        if (!eof && p->stream_index != 0) {
+            av_packet_unref(p); // the independent audio pass validated these packets
+            continue;
+        }
         if (!eof) {
             int idr = is_idr(p);
             if (idr < 0 || p->stream_index != 0 || (p->flags & AV_PKT_FLAG_CORRUPT)
@@ -267,10 +337,79 @@ done:
     return ret;
 }
 
-int kw_verify(HANDLE file, uint32_t count, uint32_t *stage) {
+// One decoder per audio stream. The raw AAC-LC profile in this proof
+// produces exactly one 1024-sample frame per packet with no decoder delay.
+static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint32_t n) {
+    AVCodecContext *ctx[3] = {0};
+    uint32_t seen[3] = {0};
+    AVPacket *p = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    int ret = AVERROR(ENOMEM);
+    if (!p || !frame || !codec) goto done;
+    for (uint32_t i = 0; i < n; ++i) {
+        AVStream *s = fmt->streams[video+i];
+        AVCodecParameters *par = s->codecpar;
+        const AVDictionaryEntry *tag = av_dict_get(s->metadata, "handler_name", NULL, 0);
+        if (s->id != s->index + 1 || s->disposition != (i ? 0 : AV_DISPOSITION_DEFAULT)
+            || !tag || strcmp(tag->value, labels[audio[i].source])
+            || par->codec_type != AVMEDIA_TYPE_AUDIO || par->codec_id != AV_CODEC_ID_AAC
+            || par->sample_rate != 48000 || par->ch_layout.nb_channels != 2
+            || par->extradata_size != 2 || !par->extradata || memcmp(par->extradata, audio[i].asc, 2)
+            || s->time_base.num != 1 || s->time_base.den != 48000
+            || s->nb_frames != audio[i].units || s->duration != (int64_t)audio[i].units * 1024)
+            goto invalid;
+        ret = AVERROR(ENOMEM);
+        ctx[i] = avcodec_alloc_context3(codec);
+        if (!ctx[i]) goto done;
+        ret = avcodec_parameters_to_context(ctx[i], par);
+        if (ret < 0) goto done;
+        ctx[i]->err_recognition = AV_EF_EXPLODE | AV_EF_BITSTREAM | AV_EF_BUFFER;
+        ret = avcodec_open2(ctx[i], codec, NULL);
+        if (ret < 0) goto done;
+    }
+    while ((ret = av_read_frame(fmt, p)) >= 0) {
+        if (video && p->stream_index == 0) {
+            av_packet_unref(p);
+            continue;
+        }
+        if (p->stream_index < video || (uint32_t)p->stream_index >= fmt->nb_streams) goto invalid;
+        unsigned i = (unsigned)(p->stream_index - video);
+        if (seen[i] >= audio[i].units || p->pts != p->dts || p->duration != 1024
+            || p->pts != audio[i].start_sample + 1024*seen[i] || p->size <= 0 || p->size > 8192
+            || (p->flags & AV_PKT_FLAG_CORRUPT)) goto invalid;
+        ret = avcodec_send_packet(ctx[i], p);
+        av_packet_unref(p);
+        if (ret < 0) goto done;
+        ret = avcodec_receive_frame(ctx[i], frame);
+        if (ret < 0) goto done;
+        if (frame->nb_samples != 1024 || frame->sample_rate != 48000
+            || frame->ch_layout.nb_channels != 2 || frame->decode_error_flags
+            || (frame->flags & AV_FRAME_FLAG_CORRUPT)) goto invalid;
+        av_frame_unref(frame);
+        seen[i]++;
+    }
+    if (ret != AVERROR_EOF) goto done;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (seen[i] != audio[i].units || avcodec_send_packet(ctx[i], NULL) < 0
+            || avcodec_receive_frame(ctx[i], frame) != AVERROR_EOF) goto invalid;
+    }
+    ret = video ? av_seek_frame(fmt, 0, 0, AVSEEK_FLAG_BACKWARD) : 0;
+    goto done;
+invalid:
+    ret = AVERROR_INVALIDDATA;
+done:
+    for (unsigned i = 0; i < 3; ++i) avcodec_free_context(&ctx[i]);
+    av_packet_free(&p);
+    av_frame_free(&frame);
+    return ret;
+}
+
+int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint32_t *stage) {
     *stage = 0;
     if (!sdk_matches()) return AVERROR(ENOSYS);
-    if (!count || count > 65536) return AVERROR_INVALIDDATA;
+    int video = count != 0;
+    if (!valid_audio(audio, n, video) || count > 65536) return AVERROR_INVALIDDATA;
     const AVInputFormat *mov = av_find_input_format("mov");
     if (!mov) return AVERROR_DEMUXER_NOT_FOUND;
     AVIOContext *io = open_io(file, 0);
@@ -281,15 +420,22 @@ int kw_verify(HANDLE file, uint32_t count, uint32_t *stage) {
         return AVERROR(ENOMEM);
     }
     fmt->pb = io;
-    fmt->max_streams = 1;
+    fmt->max_streams = (int)n + video;
     fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     int ret = avformat_open_input(&fmt, NULL, mov, NULL);
     if (ret < 0) goto done; // frees and nulls fmt on failure
     ret = AVERROR_INVALIDDATA;
-    if (fmt->nb_streams != 1) goto done;
+    if (fmt->nb_streams != n + video) goto done;
+    if (n) {
+        *stage = 4;
+        ret = check_audio(fmt, video, audio, n);
+        if (ret < 0 || !video) goto done;
+        *stage = 0;
+        ret = AVERROR_INVALIDDATA;
+    }
     AVStream *s = fmt->streams[0];
     AVCodecParameters *p = s->codecpar;
-    if (s->time_base.num <= 0 || s->time_base.den <= 0 || s->duration <= 0
+    if (s->id != 1 || s->time_base.num <= 0 || s->time_base.den <= 0 || s->duration <= 0
         || !(s->disposition & AV_DISPOSITION_DEFAULT) || s->nb_frames != count
         || p->codec_type != AVMEDIA_TYPE_VIDEO || p->codec_id != AV_CODEC_ID_H264
         || p->width != 1920 || p->height != 1080 || p->color_range != AVCOL_RANGE_MPEG
@@ -309,4 +455,15 @@ done:
     if (ret >= 0 && io->error < 0 && io->error != AVERROR_EOF) ret = io->error;
     close_io(&io);
     return ret;
+}
+
+// Only linked from Rust tests. Flush prior content, then fail actual AVIO
+// writes during av_write_trailer without closing a borrowed file handle.
+static int reject_write(void *file, const uint8_t *src, int size) {
+    (void)file; (void)src; (void)size;
+    return AVERROR(EIO);
+}
+void kw_fail_trailer(Mux *m) {
+    avio_flush(m->io);
+    m->io->write_packet = reject_write;
 }
