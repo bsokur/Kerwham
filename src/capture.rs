@@ -1,5 +1,7 @@
 //! Poll a three-frame free-threaded pool on the sole MTA media owner.
 //! Only source closure is a callback. It never enters D3D or retains a native frame.
+mod retire;
+
 use crate::{
     Error,
     encoder::Encoder,
@@ -412,7 +414,7 @@ fn session(
                 retired(active, revoked.map_err(Error::from)).and(check(&gate))
             }
         };
-        retired(result, session.Close().map_err(Error::from))
+        retired(result, retire::close(&session))
     })();
     let closed = pool.Close();
     println!("Kerwham capture stopped.");
@@ -456,12 +458,20 @@ impl Capture {
         run: impl FnOnce(&Direct3D11CaptureFramePool, &Gate) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let dxgi = self.device.cast::<IDXGIDevice>()?;
+        // SAFETY: owned reference on the sole immediate-context thread.
+        let immediate = unsafe { self.device.GetImmediateContext()? };
         // SAFETY: wrap this same live hardware device. The WinRT wrapper is owned
         // on the MTA and closed after session and frame pool on every return path.
         let wrapped =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?;
         retired(
-            session(source, &wrapped, self.size, mode, run),
+            session(source, &wrapped, self.size, mode, |pool, gate| {
+                let result = run(pool, gate);
+                // SAFETY: all frame leases have returned. Submit outstanding
+                // copies on their owning thread before retiring the session.
+                unsafe { immediate.Flush() };
+                result
+            }),
             wrapped.Close().map_err(Error::from),
         )
     }

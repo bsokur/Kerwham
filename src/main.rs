@@ -46,6 +46,7 @@ enum Error {
     Cancelled,
     Source(picker::Error),
     PickerWorker,
+    CaptureShutdown,
     Clock,
     ReplayTiming(timing::Fault),
     Size,
@@ -144,6 +145,7 @@ impl fmt::Display for Error {
             Self::Backlog => f.write_str("Writer overloaded. Retry on faster local storage"),
             Self::Cancelled => f.write_str("Canceled"),
             Self::Source(e) => e.fmt(f),
+            Self::CaptureShutdown => f.write_str("Windows could not close capture promptly. Recovery disabled"),
             Self::PickerWorker => f.write_str("Picker thread failed. Retry"),
             Self::ReplayTiming(fault) => write!(f, "{fault}. Capture stopped. Select the window again to retry"),
             Self::Clock => {
