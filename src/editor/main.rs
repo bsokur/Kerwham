@@ -10,6 +10,7 @@ mod job;
 #[path = "../desktop/palette.rs"]
 mod palette;
 mod render;
+mod runtime_check;
 mod sdk;
 mod ui;
 mod video;
@@ -126,6 +127,12 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().skip(1).eq(["--check-runtime"]) {
+        return match runtime_check::check() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     if let Err(e) = run() {
         // SAFETY: no native callbacks. The title and text outlive the modal call.
         unsafe {

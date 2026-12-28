@@ -117,9 +117,9 @@ $env:KERWHAM_FFMPEG = (Resolve-Path -LiteralPath (Read-Host 'FFmpeg SDK root')).
 cargo build --release --locked
 ```
 
-The [build script](build.rs) copies the Space Grotesk license and four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
+The [build script](build.rs) stages both media tools, seven DLLs and the Space Grotesk license alongside `kerwham.exe` and `kerwham-editor.exe` in `target\release`. Keep those files together on a local fixed drive. The SDK is only needed for building. If the SDK version check fails, compare the libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
 
-The same command builds `target\release\kerwham-editor.exe`. Keep both executables side by side. Leave the full SDK in place after building. The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe and their seven DLLs in the SDK's original `bin` directory. Rebuild after moving the SDK.
+The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe and their seven DLLs in its own folder and holds the verified files open until exit. It never searches `PATH` for a replacement. Run `kerwham-editor.exe --check-runtime` and wait for exit code 0 to verify Precise MP4 and MP3 export with generated media.
 
 ## Desktop controls
 

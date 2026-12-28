@@ -10,8 +10,9 @@ mod storage;
 mod tests;
 
 pub(super) use budget::limit;
+pub(super) use output::identity;
 pub(super) use publish::Output;
-pub(super) use storage::usage;
+pub(super) use storage::{Folder, usage};
 
 use crate::{Error, Job, Result};
 use std::{
@@ -210,7 +211,7 @@ fn candidate(path: &Path) -> Option<&str> {
     Some(name)
 }
 
-fn read_only(path: &Path) -> Result<File> {
+pub(super) fn read_only(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)

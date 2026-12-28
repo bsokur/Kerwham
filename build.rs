@@ -4,6 +4,49 @@
 fn main() {}
 
 #[cfg(feature = "native")]
+fn stage(source: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{Read, Seek},
+    };
+
+    // Repair removed or modified outputs on the next build. A running editor
+    // holds read leases, so leave identical DLLs and helpers untouched.
+    println!("cargo:rerun-if-changed={}", dest.display());
+    let mut input = fs::File::open(source)?;
+    if dest.try_exists()? {
+        let mut current = fs::File::open(dest)?;
+        let size = input.metadata()?.len();
+        if current.metadata()?.len() == size {
+            let mut a = [0; 64 * 1024];
+            let mut b = [0; 64 * 1024];
+            loop {
+                let n = input.read(&mut a)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                current.read_exact(&mut b[..n])?;
+                if a[..n] != b[..n] {
+                    break;
+                }
+            }
+        }
+    }
+    // Replace a stale file without truncating an in-use DLL or writing
+    // through a pre-existing link. No partially staged file is executable.
+    let temp = dest.with_extension(format!("{}.tmp", std::process::id()));
+    input.rewind()?;
+    let mut output = fs::File::create_new(&temp)?;
+    let result = std::io::copy(&mut input, &mut output);
+    drop(output);
+    if let Err(error) = result.and_then(|_| fs::rename(&temp, dest)) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, fs, path::PathBuf};
 
@@ -20,10 +63,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !sdk.is_absolute() {
         return Err("KERWHAM_FFMPEG must be absolute".into());
     }
-    println!(
-        "cargo:rustc-env=KERWHAM_TOOLS={}",
-        sdk.join("bin").display()
-    );
     for dir in ["include", "lib", "bin"] {
         println!("cargo:rerun-if-changed={}", sdk.join(dir).display());
     }
@@ -56,17 +95,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-lib=dylib={library}");
     }
 
-    // Cargo builds under profile/build/.../out. Stage the reviewed DLLs by
-    // the executable and in the test search directory, without editing PATH.
+    // Cargo builds under profile/build/.../out. Only test harnesses need
+    // this path. The shipped editor locates its own siblings at runtime.
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);
     let profile = out
         .ancestors()
         .find(|p| p.ends_with("build"))
         .and_then(|dir| dir.parent())
         .ok_or("unexpected Cargo output path")?;
+    println!("cargo:rustc-env=KERWHAM_TOOLS={}", profile.display());
     // The desktop embeds the unmodified Space Grotesk faces for process-local use.
     println!("cargo:rerun-if-changed=brand/fonts/OFL.txt");
-    fs::copy("brand/fonts/OFL.txt", profile.join("SpaceGrotesk-OFL.txt"))?;
+    stage(
+        "brand/fonts/OFL.txt".as_ref(),
+        &profile.join("SpaceGrotesk-OFL.txt"),
+    )?;
     let deps = profile.join("deps");
     fs::create_dir_all(&deps)?;
     for name in [
@@ -75,10 +118,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "avutil-61.dll",
         "swresample-7.dll",
     ] {
-        let source = sdk.join("bin").join(name);
-        for dir in [profile, deps.as_path()] {
-            fs::copy(&source, dir.join(name))?;
-        }
+        stage(&sdk.join("bin").join(name), &profile.join(name))?;
+        stage(&profile.join(name), &deps.join(name))?;
+    }
+    for name in [
+        "avdevice-63.dll",
+        "avfilter-12.dll",
+        "swscale-10.dll",
+        "ffmpeg.exe",
+        "ffprobe.exe",
+    ] {
+        stage(&sdk.join("bin").join(name), &profile.join(name))?;
     }
     Ok(())
 }

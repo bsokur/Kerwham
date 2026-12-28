@@ -93,17 +93,17 @@ impl Job {
         read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.check()?;
-        sdk::check()?;
+        let bin = sdk::verified_bin()?;
         self.check()?;
-        let mut cmd = Command::new(sdk::bin().join(tool.name()));
-        cmd.current_dir(sdk::bin())
+        let mut cmd = Command::new(bin.join(tool.name()));
+        cmd.current_dir(bin)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear()
-            .env("PATH", sdk::bin());
+            .env("PATH", bin);
         for k in [
             "SystemRoot",
             "WINDIR",
