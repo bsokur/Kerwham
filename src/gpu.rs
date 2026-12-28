@@ -49,6 +49,7 @@ fn fit(size: SizeInt32, quality: Profile) -> Result<RECT, Error> {
 }
 
 pub(crate) struct Converter {
+    device: ID3D11Device,
     video: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
@@ -57,8 +58,18 @@ pub(crate) struct Converter {
     output: [u32; 2],
     immediate: ID3D11DeviceContext,
     bgra: ID3D11Texture2D,
+    stream: D3D11_VIDEO_PROCESSOR_STREAM,
     initialized: bool,
 }
+
+impl Drop for Converter {
+    fn drop(&mut self) {
+        // The binding uses ManuallyDrop. Release the one owned input view
+        // on this MTA before the BGRA texture and its device go away.
+        drop(self.stream.pInputSurface.take());
+    }
+}
+
 impl Converter {
     pub(crate) fn new(
         device: &ID3D11Device,
@@ -142,6 +153,15 @@ impl Converter {
                 return Err(Error::Device);
             }
             let processor = video.CreateVideoProcessor(&formats, 0)?;
+            // The source view always addresses our own BGRA target. Only
+            // the pixels change between capture updates and heartbeats.
+            let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut view = None;
+            video.CreateVideoProcessorInputView(&bgra, &formats, &read, Some(&mut view))?;
+            let view = view.ok_or(Error::Device)?;
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, desc.InputFrameFormat);
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
@@ -156,6 +176,7 @@ impl Converter {
                 dest.bottom - dest.top
             );
             Ok(Self {
+                device: device.clone(),
                 video,
                 context,
                 processor,
@@ -164,6 +185,11 @@ impl Converter {
                 output: [desc.OutputWidth, desc.OutputHeight],
                 immediate,
                 bgra,
+                stream: D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: ManuallyDrop::new(Some(view)),
+                    ..Default::default()
+                },
                 initialized: false,
             })
         }
@@ -186,10 +212,10 @@ impl Converter {
         self.initialized = false;
         let mut a = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: exclusive descriptor and live source on the media MTA.
-        // GetDevice returns owned COM references released here.
+        // GetDevice returns an owned COM reference released here.
         unsafe {
             src.GetDesc(&mut a);
-            if src.GetDevice()? != self.processor.GetDevice()? {
+            if src.GetDevice()? != self.device {
                 return Err(Error::Device);
             }
         }
@@ -228,7 +254,7 @@ impl Converter {
         // The local descriptor and returned device references do not escape.
         unsafe {
             dst.GetDesc(&mut b);
-            if dst.GetDevice()? != self.processor.GetDevice()? {
+            if dst.GetDevice()? != self.device {
                 return Err(Error::Device);
             }
         }
@@ -239,10 +265,6 @@ impl Converter {
         {
             return Err(Error::Size);
         }
-        let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
         let write = if b.ArraySize == 1 {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -260,44 +282,27 @@ impl Converter {
                 },
             }
         };
-        let mut input = None;
         let mut output = None;
-        // SAFETY: checked dimensions, devices and subresources above. Both
-        // texture owners live through the synchronous command submission. D3D
-        // orders GPU use on this context. These out-slots own their references.
+        // SAFETY: checked devices, dimensions and slice. The immutable stream
+        // owns the input view and has no temporal references. D3D orders GPU
+        // work on this context. The output view releases on every path before
+        // the caller can return its NV12 lease to the sample allocator.
         unsafe {
-            self.video.CreateVideoProcessorInputView(
-                &self.bgra,
-                &self.formats,
-                &read,
-                Some(&mut input),
-            )?;
             self.video.CreateVideoProcessorOutputView(
                 dst,
                 &self.formats,
                 &write,
                 Some(&mut output),
             )?;
-        }
-        let output = output.ok_or(Error::Device)?;
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(Some(input.ok_or(Error::Device)?)),
-            ..Default::default()
-        };
-        // SAFETY: exactly one initialized stream with no temporal references.
-        // The binding models the view as ManuallyDrop. Reclaim it exactly once
-        // after Blt, including on HRESULT failure, before the frame can close.
-        let result = unsafe {
+            let output = output.ok_or(Error::Device)?;
             self.context.VideoProcessorBlt(
                 &self.processor,
                 &output,
                 0,
-                std::slice::from_ref(&stream),
-            )
-        };
-        drop(ManuallyDrop::into_inner(stream.pInputSurface));
-        Ok(result?)
+                std::slice::from_ref(&self.stream),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -371,9 +376,26 @@ mod tests {
     fn hardware_blit_uses_one_device() -> Result<(), Error> {
         let device = crate::capture::device()?;
         let mut converter = cached_fixture(&device)?;
+        let view = converter
+            .stream
+            .pInputSurface
+            .as_ref()
+            .ok_or(Error::Device)?
+            .clone();
+        let other = crate::capture::device()?;
+        assert!(matches!(
+            converter.convert(&target(&other)?, 0),
+            Err(Error::Device)
+        ));
         // The temporary shader-only source above has gone away. A heartbeat
         // must still work with a different output allocation on this device.
-        converter.convert(&target(&device)?, 0)
+        let dst = target(&device)?;
+        converter.convert(&dst, 0)?;
+        assert_eq!(converter.stream.pInputSurface.as_ref(), Some(&view));
+        // Even a live input view must not expose stale pixels after a bad update.
+        assert!(matches!(converter.remember(&dst), Err(Error::Size)));
+        assert!(matches!(converter.convert(&dst, 0), Err(Error::Device)));
+        Ok(())
     }
 
     #[test]
