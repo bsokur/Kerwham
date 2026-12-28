@@ -142,6 +142,72 @@ fn caption(form: &Form, id: u16) -> Result<String, Error> {
 }
 
 #[test]
+fn video_menus_keep_auto_or_manual_bitrate_across_size_and_rate_changes() {
+    let standard = Quality::default();
+    assert_eq!(standard.resolution(), Resolution::P1080);
+    assert_eq!(standard.fps(), 60);
+    assert_eq!(standard.bitrate(), Bitrate::Auto);
+    let (labels, sizes) = video_choices(HEIGHT_CHOICE, standard);
+    assert_eq!(labels, ["Native", "720p", "1080p", "1440p", "4K"]);
+    for (request, size) in sizes.iter().zip(Resolution::ALL) {
+        assert_eq!(request.resolution(), size);
+        assert_eq!(request.fps(), 60);
+        assert_eq!(request.bitrate(), Bitrate::Auto);
+        assert!(request.valid());
+    }
+    let (labels, rates) = video_choices(BITRATE, sizes[4]);
+    assert_eq!(labels[0], "Auto");
+    assert_eq!(labels[20], "20 Mb/s");
+    assert_eq!(labels[21], "25 Mb/s");
+    assert!(rates.iter().all(|q| q.valid()));
+    let manual = rates[rates.len() - 1];
+    assert_eq!(manual.bitrate(), Bitrate::Manual(60));
+    let slow = video_choices(FPS, manual).1[0];
+    assert_eq!(slow.fps(), 30);
+    assert_eq!(slow.resolution(), Resolution::P2160);
+    let native = video_choices(HEIGHT_CHOICE, slow).1[0];
+    assert_eq!(native.bitrate(), Bitrate::Manual(60));
+    assert_eq!(native.resolution(), Resolution::Native);
+    assert_eq!(native.fps(), 30);
+    let auto = video_choices(BITRATE, native).1[0];
+    assert_eq!(auto.bitrate(), Bitrate::Auto);
+    assert_eq!(auto.resolution(), Resolution::Native);
+    assert_eq!(auto.fps(), 30);
+    assert_eq!(
+        video_choices(PRESET, native).1,
+        [standard, Quality::Economy, native]
+    );
+}
+
+#[test]
+#[ignore = "isolated native Settings controls with simulated video targets"]
+fn video_settings_show_the_ceiling_then_the_live_target() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    app.command(ADVANCED)?;
+    assert_eq!(caption(&app.form, HEIGHT_CHOICE)?, "Size    1080p");
+    assert!(caption(&app.form, BITRATE)?.contains("Auto"));
+    app.draft.quality = video_choices(HEIGHT_CHOICE, app.draft.quality).1[0];
+    app.preferences()?;
+    assert_eq!(caption(&app.form, HEIGHT_CHOICE)?, "Size    Native");
+    let cap = caption(&app.form, PREVIEW)?;
+    assert!(cap.contains("45 Mb/s"));
+    app.status.fps = 60;
+    app.status.mbps = 10;
+    app.estimate()?;
+    assert!(caption(&app.form, PREVIEW)?.contains("10 Mb/s"));
+    assert_eq!(caption(&app.form, PREVIEW)?, caption(&app.form, ESTIMATE)?);
+    app.sync()?;
+    assert_eq!(caption(&app.form, PREVIEW)?, cap);
+    app.command(APPLY)?;
+    let restored = Settings::load(&app.file, root.clone())?;
+    assert_eq!(restored.quality, app.draft.quality);
+    fs::remove_file(&app.file)?;
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 fn audio_source_menu_keeps_the_correct_ids_when_tracks_are_hidden() -> Result<(), Error> {
     use crate::{
         identity::Application,

@@ -7,7 +7,11 @@ Standard is the acceptance workload. The reference tests use one game track. All
 | Standard | 1080p60 at 10 Mb/s | AAC 128 kb/s | 151.92 MB / 144.88 MiB |
 | Economy | 720p30 at 4 Mb/s | AAC 128 kb/s | 61.92 MB / 59.05 MiB |
 
-Custom settings allow 720p or 1080p, 30 or 60 fps, 1-20 Mb/s video and 15-300 seconds. Estimate bytes using total bit rate × seconds ÷ 8, including 128 kb/s per original source and 160 kb/s when a playback mix is present. Standard with five originals and a playback mix requires 162 MB for two minutes before overhead. Also estimate the packet limit at one packet per video frame and 46.875 packets per second per AAC stream.
+The table uses full-size sources. Live replay fits the source within the selected ceiling, preserving its shape without enlarging it. Native keeps the window dimensions up to 3840 × 2160. Use even output dimensions for NV12. Limit source textures to 5,120 pixels per side and 8,847,360 pixels total before allocation.
+
+Auto selects a target once per recording generation. At 720p, 1080p, 1440p and 4K, the targets in Mb/s are 4, 6, 12 and 30 at 30 fps, or 6, 10, 18 and 45 at 60 fps. Interpolate linearly by pixel count from zero through these points, rounding to the nearest whole Mb/s with a minimum of 1. A manual target of 1–60 Mb/s stays fixed across rate changes.
+
+Estimate the 15–300 second request using the maximum output before selection and the resolved target during capture. Estimate bytes using total bit rate × seconds ÷ 8, including 128 kb/s per original source and 160 kb/s when a playback mix is present. Standard with five originals and a playback mix requires 162 MB for two minutes before overhead. Also estimate the packet limit at one packet per video frame and 46.875 packets per second per AAC stream.
 
 The hard 176 MiB cap leaves 31.12 MiB above Standard for keyframe alignment, variation and pinned bytes. At 20 Mb/s with three tracks, estimate 72.4 seconds before overhead. Warn before applying a longer request and show actual coverage.
 

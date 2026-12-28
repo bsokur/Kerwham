@@ -1,6 +1,6 @@
 //! BGRA to limited-range NV12 on the capture device's video processor.
 //! Only the MTA owner issues immediate-context work.
-use crate::{Error, quality::Quality};
+use crate::{Error, quality::Profile};
 use std::mem::ManuallyDrop;
 use windows::{
     Graphics::SizeInt32,
@@ -14,9 +14,22 @@ use windows::{
 const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 
-fn fit(size: SizeInt32, quality: Quality) -> Result<RECT, Error> {
+fn fit(size: SizeInt32, quality: Profile) -> Result<RECT, Error> {
     let (w, h) = (size.Width, size.Height);
-    if !quality.valid() || !(2..=1920).contains(&w) || !(2..=1080).contains(&h) {
+    if let Some(input) = quality.source() {
+        // Live replay already fitted both axes to an even NV12 output.
+        // Fitting a second time would add bars to rounded, non-16:9 sizes.
+        if [w, h] != input {
+            return Err(Error::Size);
+        }
+        let [right, bottom] = quality.size().map(i32::from);
+        return Ok(RECT {
+            right,
+            bottom,
+            ..Default::default()
+        });
+    }
+    if !(2..=1920).contains(&w) || !(2..=1080).contains(&h) {
         return Err(Error::Size);
     }
     let [out_w, out_h] = quality.size().map(i32::from);
@@ -50,7 +63,7 @@ impl Converter {
     pub(crate) fn new(
         device: &ID3D11Device,
         size: SizeInt32,
-        quality: Quality,
+        quality: Profile,
     ) -> Result<Self, Error> {
         let dest = fit(size, quality)?;
         let [width, height] = quality.size();
@@ -321,7 +334,7 @@ mod tests {
                 Width: 640,
                 Height: 480,
             },
-            Quality::Standard,
+            Profile::DIAGNOSTIC,
         )?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
@@ -375,7 +388,7 @@ mod tests {
         let dxgi = device.cast::<IDXGIDevice>()?;
         // SAFETY: the device and owned adapter references outlive the LUID query.
         let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
-        let mut encoder = Encoder::new(&device, luid, Quality::Standard)?;
+        let mut encoder = Encoder::new(&device, luid, Profile::DIAGNOSTIC)?;
         let result = (|| {
             let mut avc = Avc::default();
             let mut scratch = Vec::new();
@@ -416,13 +429,36 @@ mod tests {
     }
 
     #[test]
+    fn recheck_source_before_allocating_live_textures() -> Result<(), Error> {
+        let profile = crate::quality::Quality::Standard
+            .resolve([3440, 1440])
+            .ok_or(Error::Size)?;
+        let mut window = SizeInt32 {
+            Width: 3440,
+            Height: 1440,
+        };
+        assert_eq!(
+            fit(window, profile)?,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 804
+            }
+        );
+        window.Width -= 1;
+        assert!(matches!(fit(window, profile), Err(Error::Size)));
+        Ok(())
+    }
+
+    #[test]
     fn aspect_fit_centers_even_letterbox_and_pillarbox() -> Result<(), Error> {
         let full = SizeInt32 {
             Width: 1920,
             Height: 1080,
         };
         assert_eq!(
-            fit(full, Quality::Standard)?,
+            fit(full, Profile::DIAGNOSTIC)?,
             RECT {
                 left: 0,
                 top: 0,
@@ -431,7 +467,12 @@ mod tests {
             }
         );
         assert_eq!(
-            fit(full, Quality::Economy)?,
+            fit(
+                full,
+                crate::quality::Quality::Economy
+                    .resolve([1920, 1080])
+                    .ok_or(Error::Size)?
+            )?,
             RECT {
                 left: 0,
                 top: 0,
@@ -445,13 +486,15 @@ mod tests {
                     Width: 800,
                     Height: 600
                 },
-                Quality::Economy
+                crate::quality::Quality::Economy
+                    .resolve([800, 600])
+                    .ok_or(Error::Size)?
             )?,
             RECT {
-                left: 160,
+                left: 0,
                 top: 0,
-                right: 1120,
-                bottom: 720
+                right: 800,
+                bottom: 600
             }
         );
         assert_eq!(
@@ -460,7 +503,7 @@ mod tests {
                     Width: 800,
                     Height: 600
                 },
-                Quality::Standard
+                Profile::DIAGNOSTIC
             )?,
             RECT {
                 left: 240,
@@ -475,7 +518,7 @@ mod tests {
                     Width: 1920,
                     Height: 800
                 },
-                Quality::Standard
+                Profile::DIAGNOSTIC
             )?,
             RECT {
                 left: 0,
@@ -490,7 +533,7 @@ mod tests {
                     Width: 0,
                     Height: i32::MAX
                 },
-                Quality::Standard
+                Profile::DIAGNOSTIC
             )
             .is_err()
         );

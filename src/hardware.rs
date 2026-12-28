@@ -3,7 +3,7 @@ use crate::{
     Error, capture,
     encoder::{Encoder, Packet},
     gpu::Converter,
-    quality::Quality,
+    quality::{Profile, Quality},
     timing::SECOND,
 };
 use std::time::{Duration, Instant};
@@ -46,22 +46,36 @@ pub(crate) fn synthetic(
     cancel: Option<i64>,
     sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    synthetic_profile(Quality::Standard, 30, cancel, sink)
+    synthetic_profile(Quality::Standard, [1920, 1080], 30, cancel, sink)
 }
 
 pub(crate) fn synthetic_profile(
     quality: Quality,
+    source: [u32; 2],
     seconds: u8,
     cancel: Option<i64>,
     sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    // The synthetic tile and sync flash require at least a 720p canvas.
+    if !(1280..=3840).contains(&source[0]) || !(720..=2160).contains(&source[1]) {
+        return Err(Error::Size);
+    }
+    let profile = quality.resolve(source).ok_or(Error::Size)?;
     let device = capture::device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
     // SAFETY: Same device for upload, conversion and encoding. The owning
     // thread keeps the device alive across all test sessions.
     let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
-    let mut encoder = Encoder::new(&device, luid, quality)?;
-    let result = generate(&device, &mut encoder, quality, seconds, cancel, sink);
+    let mut encoder = Encoder::new(&device, luid, profile)?;
+    let result = generate(
+        &device,
+        &mut encoder,
+        profile,
+        source,
+        seconds,
+        cancel,
+        sink,
+    );
     let closed = encoder.close().map_err(Error::from);
     if result.is_err() && closed.is_err() {
         use std::io::Write;
@@ -70,17 +84,16 @@ pub(crate) fn synthetic_profile(
     result.and(closed)
 }
 
-fn draw(pixels: &mut [u32], frame: i64) {
+fn draw(pixels: &mut [u32], width: usize, frame: usize) {
     // One moving tile and a separate 100 ms sync flash every five seconds.
-    let x = ((frame * 7) % (1920 - 160)) as usize;
-    let y = 240 + ((frame * 3) % 660) as usize;
+    let x = (frame * 7) % (width - 160);
+    let y = 240 + (frame * 3) % (pixels.len() / width - 420);
     pixels.fill(0xff182030);
-    let (rows, _) = pixels.as_chunks_mut::<1920>();
-    for row in rows.iter_mut().skip(y).take(160) {
+    for row in pixels.chunks_exact_mut(width).skip(y).take(160) {
         row[x..x + 160].fill(0xff40c090);
     }
     if (60..66).contains(&(frame % 300)) {
-        for row in rows.iter_mut().take(128) {
+        for row in pixels.chunks_exact_mut(width).take(128) {
             row[..128].fill(0xffffffff);
         }
     }
@@ -89,24 +102,25 @@ fn draw(pixels: &mut [u32], frame: i64) {
 fn generate(
     device: &ID3D11Device,
     encoder: &mut Encoder,
-    quality: Quality,
+    profile: Profile,
+    [width, height]: [u32; 2],
     seconds: u8,
     cancel: Option<i64>,
     mut sink: impl FnMut(Packet) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let fps = i64::from(quality.fps());
+    let fps = i64::from(profile.fps());
     let total = i64::from(seconds) * fps;
     let mut converter = Converter::new(
         device,
         SizeInt32 {
-            Width: 1920,
-            Height: 1080,
+            Width: width as i32,
+            Height: height as i32,
         },
-        quality,
+        profile,
     )?;
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: 1920,
-        Height: 1080,
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -125,7 +139,7 @@ fn generate(
         device.GetImmediateContext()?
     };
     let texture = texture.ok_or(Error::Device)?;
-    let mut pixels = vec![0u32; 1920 * 1080];
+    let mut pixels = vec![0u32; (width * height) as usize];
     let (mut submitted, mut received) = (0i64, 0i64);
     let (mut last_idr, mut peak_bytes) = (0i64, 0usize);
     let start = Instant::now();
@@ -159,11 +173,12 @@ fn generate(
         if submitted < total
             && let Some(input) = encoder.acquire()?
         {
-            draw(&mut pixels, submitted * 60 / fps);
+            draw(&mut pixels, width as usize, (submitted * 60 / fps) as usize);
             // SAFETY: The synchronous upload reads exactly the initialized
-            // BGRA plane at a pitch of 1920 * 4 bytes. No CPU readback.
+            // BGRA plane at a pitch of width * 4 bytes. The checked source
+            // bounds cover both the texture and pixel buffer. No CPU readback.
             unsafe {
-                context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), 1920 * 4, 0);
+                context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), width * 4, 0);
             }
             converter.blit(&texture, input.texture(), input.subresource())?;
             encoder.submit(input, submitted * SECOND / fps)?;

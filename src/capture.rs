@@ -7,7 +7,7 @@ use crate::{
     encoder::Encoder,
     gpu::Converter,
     picker::{self, Source},
-    quality::Quality,
+    quality::Profile,
     stop::{self, Gate},
     timing::{Clock, Decision},
 };
@@ -436,12 +436,11 @@ pub(crate) struct Capture {
 /// Open the same hardware and format for both window capture paths.
 pub(crate) fn setup(
     source: &Source,
-    quality: Quality,
+    quality: Profile,
 ) -> Result<(Capture, Converter, Encoder), Error> {
     let size = source.item().Size()?;
-    if !(2..=1920).contains(&size.Width) || !(2..=1080).contains(&size.Height) {
-        return Err(Error::Size);
-    }
+    // Converter::new rechecks this snapshot against the resolved source
+    // before allocating textures or starting the WGC pool.
     // Hybrid desktops can be composed on a different GPU. Bind all three
     // application stages to the same high-performance device from the start.
     let display = source.adapter()?;
@@ -488,7 +487,7 @@ impl Capture {
 }
 
 pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
-    let (capture, converter, encoder) = setup(source, Quality::Standard)?;
+    let (capture, converter, encoder) = setup(source, Profile::DIAGNOSTIC)?;
     let mut pipeline = Pipeline::new(converter, encoder, writer);
     let result = capture
         .stream(source, Mode::VideoOnly, |pool, gate| {

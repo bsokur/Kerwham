@@ -21,7 +21,7 @@ fn system_session_maps_both_shortcuts_and_preserves_individual_choices() -> Resu
     ] {
         settings.system_chosen = selected;
         let opts = recording_options(&settings)?;
-        let format = opts.format(KEY, opts.quality)?;
+        let format = opts.format(KEY, opts.quality.size())?;
         assert_eq!(opts.enabled, [true, true, false]);
         assert_eq!(opts.sound_save(), Some(kind));
         assert_eq!(
@@ -46,7 +46,7 @@ fn system_session_maps_both_shortcuts_and_preserves_individual_choices() -> Resu
         Some([None, None, Some(100), Some(100), None])
     );
     assert_eq!(
-        apps.format(KEY, apps.quality)?.label(Source::App1),
+        apps.format(KEY, apps.quality.size())?.label(Source::App1),
         "App 1 - Chat.exe"
     );
     Ok(())

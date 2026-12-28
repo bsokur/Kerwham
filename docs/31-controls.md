@@ -7,8 +7,8 @@ Keep a short first-run path. The Kerwham tray shows status, available history, S
 | Setting | Default | Options and feedback |
 | --- | --- | --- |
 | Games | Manual, sign-in off | Choose Manual, Approved games or All detected games independently of sign-in. Review approvals and exclusions. Show detection status and provide pause and resume. |
-| Quality | Standard | Standard uses 1080p60 at 10 Mb/s. Economy uses 720p30 at 4 Mb/s. Both require hardware H.264. |
-| Custom | Inactive | Choose 720p or 1080p, 30 or 60 fps and a target of 1 to 20 Mb/s in whole steps. Validate against the actual encoder. |
+| Quality | Standard | Standard caps output at 1080p60. Economy caps it at 720p30. Both use [Auto bitrate](10-budgets.md) and hardware H.264. |
+| Custom | Inactive | Choose Native, 720p, 1080p, 1440p or 4K and 30 or 60 fps. Choose Auto or a fixed target from 1 to 20 Mb/s in whole steps, then 25 to 60 in steps of five. Validate the resolved dimensions and bitrate against the encoder and show them during recording. |
 | History | 120 seconds | Accept 15 to 300 whole seconds. Show estimated seconds before applying, plus the measured playable window while recording. |
 | Audio | Individual apps, game only | Choose Individual apps, Automatic tracks or All system audio on Audio mixer. Confirm the scope for automatic app discovery or one selected output, including browser tabs and calls. Keep the microphone independent in all three modes. **Save settings** can [remember each input](26-voice-tracks.md#remembering-a-voice-input) after confirmation. Choose up to two dedicated apps on **Audio mixer** and check one or more enabled sources under **F9 audio sources**. |
 | F8 playback | Game or System audio and Microphone at 100% when recorded | While idle, use **Audio mixer** to set **In mix** and **Volume %** (0–200) per source. App inclusion starts off. Show peak protection and keep all recorded originals. |

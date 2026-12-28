@@ -35,7 +35,7 @@ fn automatic_options_keep_the_microphone_independent_and_ignore_individual_grant
         options.sound_levels(),
         Some([Some(100), None, Some(100), Some(100), Some(100)])
     );
-    let format = options.format(KEY, options.quality)?;
+    let format = options.format(KEY, options.quality.size())?;
     assert!(format.has_mix() && format.has_sound_mix());
     assert_eq!(format.label(Source::Game), "Game");
     for slot in Source::AUTOMATIC {
@@ -55,7 +55,7 @@ fn automatic_options_keep_the_microphone_independent_and_ignore_individual_grant
     );
     let mut bad = recording_options(&s)?;
     bad.system = Some("other".into());
-    assert!(bad.format(KEY, bad.quality).is_err());
+    assert!(bad.format(KEY, bad.quality.size()).is_err());
     Ok(())
 }
 

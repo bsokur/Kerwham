@@ -150,13 +150,17 @@ impl Format {
     /// first hardware AVC configuration. Video admission remains unavailable.
     ///
     /// # Errors
-    /// Rejects unsupported sizes or an incompatible AudioSpecificConfig.
+    /// Both dimensions must be even and at least two pixels, with a maximum
+    /// of 3840 × 2160. Rejects an incompatible AudioSpecificConfig.
     pub fn awaiting_video(
         key: Key,
         size: [u16; 2],
         audio: [Option<[u8; 2]>; 3],
     ) -> Result<Self, Error> {
-        if !matches!(size, [1280, 720] | [1920, 1080])
+        let [width, height] = size;
+        if !(2..=3840).contains(&width)
+            || !(2..=2160).contains(&height)
+            || (width | height) & 1 != 0
             || audio.iter().flatten().any(|c| *c != [0x11, 0x90])
         {
             return Err(Error::Format);
@@ -175,8 +179,8 @@ impl Format {
     /// Copy the decoder configuration once. `audio` follows [Source::BASE].
     ///
     /// # Errors
-    /// Requires 720p or 1080p, one SPS/PPS pair and raw 48 kHz stereo AAC-LC
-    /// for each enabled source. The adapter verifies the negotiated dimensions.
+    /// Requires the dimensions and AAC configuration of [Self::awaiting_video]
+    /// and one SPS/PPS pair. The adapter verifies the negotiated dimensions.
     pub fn new(
         key: Key,
         size: [u16; 2],
@@ -631,6 +635,37 @@ impl Packet {
 mod tests {
     use super::*;
     use crate::fixture::*;
+
+    #[test]
+    fn replay_keeps_even_output_dimensions_through_avc_startup() -> Result<(), Error> {
+        let key = Key::new(1, 1);
+        for size in [
+            [2, 2],
+            [320, 180],
+            [1366, 768],
+            [1080, 1920],
+            [2560, 1440],
+            [3440, 1440],
+            [3840, 2160],
+        ] {
+            let format = Format::awaiting_video(key, size, [None; 3])?;
+            assert_eq!(format.configured(AVC)?.size(), size);
+        }
+        for size in [
+            [0, 2],
+            [2, 0],
+            [1279, 720],
+            [1920, 1079],
+            [3842, 1080],
+            [1280, 2162],
+        ] {
+            assert!(matches!(
+                Format::new(key, size, AVC, [None; 3]),
+                Err(Error::Format)
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn system_audio_is_exclusive_and_keeps_its_label_after_video_start() -> Result<(), Error> {

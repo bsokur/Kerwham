@@ -19,6 +19,8 @@ pub(crate) struct Status {
     pub(crate) frozen: bool,
     pub(crate) published: u64,
     pub(crate) fps: u32,
+    pub(crate) size: [u16; 2],
+    pub(crate) mbps: u32,
     pub(crate) history: u16,
     pub(crate) metrics: Option<metrics::Sample>,
     pub(crate) game: Option<Arc<crate::approvals::Game>>,
@@ -149,6 +151,8 @@ impl Bridge {
         if self.queued.load(Ordering::Acquire) == 0 && !self.cancelled() {
             status.line = line;
             status.fps = session.quality.fps();
+            status.size = session.stats.size;
+            status.mbps = session.stats.mbps;
             status.history = session.history;
             status.frozen = frozen;
             status.video = video.is_some() && fresh;
@@ -163,6 +167,8 @@ impl Bridge {
         let mut status = self.status();
         status.line = "Inputs off".into();
         status.fps = 0;
+        status.size = [0; 2];
+        status.mbps = 0;
         self.history.store(0, Ordering::Release);
         status.video = false;
         status.audio = false;
@@ -426,7 +432,7 @@ mod tests {
             settings.audio.game.mix = game;
             settings.audio.microphone.mix = microphone;
             let options = recording_options(&settings)?;
-            let format = options.format(KEY, options.quality)?;
+            let format = options.format(KEY, options.quality.size())?;
             assert_eq!(
                 options.contributors(),
                 Some([expected[0], expected[1], None, None, None])
@@ -462,7 +468,7 @@ mod tests {
             options.contributors(),
             Some([None, Some(175), None, None, None])
         );
-        let format = options.format(KEY, options.quality)?;
+        let format = options.format(KEY, options.quality.size())?;
         assert!(format.has_mix() && format.has_sound_mix());
         assert_eq!(options.audio_key(), Some(9));
 
@@ -470,7 +476,7 @@ mod tests {
         let solo = recording_options(&settings)?;
         assert_eq!(solo.sound_save(), Some(Save::Audio(Source::Discord)));
         assert_eq!(solo.sound_levels(), None);
-        assert!(!solo.format(KEY, solo.quality)?.has_sound_mix());
+        assert!(!solo.format(KEY, solo.quality.size())?.has_sound_mix());
         settings.enabled[2] = false;
         assert_eq!(recording_options(&settings)?.audio_key(), None);
         // The already armed session remains immutable.
@@ -502,7 +508,7 @@ mod tests {
             options.contributors(),
             Some([Some(100), Some(100), Some(65), None, Some(40)])
         );
-        let format = options.format(KEY, options.quality)?;
+        let format = options.format(KEY, options.quality.size())?;
         assert_eq!(format.label(Source::App1), "App 1 - One.exe");
         assert_eq!(format.label(Source::App2), "App 2 - Two.exe");
         assert!(format.has_mix());

@@ -95,8 +95,9 @@ for ($i = 0; $i -lt $files.Count; ++$i) {
     if ($seconds -le 0 -or (!$video -and $seconds -gt 15) -or [double]$streams[0].start_time -ne 0) {
         throw 'Invalid selection duration or origin.'
     }
-    if ($video -and ($streams[0].codec_name -ne 'h264' -or $streams[0].width -ne 1920 -or
-        $streams[0].height -ne 1080 -or $streams[0].nal_length_size -ne 4 -or $streams[0].has_b_frames -ne 0 -or
+    # The generated FFplay source stays at 960x540 under the 1080p cap.
+    if ($video -and ($streams[0].codec_name -ne 'h264' -or $streams[0].width -ne 960 -or
+        $streams[0].height -ne 540 -or $streams[0].nal_length_size -ne 4 -or $streams[0].has_b_frames -ne 0 -or
         [double]$sound.start_time -lt 0 -or [double]$sound.start_time -gt 0.022 -or
         [Math]::Abs([double]$sound.start_time + [double]$sound.duration - $seconds) -gt 0.022)) {
         throw 'Unexpected video format or audio edge.'

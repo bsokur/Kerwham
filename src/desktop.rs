@@ -16,7 +16,7 @@ mod window;
 use crate::{
     Error,
     live::desktop::{Recorder, Status},
-    quality::Quality,
+    quality::{Bitrate, Quality, Resolution},
     settings::{CaptureMode, Settings},
 };
 use kerwham::Source;
@@ -422,6 +422,50 @@ fn live_names(settings: &Settings, status: &Status) -> String {
     }
 }
 
+fn video_choices(id: u16, current: Quality) -> (Vec<String>, Vec<Quality>) {
+    let resolution = current.resolution();
+    let fps = current.fps();
+    let bitrate = current.bitrate();
+    let custom = |resolution, fps, bitrate| Quality::Custom {
+        resolution,
+        fps,
+        bitrate,
+    };
+    match id {
+        PRESET => [
+            ("Standard · 1080p60 · Auto".to_owned(), Quality::Standard),
+            ("Economy · 720p30 · Auto".to_owned(), Quality::Economy),
+            (
+                "Custom · use current values".into(),
+                custom(resolution, fps, bitrate),
+            ),
+        ]
+        .into_iter()
+        .unzip(),
+        HEIGHT_CHOICE => Resolution::ALL
+            .into_iter()
+            .map(|size| (size.label().to_owned(), custom(size, fps, bitrate)))
+            .unzip(),
+        FPS => [30, 60]
+            .into_iter()
+            .map(|rate| (format!("{rate} fps"), custom(resolution, rate, bitrate)))
+            .unzip(),
+        BITRATE => std::iter::once(("Auto".into(), custom(resolution, fps, Bitrate::Auto)))
+            .chain(
+                (1..=20)
+                    .chain((25..=u32::from(kerwham::Policy::MAX_VIDEO_MBPS)).step_by(5))
+                    .map(|mbps| {
+                        (
+                            format!("{mbps} Mb/s"),
+                            custom(resolution, fps, Bitrate::Manual(mbps)),
+                        )
+                    }),
+            )
+            .unzip(),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 fn on(value: bool) -> &'static str {
     if value { "On" } else { "Off" }
 }
@@ -570,15 +614,25 @@ impl App {
             .map_err(|_| Error::Settings("Choose 0 to 60 seconds of recovery."))?;
         self.read_levels()
     }
+    fn estimate_seconds(&self) -> Result<u16, Error> {
+        if self.status.fps == 0 {
+            self.draft.estimate_seconds()
+        } else {
+            self.draft.estimate_at(self.status.mbps, self.status.fps)
+        }
+    }
     fn estimate(&mut self) -> Result<(), Error> {
-        let label = match self
-            .read_numbers()
-            .and_then(|_| self.draft.estimate_seconds())
-        {
-            Ok(n) if n < self.draft.history => {
-                format!("Memory limit   ·   about {n} s of {} s", self.draft.history)
-            }
-            Ok(n) => format!("Estimated replay   ·   {n} seconds"),
+        let mbps = if self.status.fps == 0 {
+            self.draft.quality.mbps()
+        } else {
+            self.status.mbps
+        };
+        let label = match self.read_numbers().and_then(|_| self.estimate_seconds()) {
+            Ok(n) if n < self.draft.history => format!(
+                "Memory limit   ·   ~{n} of {} s at {mbps} Mb/s",
+                self.draft.history
+            ),
+            Ok(n) => format!("Estimated replay   ·   {n} s at {mbps} Mb/s"),
             Err(_) => "Check replay, storage and mixer values.".into(),
         };
         self.form.text(PREVIEW, &label)?;
@@ -594,6 +648,11 @@ impl App {
             "Sound off".into()
         };
         let q = s.quality;
+        let size = q.resolution().label();
+        let bitrate = match q.bitrate() {
+            Bitrate::Auto => format!("Auto (up to {} Mb/s)", q.mbps()),
+            Bitrate::Manual(mbps) => format!("{mbps} Mb/s"),
+        };
         let preset = match q {
             Quality::Standard => "Standard",
             Quality::Economy => "Economy",
@@ -602,17 +661,12 @@ impl App {
         for (id, value) in [
             (
                 DETAIL,
-                format!(
-                    "{preset}    /    {}p   ·   {} fps   ·   {} Mb/s",
-                    q.height(),
-                    q.fps(),
-                    q.mbps()
-                ),
+                format!("{preset}  ·  {size}  ·  {} fps  ·  {bitrate}", q.fps()),
             ),
             (PRESET, format!("Preset    {preset}")),
-            (HEIGHT_CHOICE, format!("Size    {}p", q.height())),
+            (HEIGHT_CHOICE, format!("Size    {size}")),
             (FPS, format!("Rate    {} fps", q.fps())),
-            (BITRATE, format!("Video bitrate    {} Mb/s", q.mbps())),
+            (BITRATE, format!("Video bitrate    {bitrate}")),
             (ADAPTIVE, format!("Auto 60 → 30 fps    {}", on(s.adaptive))),
             (CHIME, format!("Success sound    {}", on(s.chime))),
             (VIDEO, format!("Save clip   F{}", s.video_key)),
@@ -635,7 +689,11 @@ impl App {
     fn sync(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
         if !active {
+            let was_live = self.status.fps != 0;
             self.status = Status::default();
+            if was_live {
+                self.estimate()?;
+            }
         }
         for &id in EDITABLE {
             self.form.enable(id, !active)?
@@ -803,23 +861,24 @@ impl App {
             self.form.text(NOTICE, &message)?;
             return Ok(());
         }
+        let video_changed = current.fps != self.status.fps
+            || current.size != self.status.size
+            || current.mbps != self.status.mbps;
         if current.frozen && !self.status.frozen {
             self.form.text(
                 INPUTS,
                 "All inputs stopped. Only the frozen replay can be saved.",
             )?;
-        } else if (current.fps != self.status.fps || apps_changed)
-            && current.fps > 0
-            && !current.frozen
-        {
+        } else if (video_changed || apps_changed) && current.fps > 0 && !current.frozen {
             self.form.text(
                 INPUTS,
                 &format!(
-                    "{}\t{}p   ·   {} fps   ·   {} Mb/s",
+                    "{}\t{} × {}   ·   {} fps   ·   {} Mb/s",
                     live_names(&self.draft, &current),
-                    self.draft.quality.height(),
+                    current.size[0],
+                    current.size[1],
                     current.fps,
-                    self.draft.quality.mbps()
+                    current.mbps
                 ),
             )?;
         }
@@ -853,6 +912,9 @@ impl App {
             self.form.enable(AUDIO, current.audio)?
         }
         self.status = current;
+        if video_changed {
+            self.estimate()?;
+        }
         Ok(())
     }
     fn start_or_stop(
@@ -1073,51 +1135,12 @@ impl App {
             APP_ONE | APP_TWO | MIX_GAME | MIX_MIC | MIX_ONE | MIX_TWO => {
                 return self.app_change(id);
             }
-            PRESET => {
-                let Some(choice) = self.pick(
-                    id,
-                    &[
-                        "Standard · 1080p60 · 10 Mb/s",
-                        "Economy · 720p30 · 4 Mb/s",
-                        "Custom · use current values",
-                    ]
-                    .map(String::from),
-                )?
-                else {
+            PRESET | HEIGHT_CHOICE | FPS | BITRATE => {
+                let (labels, choices) = video_choices(id, self.draft.quality);
+                let Some(choice) = self.pick(id, &labels)? else {
                     return Ok(());
                 };
-                let q = self.draft.quality;
-                self.draft.quality = match choice {
-                    0 => Quality::Standard,
-                    1 => Quality::Economy,
-                    _ => Quality::Custom {
-                        height: q.height(),
-                        fps: q.fps(),
-                        mbps: q.mbps(),
-                    },
-                };
-            }
-            HEIGHT_CHOICE | FPS | BITRATE => {
-                let q = self.draft.quality;
-                let (values, suffix) = match id {
-                    HEIGHT_CHOICE => (vec![720, 1080], "p"),
-                    FPS => (vec![30, 60], " fps"),
-                    _ => ((1..=20).collect(), " Mb/s"),
-                };
-                let names: Vec<_> = values.iter().map(|n| format!("{n}{suffix}")).collect();
-                let Some(choice) = self.pick(id, &names)? else {
-                    return Ok(());
-                };
-                let value = values[choice];
-                self.draft.quality = Quality::Custom {
-                    height: if id == HEIGHT_CHOICE {
-                        value
-                    } else {
-                        q.height()
-                    },
-                    fps: if id == FPS { value } else { q.fps() },
-                    mbps: if id == BITRATE { value } else { q.mbps() },
-                };
+                self.draft.quality = choices[choice];
             }
             ADAPTIVE => self.draft.adaptive = !self.draft.adaptive,
             VKEY | AKEY => {

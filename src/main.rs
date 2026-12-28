@@ -165,7 +165,7 @@ impl fmt::Display for Error {
                 f.write_str("Missing or invalid frame times. Retry with continuous motion")
             }
             Self::Size => {
-                f.write_str("Unsupported size or resize. Keep a fixed SDR window up to 1920 x 1080")
+                f.write_str("Unsupported size or resize. Keep the SDR window fixed and try a smaller size or resolution cap")
             }
             Self::Encoder(e) => e.fmt(f),
             Self::Device => {

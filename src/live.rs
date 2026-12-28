@@ -8,7 +8,7 @@ use crate::{
     identity::Process,
     live_audio::{Levels, Mixer, Stream, mix_sources},
     live_video, picker, qpc,
-    quality::Quality,
+    quality::{Profile, Quality},
     replay_writer,
     settings::AudioSettings,
     stop,
@@ -140,9 +140,9 @@ impl Options {
         (self.sound_save() == Some(Save::SoundMix)).then(|| self.sound.map(|on| on.then_some(100)))
     }
 
-    fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
+    fn format(&self, key: Key, size: [u16; 2]) -> Result<Format, Error> {
         let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
-        let mut format = Format::awaiting_video(key, quality.size(), audio)?;
+        let mut format = Format::awaiting_video(key, size, audio)?;
         if self.automatic {
             if self.system.is_some()
                 || !self.enabled[0]
@@ -275,7 +275,7 @@ pub(crate) fn start(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     println!("Kerwham M2. Capture off. Ctrl+C stops all inputs and discards history.");
     if let Some(ticks) = options.limited_history()? {
         println!(
-            "Requested {:.0} s. At the configured bit rate, memory holds about {:.1} s. Live status shows actual history.",
+            "Requested {:.0} s. At the maximum output size, memory holds about {:.1} s. Live status shows actual history.",
             seconds(options.policy.history_ticks()),
             seconds(ticks)
         );
@@ -407,8 +407,7 @@ impl<'a> Session<'a> {
         dir: PathBuf,
         controls: Controls,
     ) -> Result<Self, Error> {
-        let mut replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
-        replay.start(options.format(KEY, options.quality)?, options.policy)?;
+        let replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
         Ok(Self {
             counters: metrics::Counters::default(),
             assigned: [false; 3],
@@ -670,6 +669,17 @@ impl<'a> Session<'a> {
         Ok(true)
     }
 
+    // Resolve before audio opens. Both the writer and the encoder use this
+    // exact size, including on the optional 60 -> 30 fps restart.
+    fn begin_generation(&mut self, input: [u32; 2]) -> Result<Profile, Error> {
+        let profile = self.quality.resolve(input).ok_or(Error::Size)?;
+        self.replay.start(
+            self.options.format(self.key, profile.size())?,
+            Policy::new(self.history, self.options.policy.grace_seconds())?,
+        )?;
+        Ok(profile)
+    }
+
     fn record(
         &mut self,
         source: &picker::Source,
@@ -701,8 +711,14 @@ impl<'a> Session<'a> {
         } else {
             println!("Capture active. Saving disabled.");
         }
+        let size = source.item().Size()?;
+        let input = [
+            u32::try_from(size.Width).map_err(|_| Error::Size)?,
+            u32::try_from(size.Height).map_err(|_| Error::Size)?,
+        ];
         let mut last_live = self.start.elapsed();
         let result = loop {
+            let profile = self.begin_generation(input)?;
             let heartbeat = Cell::new(None);
             let still = Cell::new(false);
             let result = {
@@ -723,7 +739,7 @@ impl<'a> Session<'a> {
                 let drive = &mut drive;
                 live_video::run(
                     source,
-                    session.quality,
+                    profile,
                     move |packet, stats| {
                         if session.controls.stopped() {
                             session.replay.pause();
@@ -882,18 +898,14 @@ impl<'a> Session<'a> {
         self.notify(false)?;
         self.key = Key::new(2, 2);
         self.quality = Quality::Custom {
-            height: self.quality.height(),
+            resolution: self.quality.resolution(),
             fps: 30,
-            mbps: self.quality.mbps(),
+            bitrate: self.quality.bitrate(),
         };
         self.stats = live_video::Stats::default();
         self.counters.restart();
         self.assigned = [false; 3];
         self.next_update = Duration::ZERO;
-        self.replay.start(
-            self.options.format(self.key, self.quality)?,
-            Policy::new(self.history, self.options.policy.grace_seconds())?,
-        )?;
         Ok(())
     }
 

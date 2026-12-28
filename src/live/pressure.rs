@@ -11,7 +11,13 @@ fn live_history_under_byte_pressure() -> Result<(), Error> {
     let child = Window::silent_motion()?;
     let source = child.source()?;
     thread::sleep(Duration::from_millis(750));
-    let options = Options::parse(["--history", "300"].into_iter().map(Into::into))?;
+    let mut options = Options::parse(["--history", "300"].into_iter().map(Into::into))?;
+    // Keep the byte-eviction workload at 10 Mb/s even for the small window.
+    options.quality = Quality::Custom {
+        resolution: crate::quality::Resolution::Native,
+        fps: 60,
+        bitrate: crate::quality::Bitrate::Manual(10),
+    };
     let mut session = Session::with_controls(
         &options,
         std::env::temp_dir(),

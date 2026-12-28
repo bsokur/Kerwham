@@ -379,6 +379,16 @@ mod tests {
         let avcc = [
             1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
         ];
+        // Exercise the C boundary directly, independently of Rust admission.
+        for size in [[1366, 768], [2560, 1440], [3440, 1440], [3840, 2160]] {
+            drop(Mux::replay(create()?, &avcc, &[], size)?);
+        }
+        for size in [[0, 2], [1281, 720], [1280, 719], [3842, 720], [1280, 2162]] {
+            assert!(matches!(
+                Mux::replay(create()?, &avcc, &[], size),
+                Err(Error::Native("container header", _))
+            ));
+        }
         for invalid in [
             &[mix][..],
             &[sound],

@@ -138,7 +138,14 @@ static int valid_audio(const Audio *a, uint32_t n, int video) {
 }
 
 static int supported_size(int width, int height) {
-    return (width == 1920 && height == 1080) || (width == 1280 && height == 720);
+    // The replay format and NV12 surfaces share the same 4:2:0 bounds.
+    return width >= 2 && width <= 3840 && height >= 2 && height <= 2160
+        && !(width & 1) && !(height & 1);
+}
+
+static int square_pixels(AVRational sar) {
+    // MP4 and AVC may omit a redundant 1:1 sample aspect ratio.
+    return !sar.num || (sar.num > 0 && sar.num == sar.den);
 }
 
 static int add_video(AVFormatContext *fmt, const uint8_t *avcc, int size,
@@ -309,7 +316,10 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
     if (ret < 0) goto done;
     ctx->pkt_timebase = tb;
     ctx->thread_count = 1;
-    ctx->max_pixels = 1920 * 1088; // coded 1080p can contain macroblock padding
+    // The decoder can align its backing planes beyond a single macroblock
+    // (e.g. 3440 -> 3456). Keep allocation bounded and check visible size
+    // independently on every decoded frame below.
+    ctx->max_pixels = FFALIGN(s->codecpar->width, 128) * FFALIGN(s->codecpar->height, 32);
     ctx->err_recognition = AV_EF_EXPLODE | AV_EF_BITSTREAM | AV_EF_BUFFER;
     ret = avcodec_open2(ctx, codec, NULL);
     if (ret < 0) goto done;
@@ -359,6 +369,7 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
             if ((frame->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_INTERLACED))
                 || frame->decode_error_flags || frame->format != AV_PIX_FMT_YUV420P
                 || frame->width != s->codecpar->width || frame->height != s->codecpar->height
+                || !square_pixels(frame->sample_aspect_ratio)
                 || (frame->color_range != AVCOL_RANGE_UNSPECIFIED && frame->color_range != AVCOL_RANGE_MPEG)
                 || (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_BT709)
                 || (frame->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != AVCOL_TRC_BT709)
@@ -545,6 +556,7 @@ int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint3
         || !(s->disposition & AV_DISPOSITION_DEFAULT) || s->nb_frames != count
         || p->codec_type != AVMEDIA_TYPE_VIDEO || p->codec_id != AV_CODEC_ID_H264
         || p->width != width || p->height != height || p->color_range != AVCOL_RANGE_MPEG
+        || !square_pixels(s->sample_aspect_ratio) || !square_pixels(p->sample_aspect_ratio)
         || p->color_space != AVCOL_SPC_BT709 || p->color_primaries != AVCOL_PRI_BT709
         || p->color_trc != AVCOL_TRC_BT709 || !p->extradata || p->extradata_size < 7
         || p->extradata[0] != 1 || (p->extradata[4] & 3) != 3) goto done;

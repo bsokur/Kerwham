@@ -18,6 +18,8 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    /// Largest supported target video bitrate in decimal megabits per second.
+    pub const MAX_VIDEO_MBPS: u8 = 60;
     /// AAC-LC bitrate of each independent input, in bits per second.
     pub const SOURCE_BPS: u32 = 128_000;
     /// Bitrate of each combined track, in bits per second.
@@ -50,7 +52,7 @@ impl Policy {
     /// Estimated retained time for source tracks alone at 60 fps in 100 ns ticks.
     ///
     /// # Errors
-    /// Accepts 1–20 decimal Mb/s of video and up to five AAC sources.
+    /// Accepts 1–60 decimal Mb/s of video and up to five AAC sources.
     pub fn estimate(self, mbps: u8, tracks: u8, limits: crate::Limits) -> Result<i64, Error> {
         self.estimate_replay(mbps, tracks, false, 60, limits)
     }
@@ -60,7 +62,7 @@ impl Policy {
     /// packets, IDR alignment and actual frame rates can change retention.
     ///
     /// # Errors
-    /// Accepts 1–20 decimal Mb/s at 30 or 60 fps, up to five original sources
+    /// Accepts 1–60 decimal Mb/s at 30 or 60 fps, up to five original sources
     /// and a playback mix if at least one source is recorded.
     pub fn estimate_replay(
         self,
@@ -98,7 +100,7 @@ impl Policy {
         fps: u32,
         limits: crate::Limits,
     ) -> Result<i64, Error> {
-        if !(1..=20).contains(&mbps)
+        if !(1..=Self::MAX_VIDEO_MBPS).contains(&mbps)
             || usize::from(sources) > Source::ALL.len()
             || (mix && sources == 0)
             || (sound_mix && sources < 2)

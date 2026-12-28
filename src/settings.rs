@@ -1,7 +1,7 @@
 //! Versioned local preferences. Only explicit grants can restore voice capture.
 mod apps;
 use crate::approvals::{Exclusion, Game};
-use crate::quality::Quality;
+use crate::quality::{Bitrate, Quality, Resolution};
 use crate::{Error, live::PAYLOAD, output};
 pub(crate) use apps::{AppTrack, AudioSettings, MAX_VOLUME, Permission};
 use kerwham::{Limits, Policy, SECOND, Source};
@@ -16,6 +16,64 @@ const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
 const SOUND_NAMES: [&str; Source::ALL.len()] = ["game", "mic", "discord", "app1", "app2"];
 const AUTO_NAMES: [&str; 3] = ["game", "mic", "apps"];
 const AUTO_DEFAULT: [bool; 3] = [true, false, true];
+
+// Keep the existing numeric height,fps,mbps form for manual recordings.
+// Explicit words for Native and Auto keep zeroes in damaged files invalid.
+fn encode_quality(quality: Quality) -> String {
+    match quality {
+        Quality::Standard => "standard".into(),
+        Quality::Economy => "economy".into(),
+        Quality::Custom {
+            resolution,
+            fps,
+            bitrate,
+        } => {
+            let size = match resolution {
+                Resolution::Native => "native",
+                Resolution::P720 => "720",
+                Resolution::P1080 => "1080",
+                Resolution::P1440 => "1440",
+                Resolution::P2160 => "2160",
+            };
+            let rate = match bitrate {
+                Bitrate::Auto => "auto".into(),
+                Bitrate::Manual(n) => n.to_string(),
+            };
+            format!("{size},{fps},{rate}")
+        }
+    }
+}
+
+fn decode_quality(text: &str) -> Result<Quality, Error> {
+    match text {
+        "standard" => return Ok(Quality::Standard),
+        "economy" => return Ok(Quality::Economy),
+        _ => {}
+    }
+    let mut values = text.split(',');
+    let resolution = match values.next().ok_or(INVALID)? {
+        "native" => Resolution::Native,
+        "720" => Resolution::P720,
+        "1080" => Resolution::P1080,
+        "1440" => Resolution::P1440,
+        "2160" => Resolution::P2160,
+        _ => return Err(INVALID),
+    };
+    let fps = values.next().ok_or(INVALID)?.parse().map_err(|_| INVALID)?;
+    let bitrate = match values.next().ok_or(INVALID)? {
+        "auto" => Bitrate::Auto,
+        value => Bitrate::Manual(value.parse().map_err(|_| INVALID)?),
+    };
+    let quality = Quality::Custom {
+        resolution,
+        fps,
+        bitrate,
+    };
+    if values.next().is_some() || !quality.valid() {
+        return Err(INVALID);
+    }
+    Ok(quality)
+}
 
 // Keep the original single-source spelling. The enclosing mix(...) makes an
 // incomplete list invalid and prevents older versions from choosing one input.
@@ -197,7 +255,7 @@ impl Settings {
         }
         if !self.quality.valid() {
             return Err(Error::Settings(
-                "Choose 720p or 1080p, 30 or 60 fps and 1–20 Mb/s.",
+                "Choose 30 or 60 fps and Auto or 1–60 Mb/s.",
             ));
         }
         if self.limit_gib > 999 {
@@ -280,6 +338,10 @@ impl Settings {
     }
 
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
+        self.estimate_at(self.quality.mbps(), self.quality.fps())
+    }
+
+    pub(crate) fn estimate_at(&self, mbps: u32, fps: u32) -> Result<u16, Error> {
         let sources = self
             .recording_sources()
             .into_iter()
@@ -301,10 +363,10 @@ impl Settings {
         };
         let ticks = estimate(
             Policy::new(self.history, self.grace)?,
-            u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
+            u8::try_from(mbps).map_err(|_| INVALID)?,
             sources,
             mixed,
-            self.quality.fps(),
+            fps,
             Limits::new(PAYLOAD, 65_536)?,
         )?;
         u16::try_from(ticks / SECOND).map_err(|_| INVALID)
@@ -343,11 +405,7 @@ impl Settings {
             self.limit_gib,
             self.chime
         );
-        let profile = match self.quality {
-            Quality::Standard => "standard".into(),
-            Quality::Economy => "economy".into(),
-            Quality::Custom { height, fps, mbps } => format!("{height},{fps},{mbps}"),
-        };
+        let profile = encode_quality(self.quality);
         text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
         if version >= 3 {
             match &self.system {
@@ -479,29 +537,7 @@ impl Settings {
                 .map_err(|_| INVALID)?;
         }
         if let Some(profile) = lines.next() {
-            settings.quality = match profile.strip_prefix("quality=").ok_or(INVALID)? {
-                "standard" => Quality::Standard,
-                "economy" => Quality::Economy,
-                custom => {
-                    let mut values = custom.split(',');
-                    let mut number = || {
-                        values
-                            .next()
-                            .ok_or(INVALID)?
-                            .parse::<u32>()
-                            .map_err(|_| INVALID)
-                    };
-                    let request = Quality::Custom {
-                        height: number()?,
-                        fps: number()?,
-                        mbps: number()?,
-                    };
-                    if values.next().is_some() || !request.valid() {
-                        return Err(INVALID);
-                    }
-                    request
-                }
-            };
+            settings.quality = decode_quality(profile.strip_prefix("quality=").ok_or(INVALID)?)?;
             settings.adaptive = lines
                 .next()
                 .and_then(|s| s.strip_prefix("adaptive="))
@@ -621,6 +657,69 @@ impl Settings {
 mod tests {
     use super::*;
     use std::{env, fs};
+
+    #[test]
+    fn quality_round_trips_presets_native_caps_and_manual_targets() -> Result<(), Error> {
+        for (text, quality) in [
+            ("standard", Quality::Standard),
+            ("economy", Quality::Economy),
+            (
+                "native,60,auto",
+                Quality::Custom {
+                    resolution: Resolution::Native,
+                    fps: 60,
+                    bitrate: Bitrate::Auto,
+                },
+            ),
+            (
+                "1080,30,11",
+                Quality::Custom {
+                    resolution: Resolution::P1080,
+                    fps: 30,
+                    bitrate: Bitrate::Manual(11),
+                },
+            ),
+        ] {
+            assert_eq!(decode_quality(text)?, quality);
+            assert_eq!(encode_quality(quality), text);
+        }
+        for resolution in Resolution::ALL {
+            for fps in [30, 60] {
+                for bitrate in [Bitrate::Auto, Bitrate::Manual(1), Bitrate::Manual(60)] {
+                    let request = Quality::Custom {
+                        resolution,
+                        fps,
+                        bitrate,
+                    };
+                    assert_eq!(decode_quality(&encode_quality(request))?, request);
+                }
+            }
+        }
+        for bad in [
+            "0,60,auto",
+            "1440,60,0",
+            "2160,60,61",
+            "native,90,auto",
+            "900,60,10",
+            "native,60",
+            "720,30,auto,1",
+            "1080,60,",
+        ] {
+            assert!(decode_quality(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_estimate_uses_the_cap_until_the_window_is_known() -> Result<(), Error> {
+        let mut s = Settings::defaults(env::temp_dir());
+        s.history = 300;
+        s.quality = decode_quality("native,60,auto")?;
+        assert_eq!(s.estimate_seconds()?, s.estimate_at(s.quality.mbps(), 60)?);
+        assert!(s.estimate_at(10, 60)? > s.estimate_seconds()?);
+        assert!(s.estimate_at(4, 30)? > s.estimate_at(10, 60)?);
+        Ok(())
+    }
 
     #[test]
     fn automatic_tracks_keep_manual_grants_separate_and_budget_all_slots() -> Result<(), Error> {
@@ -1141,9 +1240,9 @@ mod tests {
         s.quality = Quality::Economy;
         assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 4_544_000) as u16);
         s.quality = Quality::Custom {
-            height: 720,
+            resolution: Resolution::P720,
             fps: 60,
-            mbps: 20,
+            bitrate: Bitrate::Manual(20),
         };
         assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 20_544_000) as u16);
         for (history, grace, video_key, audio_key) in [
@@ -1195,9 +1294,9 @@ mod tests {
         s.enabled = [true; 3];
         for (fps, seconds) in [(30, 300), (60, 264)] {
             s.quality = Quality::Custom {
-                height: 720,
+                resolution: Resolution::P720,
                 fps,
-                mbps: 1,
+                bitrate: Bitrate::Manual(1),
             };
             assert_eq!(s.estimate_seconds()?, seconds);
         }
@@ -1285,9 +1384,9 @@ mod tests {
         // Make packet count the limiting factor so the 15 seconds of extra
         // F9 packets affect the estimate even after rounding to whole seconds.
         s.quality = Quality::Custom {
-            height: 720,
+            resolution: Resolution::P720,
             fps: 60,
-            mbps: 1,
+            bitrate: Bitrate::Manual(1),
         };
         s.enabled = [true; 3];
         s.chosen = [true, false, false, true, false];
@@ -1318,9 +1417,9 @@ mod tests {
         s.audio.discord.mix = true;
         s.chime = true;
         s.quality = Quality::Custom {
-            height: 1080,
+            resolution: Resolution::P1080,
             fps: 30,
-            mbps: 11,
+            bitrate: Bitrate::Manual(11),
         };
         s.adaptive = true;
         s.mode = CaptureMode::Approved;

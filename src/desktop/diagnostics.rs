@@ -168,7 +168,7 @@ impl App {
             w.sample(true);
             w.status().metrics
         });
-        self.view.update(data, self.draft.estimate_seconds().ok());
+        self.view.update(data, self.estimate_seconds().ok());
         for (&id, row) in ROWS.iter().zip(&self.view.rows) {
             self.form.text(id, row)?;
         }

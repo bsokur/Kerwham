@@ -12,6 +12,7 @@ fn lock_and_sleep_clear_live_and_frozen_before_queued_saves() -> Result<(), Erro
     for frozen in [false, true] {
         for suspend in [false, true] {
             let mut session = Session::new(&options, dir.clone())?;
+            session.begin_generation([1920, 1080])?;
             let audio = Track::Audio(Source::Game);
             // A warm-up audio request is already eligible even before video.
             admit(&mut session, audio, 0, 213_333, &[1])?;

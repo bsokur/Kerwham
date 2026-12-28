@@ -1,7 +1,7 @@
 //! Same-adapter, asynchronous H.264. One MTA owner polls events, with no Rust callbacks.
 //! The fixed MF allocator recycles each DXGI sample only after its final COM release.
 
-use crate::quality::Quality;
+use crate::quality::Profile;
 use std::{
     collections::VecDeque,
     fmt,
@@ -44,6 +44,11 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Native(stage @ ("Set H.264" | "Set NV12"), e) => write!(
+                f,
+                "{stage} failed ({:#010X}). Try a smaller size or 30 fps in Advanced",
+                e.code().0
+            ),
             Self::Native(stage, e) => write!(f, "{stage} failed ({:#010X})", e.code().0),
             Self::Unsupported(reason) => write!(f, "Hardware H.264 unavailable. {reason}"),
             Self::Invalid(reason) => write!(f, "H.264 encoder stopped. {reason}"),
@@ -261,16 +266,16 @@ impl Drop for Active {
 }
 
 // Media Foundation packs width/rate numerator in the high 32 bits.
-fn frame_size(quality: Quality) -> u64 {
+fn frame_size(quality: Profile) -> u64 {
     let [width, height] = quality.size().map(u64::from);
     (width << 32) | height
 }
 
-fn frame_rate(quality: Quality) -> u64 {
+fn frame_rate(quality: Profile) -> u64 {
     (u64::from(quality.fps()) << 32) | 1
 }
 
-fn media(subtype: &GUID, quality: Quality) -> windows::core::Result<IMFMediaType> {
+fn media(subtype: &GUID, quality: Profile) -> windows::core::Result<IMFMediaType> {
     // SAFETY: Fresh media type owned on this MTA. Setters copy scalar values
     // and borrowed GUIDs. No pointer to this stack escapes.
     unsafe {
@@ -303,7 +308,7 @@ fn require_capabilities(asynchronous: u32, d3d11: u32) -> Result<()> {
 fn configure(
     active: &Active,
     manager: &IMFDXGIDeviceManager,
-    quality: Quality,
+    quality: Profile,
 ) -> Result<(ICodecAPI, IMFMediaType, GUID)> {
     let mft = &active.mft;
     let fps = quality.fps();
@@ -521,7 +526,7 @@ enum State {
 
 pub(crate) struct Encoder {
     pub(crate) clsid: GUID,
-    quality: Quality,
+    quality: Profile,
     active: Active,
     codec: ICodecAPI,
     events: IMFMediaEventGenerator,
@@ -537,12 +542,7 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     /// Open one GPU-only transform. Remain on the calling MTA until close.
-    pub(crate) fn new(device: &ID3D11Device, luid: LUID, quality: Quality) -> Result<Self> {
-        if !quality.valid() {
-            return Err(Error::Unsupported(
-                "Invalid resolution, frame rate or bitrate",
-            ));
-        }
+    pub(crate) fn new(device: &ID3D11Device, luid: LUID, quality: Profile) -> Result<Self> {
         let runtime = Rc::new(Runtime::start()?);
         let mut token = 0;
         let mut manager = None;

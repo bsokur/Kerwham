@@ -104,7 +104,7 @@ impl Form {
         button(HEIGHT_CHOICE, "Size", left, 315, 187, 38)?;
         button(FPS, "Frame rate", 245, 315, 187, 38)?;
         row(BITRATE, "Video bitrate", left, 363)?;
-        hint(148, "Changing any video value selects Custom.", left, 418)?;
+        hint(148, "Native supports up to 4K. No upscaling.", left, 418)?;
         hint(PREVIEW, "", left, 461)?;
         heading(149, "Encoder overload", right)?;
         row(ADAPTIVE, "Auto 60 → 30 fps", right, 267)?;

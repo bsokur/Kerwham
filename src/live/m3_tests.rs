@@ -10,9 +10,12 @@ use std::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const PER_PRESET: usize = 15;
-
-fn decode(bin: &Path, clip: &Path, quality: Quality, audio_only: bool) -> Result<(), Error> {
+fn decode(
+    bin: &Path,
+    clip: &Path,
+    [width, height]: [u16; 2],
+    audio_only: bool,
+) -> Result<(), Error> {
     // Inspect the published path with a fresh demuxer, independent of the
     // writer's handles and counters. The fixture has exactly one AAC track.
     let probe = Command::new(bin.join("ffprobe.exe"))
@@ -31,7 +34,6 @@ fn decode(bin: &Path, clip: &Path, quality: Quality, audio_only: bool) -> Result
     if !probe.status.success() {
         return Err(Error::Writer);
     }
-    let [width, height] = quality.size();
     let video = format!("h264,{width},{height}");
     let streams = String::from_utf8_lossy(&probe.stdout);
     let names = streams.lines().collect::<Vec<_>>();
@@ -41,7 +43,7 @@ fn decode(bin: &Path, clip: &Path, quality: Quality, audio_only: bool) -> Result
         names == [video.as_str(), "aac"]
     };
     if !valid {
-        eprintln!("Unexpected {quality:?} streams {names:?}");
+        eprintln!("Unexpected {video} streams {names:?}");
         return Err(Error::Writer);
     }
     let decoded = Command::new(bin.join("ffmpeg.exe"))
@@ -62,7 +64,7 @@ fn decode(bin: &Path, clip: &Path, quality: Quality, audio_only: bool) -> Result
         .args(["-map", "0", "-f", "null", "-"])
         .status()?;
     if !decoded.success() {
-        eprintln!("Full decode failed for {quality:?}");
+        eprintln!("Full decode failed for {video}");
         return Err(Error::Writer);
     }
     Ok(())
@@ -74,8 +76,13 @@ struct Timings {
     published: Vec<Duration>,
 }
 
-fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> {
-    let child = Window::silent_motion()?;
+fn preset(
+    child: Window,
+    quality: Quality,
+    expected: ([u16; 2], u32),
+    count: usize,
+    all: &mut Timings,
+) -> Result<(), Error> {
     let source = child.source()?;
     let mut options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
     options.quality = quality;
@@ -105,7 +112,7 @@ fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> 
                 all.published.push(posted.elapsed());
                 completed += 1;
                 sent = None;
-                if completed == PER_PRESET {
+                if completed == count {
                     return Err(Error::Cancelled);
                 }
             } else if posted.elapsed() > Duration::from_secs(6) {
@@ -115,6 +122,8 @@ fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> 
         if sent.is_none() && elapsed.as_secs() >= 2 + completed as u64 {
             let posted = Instant::now();
             if bridge.save(audio(completed), false, options.quality.fps()) {
+                let snapshot = bridge.status();
+                assert_eq!((snapshot.size, snapshot.mbps), expected);
                 s.posted.set(Some(posted));
                 sent = Some(posted);
             }
@@ -129,14 +138,19 @@ fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> 
     let checked = (|| {
         closed?;
         run?;
-        if completed != PER_PRESET || session.saved.len() != PER_PRESET {
+        if completed != count || session.saved.len() != count {
             return Err(Error::Writer);
         }
         for (i, name) in session.saved.iter().enumerate() {
             if !name.ends_with(if audio(i) { ".m4a" } else { ".mp4" }) {
                 return Err(Error::Writer);
             }
-            decode(bin, &dir.join(name), quality, audio(i))?;
+            decode(
+                Path::new(env!("KERWHAM_TOOLS")),
+                &dir.join(name),
+                expected.0,
+                audio(i),
+            )?;
         }
         Ok(())
     })();
@@ -145,7 +159,7 @@ fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> 
     }
     fs::remove_dir(&dir)?;
     checked?;
-    assert_eq!(session.acknowledged.len(), PER_PRESET);
+    assert_eq!(session.acknowledged.len(), count);
     assert_eq!(session.quality, quality);
     assert_eq!(session.replay.usage(), kerwham::Usage::default());
     assert_eq!(session.replay.pinned_bytes(), 0);
@@ -159,17 +173,41 @@ fn preset(quality: Quality, bin: &Path, all: &mut Timings) -> Result<(), Error> 
 }
 
 #[test]
+#[ignore = "generated 2560x1440 WGC window and silent game track, no global keys"]
+fn larger_window_keeps_native_or_scales_to_the_default() -> Result<(), Error> {
+    use crate::quality::{Bitrate, Resolution};
+    let _mta = crate::initialize()?;
+    let mut all = Timings::default();
+    let native = Quality::Custom {
+        resolution: Resolution::Native,
+        fps: 60,
+        bitrate: Bitrate::Auto,
+    };
+    for (quality, expected) in [
+        (Quality::Standard, ([1920, 1080], 10)),
+        (native, ([2560, 1440], 18)),
+    ] {
+        let child = Window::silent_qhd()?;
+        let size = child.source()?.item().Size()?;
+        assert_eq!([size.Width, size.Height], [2560, 1440]);
+        preset(child, quality, expected, 1, &mut all)?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "generated moving WGC child, game loopback, two hardware presets, 30 local saves"]
 fn thirty_desktop_saves_and_full_decodes() -> Result<(), Error> {
     let _mta = crate::initialize()?;
-    let bin = env::var_os("KERWHAM_FFMPEG")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or(Error::Destination)?
-        .join("bin");
     let mut all = Timings::default();
     for quality in [Quality::Standard, Quality::Economy] {
-        preset(quality, &bin, &mut all)?;
+        preset(
+            Window::silent_motion()?,
+            quality,
+            ([320, 180], 1),
+            15,
+            &mut all,
+        )?;
     }
     assert_eq!((all.accepted.len(), all.published.len()), (30, 30));
     all.accepted.sort_unstable();
@@ -213,9 +251,9 @@ fn overload_restarts_only_with_consent_and_preserves_the_source() -> Result<(), 
                     assert_eq!(
                         s.quality,
                         Quality::Custom {
-                            height: 1080,
+                            resolution: crate::quality::Resolution::P1080,
                             fps: 30,
-                            mbps: 10
+                            bitrate: crate::quality::Bitrate::Auto
                         }
                     );
                     assert_eq!(s.key, Key::new(2, 2));

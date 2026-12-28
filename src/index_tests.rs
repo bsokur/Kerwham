@@ -169,7 +169,16 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
     );
     let estimate = p.estimate(20, 3, Limits::default())?;
     assert!((724_000_000..725_000_000).contains(&estimate));
-    assert!(p.estimate(21, 0, Limits::default()).is_err());
+    for mbps in [21, 50, 60] {
+        let limits = Limits::default();
+        assert_eq!(
+            p.estimate(mbps, 0, limits)?,
+            limits.bytes() as i64 * 8 * SECOND / (i64::from(mbps) * 1_000_000)
+        );
+    }
+    for mbps in [0, 61, u8::MAX] {
+        assert_eq!(p.estimate(mbps, 0, Limits::default()), Err(Error::Settings));
+    }
     assert!(p.estimate(10, 6, Limits::default()).is_err());
     assert!(
         p.estimate_replay(1, 0, true, 30, Limits::default())

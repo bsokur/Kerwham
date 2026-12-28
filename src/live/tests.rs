@@ -48,7 +48,7 @@ fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
                 None
             ])
         );
-        assert!(opt.format(KEY, opt.quality)?.has_mix());
+        assert!(opt.format(KEY, opt.quality.size())?.has_mix());
     }
     assert_eq!(
         (o.video_key, o.audio_key(), o.sound_save()),
@@ -218,6 +218,7 @@ fn frozen_media_saves_without_live_producers() -> Result<(), Error> {
     let dir = env::temp_dir().join(format!("kerwham-recovery-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let mut session = Session::new(&opts, dir.clone())?;
+    session.begin_generation([1920, 1080])?;
     let mut video = Video::default();
     // Interrupt a disposable fixture. Only finalized durations are eligible.
     let stop = crate::hardware::synthetic(Some(90), |packet| video.push(&mut session, packet));

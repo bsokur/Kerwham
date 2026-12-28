@@ -5,7 +5,7 @@ use crate::{
     capture::{self, Mode},
     encoder::Packet,
     picker::Source,
-    quality::Quality,
+    quality::Profile,
     timing::{Fault, SECOND, credit_backoff, newer_frame},
 };
 use std::{
@@ -165,6 +165,8 @@ impl Cadence {
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Stats {
     pub(crate) encoder: windows::core::GUID,
+    pub(crate) size: [u16; 2],
+    pub(crate) mbps: u32,
     pub(crate) queue_peak: usize,
     pub(crate) inputs: u64,
     pub(crate) repeats: u64,
@@ -180,7 +182,7 @@ pub(crate) struct Stats {
 /// can request a static heartbeat by setting the absolute exclusive cutoff.
 pub(crate) fn run(
     source: &Source,
-    quality: Quality,
+    quality: Profile,
     step: impl FnMut(Option<Packet>, Stats) -> Result<bool, Error>,
     heartbeat: &Cell<Option<i64>>,
     still: &Cell<bool>,
@@ -188,6 +190,8 @@ pub(crate) fn run(
     let (capture, mut converter, mut encoder) = capture::setup(source, quality)?;
     let mut stats = Stats {
         encoder: encoder.clsid,
+        size: quality.size(),
+        mbps: quality.mbps(),
         ..Stats::default()
     };
     let mut load = Pressure::default();

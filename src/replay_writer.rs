@@ -200,7 +200,11 @@ fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{avc::Avc, hardware};
+    use crate::{
+        avc::Avc,
+        hardware,
+        quality::{Bitrate, Quality, Resolution},
+    };
     use kerwham::{Format, Key, Limits, Outcome, Policy, Replay, Sample};
     use std::{fs, time::Duration};
 
@@ -638,11 +642,11 @@ mod tests {
         Ok(())
     }
 
-    fn generated_video(replay: &mut Replay, quality: crate::quality::Quality) -> Test {
+    fn generated_video(replay: &mut Replay, quality: Quality, source: [u32; 2]) -> Test {
         let mut avc = Avc::default();
         let mut bytes = Vec::new();
         let mut frame = 0_i64;
-        hardware::synthetic_profile(quality, 2, None, |packet| {
+        hardware::synthetic_profile(quality, source, 2, None, |packet| {
             avc.convert(&packet.bytes, &mut bytes)?;
             if frame == 0 {
                 replay.configure_video(KEY, &avc.config()?)?;
@@ -660,7 +664,6 @@ mod tests {
     #[test]
     #[ignore = "requires hardware H.264 on the capture adapter, generated video and AAC only"]
     fn application_mp4_decodes_and_seeks_full_and_sparse_mixes() -> Test {
-        use crate::quality::Quality;
         let dir = std::env::temp_dir().join(format!("kerwham-app-video-{}", std::process::id()));
         fs::create_dir(&dir)?;
         for full in [false, true] {
@@ -674,7 +677,7 @@ mod tests {
             }
             let mut replay = Replay::new(Limits::default());
             replay.start(format.with_mix()?, Policy::default())?;
-            generated_video(&mut replay, quality)?;
+            generated_video(&mut replay, quality, [1920, 1080])?;
             application_audio(&mut replay, full)?;
             if full {
                 two_seconds_of_silence(&mut replay, Track::SoundMix)?;
@@ -690,21 +693,20 @@ mod tests {
     #[test]
     #[ignore = "requires same-adapter D3D11 video processing and H.264 hardware"]
     fn hardware_quality_matrix_decodes_all_tracks_and_seeks() -> Test {
-        use crate::quality::Quality;
         let dir = std::env::temp_dir().join(format!("kerwham-presets-{}", std::process::id()));
         fs::create_dir(&dir)?;
         for quality in [
             Quality::Standard,
             Quality::Economy,
             Quality::Custom {
-                height: 1080,
+                resolution: Resolution::P1080,
                 fps: 30,
-                mbps: 1,
+                bitrate: Bitrate::Manual(1),
             },
             Quality::Custom {
-                height: 720,
+                resolution: Resolution::P720,
                 fps: 60,
-                mbps: 20,
+                bitrate: Bitrate::Manual(20),
             },
         ] {
             // The fixture renders exactly two seconds. The writer independently
@@ -714,7 +716,7 @@ mod tests {
                 Format::awaiting_video(KEY, quality.size(), [Some(ASC); 3])?,
                 Policy::new(15, 0)?,
             )?;
-            generated_video(&mut replay, quality)?;
+            generated_video(&mut replay, quality, [1920, 1080])?;
             audio(&mut replay, 7, 2 * SECOND)?;
             trial(&mut replay, &dir, Save::Video, 2 * SECOND)?;
             println!(
@@ -723,6 +725,98 @@ mod tests {
             );
         }
         fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    fn check_dynamic_clip(file: &Path, [width, height]: [u16; 2], frames: u32) -> Test {
+        use std::{os::windows::process::CommandExt, process::Command};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let tool = |exe: &str| {
+            let mut cmd = Command::new(Path::new(env!("KERWHAM_TOOLS")).join(exe));
+            cmd.creation_flags(CREATE_NO_WINDOW.0).args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mov",
+            ]);
+            cmd
+        };
+        let probe = tool("ffprobe.exe")
+            .args([
+                "-show_entries",
+                "stream=codec_name,width,height,has_b_frames,nb_frames",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(file)
+            .output()?;
+        let found = String::from_utf8_lossy(&probe.stdout);
+        let expected = format!("h264,{width},{height},0,{frames}");
+        if !probe.status.success() || !probe.stderr.is_empty() || found.trim() != expected {
+            return Err(format!("Expected {expected}, got {found:?}").into());
+        }
+        let decode = tool("ffmpeg.exe")
+            .args(["-nostdin", "-xerror", "-err_detect", "explode", "-i"])
+            .arg(file)
+            .args(["-map", "0", "-f", "null", "-"])
+            .status()?;
+        if !decode.success() {
+            return Err(Error::Writer.into());
+        }
+        println!("Decoded {expected}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "generated textures only, requires 4K60 hardware H.264 and staged media tools"]
+    fn dynamic_resolution_decodes_generated_windows() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-resolution-{}", std::process::id()));
+        let uhd = [3840, 2160];
+        for (source, resolution, fps, expected) in [
+            ([1367, 769], Resolution::Native, 60, [1366, 768]),
+            ([3440, 1440], Resolution::P1080, 60, [1920, 804]),
+            (uhd, Resolution::P720, 30, [1280, 720]),
+            (uhd, Resolution::P1080, 60, [1920, 1080]),
+            (uhd, Resolution::P1440, 60, [2560, 1440]),
+            (uhd, Resolution::P2160, 60, [3840, 2160]),
+            ([3440, 1440], Resolution::Native, 60, [3440, 1440]),
+            ([1280, 720], Resolution::P2160, 60, [1280, 720]),
+        ] {
+            let quality = Quality::Custom {
+                resolution,
+                fps,
+                bitrate: Bitrate::Auto,
+            };
+            let profile = quality.resolve(source).ok_or(Error::Size)?;
+            assert_eq!(profile.size(), expected);
+            println!(
+                "Source {source:?} · {resolution:?} · {} Mb/s",
+                profile.mbps()
+            );
+            let mut replay = Replay::new(Limits::new(176 * 1024 * 1024 - RESERVE, 65_536)?);
+            replay.start(
+                Format::awaiting_video(KEY, profile.size(), [None; 3])?,
+                Policy::new(15, 0)?,
+            )?;
+            generated_video(&mut replay, quality, source)?;
+            replay.request(Save::Video, Time(2 * SECOND), Duration::ZERO)?;
+            let mut job = replay.seal(Duration::ZERO)?;
+            fs::create_dir(&dir)?;
+            let checked = match save(&dir, &mut job) {
+                Ok(name) => {
+                    job.finish();
+                    let file = dir.join(name);
+                    let result = check_dynamic_clip(&file, expected, 2 * fps);
+                    fs::remove_file(file)?;
+                    result
+                }
+                Err(error) => Err(error.into()),
+            };
+            fs::remove_dir(&dir)?;
+            checked?;
+        }
         Ok(())
     }
 

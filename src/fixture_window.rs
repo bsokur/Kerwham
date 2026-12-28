@@ -42,6 +42,14 @@ impl Window {
         Self::spawn("testsrc2=s=320x180:r=60[out0];anullsrc=r=48000:cl=stereo[out1]")
     }
 
+    pub(crate) fn silent_qhd() -> Result<Self, Error> {
+        // Keep only the right edge of the generated window on the primary display.
+        Self::spawn_at(
+            "testsrc2=s=320x180:r=60[out0];anullsrc=r=48000:cl=stereo[out1]",
+            &["-left", "-2240", "-x", "2560", "-y", "1440"],
+        )
+    }
+
     pub(crate) fn output_marker() -> Result<Self, Error> {
         // Use a 48 kHz marker and a lightweight picture. At the fixture's
         // 2% player volume this is about -40 dBFS before endpoint effects.
@@ -58,6 +66,10 @@ impl Window {
     }
 
     fn spawn(graph: &str) -> Result<Self, Error> {
+        Self::spawn_at(graph, &["-left", "8"])
+    }
+
+    fn spawn_at(graph: &str, placement: &[&str]) -> Result<Self, Error> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let title = format!(
             "Kerwham-M2-test-{}-{}",
@@ -72,13 +84,12 @@ impl Window {
             .creation_flags(CREATE_NO_WINDOW.0)
             .env("SDL_RENDER_DRIVER", "direct3d11")
             .env("SDL_RENDER_VSYNC", "1")
+            .args(placement)
             .args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-noborder",
-                "-left",
-                "8",
                 "-top",
                 if graph.contains("drawbox") {
                     "240"
