@@ -67,6 +67,7 @@ impl Layout {
         let ruler = y - 55;
         let tools = ruler - bar + 2;
         let transport = tools - bar;
+        let panel_h = if v.edit.cuts.is_empty() { 310 } else { 350 };
         Self {
             w,
             h,
@@ -77,7 +78,7 @@ impl Layout {
             ruler,
             strip: area(LEFT, y, w - LEFT - 20, high),
             row,
-            panel: area((w - 482) / 2, (h - 310) / 2, 482, 310),
+            panel: area((w - 482) / 2, (h - panel_h) / 2, 482, panel_h),
             duration: v.duration.max(1),
             start: v.viewport.start,
             span: v.viewport.span(v.duration),
@@ -167,10 +168,15 @@ impl Layout {
             }
             Protect => area(m + 12, play - 15, w - m - 25, 30),
             Trim => area(16, tool, 68, 30),
-            SelectRange | Restore => area(90, tool, 123, 30),
-            In => area(228, tool, 61, 30),
-            Out => area(293, tool, 71, 30),
-            Reset => area(372, tool, 56, 30),
+            SelectRange => area(90, tool, 123, 30),
+            In => area(225, tool, 56, 30),
+            Out => area(285, tool, 62, 30),
+            Reset => area(351, tool, 56, 30),
+            PrevCut => area(415, tool, 27, 30),
+            Restore => area(443, tool, 70, 30),
+            NextCut => area(514, tool, 27, 30),
+            PrevPart => area(p.x + 21, p.y + 207, 32, 31),
+            NextPart => area(p.x + p.w - 53, p.y + 207, 32, 31),
             Remove => area(230, tool, 150, 30),
             ZoomOut => area(w - 233, tool, 30, 30),
             Zoom(_) => area(w - 202, tool, 106, 30),
@@ -294,6 +300,9 @@ pub(super) fn controls(v: &View) -> Vec<Action> {
         if v.video && v.edit.format == super::Format::Mp4 {
             list.extend([Mode(super::Mode::Fast), Mode(super::Mode::Precise)]);
         }
+        if v.export_ranges.len() > 1 {
+            list.extend([PrevPart, NextPart]);
+        }
         list.push(Cancel);
         if can_confirm(v) {
             list.push(Confirm)
@@ -315,18 +324,20 @@ pub(super) fn controls(v: &View) -> Vec<Action> {
         }
         list.push(Protect);
     }
-    list.push(Trim);
-    list.push(if v.edit.cut.is_some() {
-        Restore
-    } else {
-        SelectRange
-    });
+    list.extend([Trim, SelectRange]);
     if v.selecting {
         if v.selection.is_some_and(|(a, b)| a < b) {
             list.push(Remove);
         }
     } else {
         list.extend([In, Out, Reset]);
+        if !v.edit.cuts.is_empty() {
+            list.push(PrevCut);
+            if v.edit.restore_index(v.cursor).is_some() {
+                list.push(Restore);
+            }
+            list.push(NextCut);
+        }
     }
     list.extend([ZoomOut, Zoom(v.viewport.level), ZoomIn, Fit]);
     let visible =

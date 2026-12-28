@@ -30,6 +30,8 @@ fn fixture() -> View {
         .map(String::from)
         .into(),
         export: false,
+        part: 0,
+        export_ranges: Vec::new(),
         busy: false,
         undo: true,
         redo: true,
@@ -37,7 +39,7 @@ fn fixture() -> View {
         edit: Edit {
             start: 750_000,
             end: 9_500_000,
-            cut: Some((4_000_000, 5_500_000)),
+            cuts: vec![(4_000_000, 5_500_000)],
             mode: Mode::Precise,
             format: Format::Mp4,
             gains: vec![80, 115, 90, 55, 100],
@@ -76,6 +78,22 @@ fn keyboard_targets_match_pointer_bounds_at_normal_and_scaled_sizes() {
 }
 
 #[test]
+fn restore_only_targets_the_cut_under_the_playhead_with_multiple_cuts() {
+    let mut v = fixture();
+    v.edit.cuts.push((6_000_000, 6_001_000));
+    for (w, h) in [(900, 650), (1100, 854), (1920, 1080)] {
+        for (cursor, enabled) in [(5_500_000, false), (6_000_000, true), (6_001_000, false)] {
+            v.cursor = cursor;
+            assert_eq!(controls(&v).contains(&Action::Restore), enabled);
+            for a in [Action::PrevCut, Action::NextCut, Action::Restore] {
+                let actual = center(w, h, &v, a).and_then(|(x, y)| hit(w, h, x, y, &v));
+                assert_eq!(actual, (enabled || a != Action::Restore).then_some(a));
+            }
+        }
+    }
+}
+
+#[test]
 fn captured_drag_keeps_its_target_outside_the_tracks() {
     let v = fixture();
     let at = |x, a| drag(900, 650, x, a, &v);
@@ -89,7 +107,7 @@ fn captured_drag_keeps_its_target_outside_the_tracks() {
 #[test]
 fn selecting_uses_lanes_but_leaves_the_ruler_for_scrubbing() {
     let mut v = fixture();
-    v.edit.cut = None;
+    v.edit.cuts.clear();
     v.selecting = true;
     for (w, h) in [(900, 650), (1100, 854), (1920, 1080)] {
         let initial = Layout::new(w, h, &v);

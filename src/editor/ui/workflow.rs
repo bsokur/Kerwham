@@ -108,12 +108,15 @@ fn pointer(app: &mut App, start: Action, to: Option<Action>) -> Result<()> {
                 .view
                 .preview
                 .ok_or(Error::Invalid("No live edge preview."))?;
-            let interval = s.plan()?.intervals[0];
+            let plan = s.plan()?;
             assert_eq!(s.view.cursor, cursor);
             assert!(s.view.scrub.is_some());
             match action {
-                Action::Start(_) => assert_eq!(t, interval.start_us),
-                Action::End(_) => assert!(t < interval.end_us && t > interval.start_us),
+                Action::Start(_) => assert_eq!(t, plan.intervals[0].start_us),
+                Action::End(_) => {
+                    let interval = plan.intervals.last().ok_or(Error::Worker)?;
+                    assert!((interval.start_us..interval.end_us).contains(&t));
+                }
                 _ => return Err(Error::Worker),
             }
             app.form.paint(&s.view)?;
@@ -134,6 +137,94 @@ fn pointer(app: &mut App, start: Action, to: Option<Action>) -> Result<()> {
 
 fn tap(app: &mut App, a: Action) -> Result<()> {
     pointer(app, a, None)
+}
+
+fn mark_removal(app: &mut App, start: i64, end: i64) -> Result<()> {
+    tap(app, Action::SelectRange)?;
+    assert!(session(app)?.view.selection.is_none());
+    // Use source times here so zoom and pixel rounding cannot change the
+    // expected exported samples. The playback test also uses pointer drags.
+    for action in [
+        Action::Seek(start),
+        Action::In,
+        Action::Seek(end),
+        Action::Out,
+    ] {
+        app.action(Event::Activate(action))?;
+    }
+    assert_eq!(session(app)?.view.selection, Some((start, end)));
+    Ok(())
+}
+
+fn multiple_removals(app: &mut App) -> Result<()> {
+    let earlier = (1_250_000, 1_750_000);
+    let later = (2_500_000, 3_250_000);
+    let cuts = [earlier, later];
+    mark_removal(app, earlier.0, earlier.1)?;
+    assert_eq!(session(app)?.view.edit.cuts, [later]);
+    assert_eq!(session(app)?.view.selected, 5_000_000);
+    tap(app, Action::Remove)?;
+    assert_eq!(session(app)?.view.edit.cuts, cuts);
+    assert_eq!(session(app)?.view.selected, 4_500_000);
+    tap(app, Action::Undo)?;
+    assert_eq!(session(app)?.view.edit.cuts, [later]);
+    tap(app, Action::Redo)?;
+    assert_eq!(session(app)?.view.edit.cuts, cuts);
+
+    // A draft may span existing gaps. Cancel preserves both, while confirming
+    // forms one union. Restoring that union's previous state takes one undo.
+    mark_removal(app, 1_500_000, 2_750_000)?;
+    app.action(Event::Activate(Action::Cancel))?;
+    assert_eq!(session(app)?.view.edit.cuts, cuts);
+    mark_removal(app, 1_500_000, 2_750_000)?;
+    tap(app, Action::Remove)?;
+    assert_eq!(session(app)?.view.edit.cuts, [(earlier.0, later.1)]);
+    assert_eq!(session(app)?.view.selected, 3_750_000);
+    tap(app, Action::Undo)?;
+    assert_eq!(session(app)?.view.edit.cuts, cuts);
+
+    tap(app, Action::First)?;
+    tap(app, Action::NextCut)?;
+    assert_eq!(session(app)?.view.cursor, 1_500_000);
+    tap(app, Action::NextCut)?;
+    assert_eq!(session(app)?.view.cursor, 2_875_000);
+    tap(app, Action::PrevCut)?;
+    assert_eq!(session(app)?.view.cursor, 1_500_000);
+    tap(app, Action::Seek(2_900_000))?;
+    tap(app, Action::Restore)?;
+    assert_eq!(session(app)?.view.edit.cuts, [earlier]);
+    tap(app, Action::Undo)?;
+    tap(app, Action::Reset)?;
+    assert!(session(app)?.view.edit.cuts.is_empty());
+    assert_eq!(session(app)?.view.selected, 6_000_000);
+    tap(app, Action::Undo)?;
+    assert_eq!(session(app)?.view.edit.cuts, cuts);
+
+    tap(app, Action::Export)?;
+    assert_eq!(session(app)?.view.part, 0);
+    tap(app, Action::NextPart)?;
+    assert_eq!(session(app)?.view.part, 1);
+    tap(app, Action::PrevPart)?;
+    assert_eq!(session(app)?.view.part, 0);
+    tap(app, Action::Mode(Mode::Fast))?;
+    let starts = |plan: Plan| {
+        plan.intervals
+            .iter()
+            .map(|r| r.start_us)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        starts(session(app)?.plan()?),
+        [1_000_000, 2_000_000, 4_000_000]
+    );
+    assert_eq!(session(app)?.view.selected, 2_750_000);
+    tap(app, Action::Cancel)?;
+    assert_eq!(
+        starts(session(app)?.plan()?),
+        [250_000, 1_750_000, 3_250_000]
+    );
+    assert_eq!(session(app)?.view.selected, 4_500_000);
+    Ok(())
 }
 
 fn zoom_timeline(app: &mut App) -> Result<()> {
@@ -302,20 +393,20 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     let (a, b) = session(&app)?.view.selection.ok_or(Error::Worker)?;
     assert!(a.abs_diff(2_500_000) < 10_000 && b.abs_diff(3_250_000) < 10_000);
     assert_eq!(session(&app)?.view.selected, kept);
-    assert!(session(&app)?.view.edit.cut.is_none());
+    assert!(session(&app)?.view.edit.cuts.is_empty());
     // Reproduce exact frame boundaries independently of this monitor's pixels.
     for action in [Action::CutStart(2_500_000), Action::CutEnd(3_250_000)] {
         app.action(Event::Activate(action))?;
     }
     tap(&mut app, Action::Remove)?;
-    let removed = Some((2_500_000, 3_250_000));
-    assert_eq!(session(&app)?.view.edit.cut, removed);
+    let removed = [(2_500_000, 3_250_000)];
+    assert_eq!(session(&app)?.view.edit.cuts, removed);
     assert_eq!(session(&app)?.view.selected, 5_000_000);
     tap(&mut app, Action::Undo)?;
-    assert!(session(&app)?.view.edit.cut.is_none());
+    assert!(session(&app)?.view.edit.cuts.is_empty());
     assert_eq!(session(&app)?.view.selected, kept);
     tap(&mut app, Action::Redo)?;
-    assert_eq!(session(&app)?.view.edit.cut, removed);
+    assert_eq!(session(&app)?.view.edit.cuts, removed);
     tap(&mut app, Action::Export)?;
     tap(&mut app, Action::Mode(Mode::Fast))?;
     assert_eq!(session(&app)?.plan()?.intervals[1].start_us, 4_000_000);
@@ -325,11 +416,12 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     tap(&mut app, Action::Mode(Mode::Precise))?;
     assert_eq!(session(&app)?.plan()?.intervals[1].start_us, 3_250_000);
     tap(&mut app, Action::Cancel)?;
+    multiple_removals(&mut app)?;
     for i in 0..5 {
         tap(&mut app, Action::Mute(i))?;
     }
     assert_eq!(session(&app)?.plan()?.gains, [0; 5]);
-    assert_eq!(session(&app)?.view.selected, 5_000_000);
+    assert_eq!(session(&app)?.view.selected, 4_500_000);
     tap(&mut app, Action::Export)?;
     app.action(Event::Activate(Action::Format(Format::M4a)))?;
     assert!(session(&app)?.plan().is_err());
@@ -370,7 +462,8 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
         .ok_or(Error::Worker)?;
     let output = inspect::inspect(&result.path, &Job::default())?;
     assert!(output.audio.is_empty());
-    assert_eq!(output.video.len(), 120);
+    assert_eq!(output.video.len(), 108);
+    assert_eq!(output.duration_us, 4_500_000);
     drop(app);
     let mut direct = create(folder.clone(), Some(Entry::load(&source)?))?;
     pump(&mut direct, |a| !a.worker.busy())?;
@@ -420,9 +513,16 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
         Some(Action::Range(3_000_000)),
     )?;
     tap(&mut app, Action::Remove)?;
+    tap(&mut app, Action::SelectRange)?;
+    pointer(
+        &mut app,
+        Action::Range(4_000_000),
+        Some(Action::Range(3_500_000)),
+    )?;
+    tap(&mut app, Action::Remove)?;
     let plan = session(&app)?.plan()?;
     let intervals = &plan.intervals;
-    assert_eq!(intervals.len(), 2);
+    assert_eq!(intervals.len(), 3);
     tap(&mut app, Action::First)?;
     let play = Instant::now();
     tap(&mut app, Action::Play)?;
@@ -441,19 +541,27 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
     assert_eq!(session(&app)?.plan()?.gains, [100, 115, 0, 100]);
     let mut last = session(&app)?.view.cursor;
     let mut updates = 0;
+    let mut visited = [false; 3];
+    let end = intervals[2].end_us;
     while session(&app)?.view.playing {
         let e = app.next()?;
         app.action(e)?;
         let cursor = session(&app)?.view.cursor;
         assert!(cursor >= last);
-        assert!(cursor < intervals[0].end_us || cursor >= intervals[1].start_us);
+        if cursor != end {
+            let index = intervals
+                .iter()
+                .position(|r| (r.start_us..r.end_us).contains(&cursor));
+            visited[index.ok_or(Error::Invalid("Playback entered an excluded section."))?] = true;
+        }
         assert!(play.elapsed() < Duration::from_secs(15));
         updates += usize::from(cursor != last);
         last = cursor;
     }
-    assert_eq!(last, intervals[1].end_us);
+    assert_eq!(last, end);
+    assert_eq!(visited, [true; 3]);
     eprintln!(
-        "Two ranges {:?} µs, {updates} updates through EOF in {:?}",
+        "Three ranges {:?} µs, {updates} updates through EOF in {:?}",
         session(&app)?.view.selected,
         play.elapsed()
     );
@@ -469,8 +577,11 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
     })?;
     tap(&mut app, Action::Play)?;
     assert!(!session(&app)?.view.playing);
+    tap(&mut app, Action::Seek(3_750_000))?;
     tap(&mut app, Action::Restore)?;
-    assert!(session(&app)?.view.edit.cut.is_none());
+    assert_eq!(session(&app)?.view.edit.cuts.len(), 1);
+    tap(&mut app, Action::Restore)?;
+    assert!(session(&app)?.view.edit.cuts.is_empty());
     tap(&mut app, Action::Play)?;
     pointer(&mut app, Action::Seek(0), Some(Action::Seek(3_500_000)))?;
     assert!(session(&app)?.view.playing);

@@ -280,25 +280,38 @@ fn shading(p: &Paint, l: &Layout, v: &View, end: i32) {
     for y in [s.y, s.y + s.h - 2] {
         p.fill(area(left, y, right - left, 2), MINT)
     }
-    if let Some((a, b)) = v.selection.or(v.edit.cut) {
+    // Layer the uncommitted selection over every existing cut, even when a
+    // new drag bridges two or more gaps. Clip offscreen ranges independently.
+    for (i, &(a, b)) in v.edit.cuts.iter().chain(v.selection.iter()).enumerate() {
+        let pending = i == v.edit.cuts.len();
+        let active = !pending && !v.selecting && (a..b).contains(&v.cursor);
         let r = area(l.x(a), s.y, l.x(b) - l.x(a), end - s.y);
         if r.w <= 0 {
             // A pointer-down or a subpixel interval has no area to tint.
             if l.visible(a) || l.visible(b) {
                 p.fill(area(r.x, r.y, 2, r.h), CUT);
             }
-            return;
+            continue;
         }
-        if v.selection.is_some() {
+        if pending {
             p.shade(r, CUT, 66);
         } else {
             let dark = rgb(0x361b1c);
             p.shade(r, dark, 196);
             p.hatch(r, rgb(0x66332c));
-            if r.w >= 85 {
-                let badge = area(r.x + r.w / 2 - 36, s.mid() - 11, 72, 22);
-                p.rounded(badge, dark, 8);
-                p.label(badge, "Removed", Strong, CUT, DT_CENTER);
+            if active {
+                p.outline(r, CUT);
+            }
+            if r.w >= 59 {
+                let badge = area(r.x + r.w / 2 - 27, s.mid() - 11, 54, 22);
+                p.rounded(badge, if active { CUT } else { dark }, 8);
+                p.label(
+                    badge,
+                    &format!("Cut {}", i + 1),
+                    Strong,
+                    if active { INK } else { CUT },
+                    DT_CENTER,
+                );
             }
         }
         for t in [a, b] {

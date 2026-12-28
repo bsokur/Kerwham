@@ -11,7 +11,7 @@
 //!     audio: vec![],
 //! };
 //! let plan = resolve(&clip, &Request {
-//!     start_us: 0, end_us: 40_000, cut: None,
+//!     start_us: 0, end_us: 40_000, cuts: vec![],
 //!     mode: Mode::Fast, format: Format::Mp4, gains: vec![],
 //! })?;
 //! assert_eq!(plan.intervals[0].last, 1);
@@ -77,6 +77,10 @@ pub enum Format {
     Mp3,
 }
 
+/// Maximum number of disjoint removals in an edit. Caps the number of
+/// retained ranges, audio filter branches and video timestamp expressions.
+pub const MAX_CUTS: usize = 32;
+
 /// Editable controls, before snapping.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -88,8 +92,9 @@ pub struct Request {
     pub start_us: i64,
     /// Latest allowed end.
     pub end_us: i64,
-    /// Optional middle interval to exclude.
-    pub cut: Option<(i64, i64)>,
+    /// Removed half-open ranges in source microseconds, in increasing order.
+    /// Merge overlapping or touching ranges before resolving the request.
+    pub cuts: Vec<(i64, i64)>,
     /// Percent per source, from zero (mute) to 200.
     pub gains: Vec<u16>,
 }
@@ -118,7 +123,7 @@ pub struct Plan {
     pub mode: Mode,
     /// Output stream layout.
     pub format: Format,
-    /// One or two disjoint intervals in playback order.
+    /// One retained interval per gap between removals, including both ends.
     pub intervals: Vec<Interval>,
     /// Percent per input source, in stream order.
     pub gains: Vec<u16>,
@@ -133,6 +138,8 @@ pub enum EditError {
     Media,
     /// Empty, reversed or out-of-bounds handles.
     Range,
+    /// The number of separate removals exceeds [`MAX_CUTS`].
+    TooManyCuts,
     /// A source is missing or a gain exceeds 200 percent.
     Gains,
     /// Cannot produce MP4 without pictures.
@@ -149,11 +156,12 @@ impl std::fmt::Display for EditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Media => "This clip has unsupported timing or too many tracks.",
-            Self::Range => "Keep the start, middle cut and end in order within the clip.",
+            Self::Range => "Keep the removed sections in order and inside the trim points.",
+            Self::TooManyCuts => return write!(f,"A clip supports up to {MAX_CUTS} separate cuts. Restore a cut or join two sections."),
             Self::Gains => "Set each track level between 0 and 200 percent.",
             Self::NoVideo => "Choose an audio format for a clip without video.",
             Self::NoAudio => "Enable at least one audio track to extract sound.",
-            Self::Empty => "Keep at least one complete frame or audio sample on each side.",
+            Self::Empty => "Keep at least one complete frame or audio sample in every remaining section.",
             Self::NoRefresh => "No independent frame fits this range. Try Precise.",
         })
     }
@@ -237,8 +245,9 @@ fn aligned_aac(media: &Media, gains: &[u16], ranges: &[Interval]) -> bool {
         && boundaries.binary_search(&range.end_sample).is_ok()
 }
 
-/// Resolve both sides of a cut independently. Never silently drop a side or
-/// expand a selection to include excluded media.
+/// Snap each retained section independently, using absolute source times.
+/// Reject the whole edit if any section would disappear at a frame, sample
+/// or independent-start boundary.
 ///
 /// # Errors
 /// Returns a specific refusal for invalid source timing, controls or an empty
@@ -272,11 +281,19 @@ pub fn resolve(media: &Media, request: &Request) -> Result<Plan, EditError> {
         Format::Mp4 => video_range(&media.video, request.mode, a, b),
         Format::M4a | Format::Wav | Format::Mp3 => audio_range(a, b),
     };
-    let intervals = match request.cut {
-        None => vec![keep(start, end)?],
-        Some((a, b)) if start < a && a < b && b < end => vec![keep(start, a)?, keep(b, end)?],
-        Some(_) => return Err(EditError::Range),
-    };
+    if request.cuts.len() > MAX_CUTS {
+        return Err(EditError::TooManyCuts);
+    }
+    let mut intervals = Vec::with_capacity(request.cuts.len() + 1);
+    let mut next = start;
+    for &(a, b) in &request.cuts {
+        if !(next < a && a < b && b < end) {
+            return Err(EditError::Range);
+        }
+        intervals.push(keep(next, a)?);
+        next = b;
+    }
+    intervals.push(keep(next, end)?);
     Ok(Plan {
         mode: request.mode,
         format: request.format,
@@ -313,7 +330,7 @@ mod tests {
             format: Format::Mp4,
             start_us: 1,
             end_us: 999_999,
-            cut: Some((450_000, 500_000)),
+            cuts: vec![(450_000, 500_000)],
             gains: vec![0],
         };
         (media, request)
@@ -338,13 +355,76 @@ mod tests {
     }
 
     #[test]
+    fn every_retained_section_needs_its_own_decodable_start() -> Result<(), EditError> {
+        let (media, mut request) = example();
+        request.start_us = 0;
+        request.end_us = media.duration_us;
+        request.cuts = vec![(199_999, 230_000), (501_000, 599_999), (710_000, 880_000)];
+        let plan = resolve(&media, &request)?;
+        let ranges: Vec<_> = plan.intervals.iter().map(|r| (r.first, r.last)).collect();
+        assert_eq!(ranges, [(0, 1), (3, 5), (6, 7), (9, 10)]);
+        request.cuts[0].1 = 301_000;
+        assert_eq!(resolve(&media, &request).err(), Some(EditError::NoRefresh));
+        request.mode = Mode::Precise;
+        assert_eq!(resolve(&media, &request)?.intervals[1].first, 4);
+        request.cuts[1].0 = 499_999;
+        assert_eq!(resolve(&media, &request).err(), Some(EditError::Empty));
+        Ok(())
+    }
+
+    #[test]
+    fn ranges_must_be_disjoint_ordered_and_inside_both_trim_points() {
+        let (media, mut request) = example();
+        request.mode = Mode::Precise;
+        for cuts in [
+            [(400_000, 500_000), (200_000, 300_000)],
+            [(200_000, 400_000), (300_000, 500_000)],
+            [(200_000, 400_000), (400_000, 500_000)],
+            [(200_000, 400_000), (600_000, 600_000)],
+            [(200_000, 400_000), (700_000, 600_000)],
+            [(200_000, 400_000), (600_000, 999_999)],
+        ] {
+            request.cuts = cuts.to_vec();
+            assert_eq!(resolve(&media, &request).err(), Some(EditError::Range));
+        }
+    }
+
+    #[test]
+    fn maximum_cuts_on_the_sample_clock_do_not_accumulate_rounding() -> Result<(), EditError> {
+        let (media, mut request) = example();
+        request.format = Format::M4a;
+        request.gains[0] = 100;
+        request.start_us = 0;
+        request.end_us = media.duration_us;
+        request.cuts = (1..=MAX_CUTS as i64)
+            .map(|i| (micros(i * 1_201), micros(i * 1_201 + 301)))
+            .collect();
+        let plan = resolve(&media, &request)?;
+        assert!(!plan.copy_audio);
+        assert_eq!(plan.intervals.len(), MAX_CUTS + 1);
+        assert_eq!(
+            plan.intervals
+                .iter()
+                .map(|r| r.end_sample - r.start_sample)
+                .sum::<i64>(),
+            48_000 - 301 * MAX_CUTS as i64
+        );
+        request.cuts.push((950_000, 990_000));
+        assert_eq!(
+            resolve(&media, &request).err(),
+            Some(EditError::TooManyCuts)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn refuse_unusable_cut_or_missing_track() {
         let (mut media, mut request) = example();
-        request.cut = Some((300_000, 400_000));
+        request.cuts = vec![(300_000, 400_000)];
         assert_eq!(resolve(&media, &request).err(), Some(EditError::NoRefresh));
-        request.cut = Some((1, 2));
+        request.cuts = vec![(1, 2)];
         assert_eq!(resolve(&media, &request).err(), Some(EditError::Range));
-        request.cut = None;
+        request.cuts.clear();
         media.video.clear();
         assert_eq!(resolve(&media, &request).err(), Some(EditError::NoVideo));
         request.format = Format::Wav;
@@ -390,7 +470,7 @@ mod tests {
         let (mut media, mut request) = example();
         request.gains[0] = 100;
         request.format = Format::M4a;
-        request.cut = None;
+        request.cuts.clear();
         request.start_us = 1;
         request.end_us = 42_667;
         let trimmed = resolve(&media, &request)?;
@@ -411,9 +491,9 @@ mod tests {
         assert!(!resolve(&media, &request)?.copy_audio);
         request.gains[0] = 0;
         request.start_us = 0;
-        request.cut = Some((100, 200));
+        request.cuts = vec![(100, 200)];
         assert!(!resolve(&media, &request)?.copy_audio);
-        request.cut = None;
+        request.cuts.clear();
         media.audio[1].aac_samples.remove(1);
         assert!(!resolve(&media, &request)?.copy_audio);
         Ok(())

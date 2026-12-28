@@ -13,7 +13,7 @@ impl Edit {
         Self {
             start: 0,
             end: media.duration_us,
-            cut: None,
+            cuts: Vec::new(),
             mode: Mode::Precise,
             format: if media.video.is_empty() {
                 Format::M4a
@@ -45,7 +45,7 @@ impl Edit {
             &Request {
                 start_us: self.start,
                 end_us: self.end,
-                cut: self.cut,
+                cuts: self.cuts.clone(),
                 mode: self.mode,
                 format: self.format,
                 gains: self.levels(),
@@ -53,18 +53,79 @@ impl Edit {
         )?)
     }
 
+    /// Insert into a candidate edit only. The session checks every surviving
+    /// interval before replacing the current edit or recording undo history.
+    fn insert_cut(&mut self, (start, end): (i64, i64)) -> Result<()> {
+        if !(self.start < start && start < end && end < self.end) {
+            return Err(kerwham::edit::EditError::Range.into());
+        }
+        // Adjacent and intersecting removals are one continuous gap. A new
+        // selection can also bridge several gaps or extend just one edge.
+        let first = self.cuts.partition_point(|&(_, b)| b < start);
+        let after = self.cuts.partition_point(|&(a, _)| a <= end);
+        if first == after && self.cuts.len() >= kerwham::edit::MAX_CUTS {
+            return Err(kerwham::edit::EditError::TooManyCuts.into());
+        }
+        let merged = if first == after {
+            (start, end)
+        } else {
+            let span = (
+                start.min(self.cuts[first].0),
+                end.max(self.cuts[after - 1].1),
+            );
+            if first + 1 == after && span == self.cuts[first] {
+                return Err(Error::Invalid(
+                    "This section is already removed. Select a range that includes kept material.",
+                ));
+            }
+            span
+        };
+        self.cuts.splice(first..after, [merged]);
+        Ok(())
+    }
+
+    pub(super) fn restore_index(&self, cursor: i64) -> Option<usize> {
+        if self.cuts.len() == 1 {
+            return Some(0);
+        }
+        self.cuts
+            .iter()
+            .position(|&(a, b)| (a..b).contains(&cursor))
+    }
+
+    fn adjacent_cut(&self, cursor: i64, forward: bool) -> Option<i64> {
+        let &(a, b) = if forward {
+            self.cuts
+                .iter()
+                .find(|&&(a, _)| a > cursor)
+                .or_else(|| self.cuts.first())
+        } else {
+            self.cuts
+                .iter()
+                .rev()
+                .find(|&&(_, b)| b <= cursor)
+                .or_else(|| self.cuts.last())
+        }?;
+        Some(a + (b - a) / 2)
+    }
+
     fn change(&mut self, action: Action, duration: i64, cursor: i64) {
-        let (left, right) = self.cut.unwrap_or((self.end, self.start));
+        let left = self.cuts.first().map_or(self.end, |&(a, _)| a);
+        let right = self.cuts.last().map_or(self.start, |&(_, b)| b);
         match action {
             Action::Start(t) => self.start = t.clamp(0, left - 1),
             Action::End(t) => self.end = t.clamp(right + 1, duration),
             Action::In => self.start = cursor.min(left - 1),
             Action::Out => self.end = cursor.max(right + 1),
-            Action::Restore => self.cut = None,
+            Action::Restore => {
+                if let Some(index) = self.restore_index(cursor) {
+                    self.cuts.remove(index);
+                }
+            }
             Action::Reset => {
                 self.start = 0;
                 self.end = duration;
-                self.cut = None;
+                self.cuts.clear();
             }
             Action::Mode(m) => self.mode = m,
             Action::Format(f) => self.format = f,
@@ -151,7 +212,7 @@ fn edge(media: &Media, edit: &Edit, action: Action) -> i64 {
 impl View {
     fn selection_mode(&mut self, enabled: bool) {
         self.selection = None;
-        self.selecting = enabled && self.edit.cut.is_none() && self.edit.end - self.edit.start >= 3;
+        self.selecting = enabled && self.edit.end - self.edit.start >= 3;
         self.focus = None;
         self.hover = None;
     }
@@ -253,6 +314,8 @@ impl Session {
             overview: None,
             tracks,
             export: false,
+            part: 0,
+            export_ranges: Vec::new(),
             busy: false,
             undo: false,
             redo: false,
@@ -319,22 +382,34 @@ impl Session {
         self.view.undo = !self.undo.is_empty();
         self.view.redo = !self.redo.is_empty();
         self.view.selected = 0;
+        self.view.export_ranges.clear();
         self.view.message = match self.plan() {
             Err(e) => e.to_string(),
             Ok(p) => {
                 self.view.selected = p.intervals.iter().map(|r| r.end_us - r.start_us).sum();
-                let ranges = p
-                    .intervals
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "{:.3}–{:.3} s",
-                            r.start_us as f64 / 1e6,
-                            r.end_us as f64 / 1e6
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  +  ");
+                let ranges = if p.intervals.len() > 2 {
+                    format!(
+                        "{} parts  ·  {} cuts",
+                        p.intervals.len(),
+                        self.view.edit.cuts.len()
+                    )
+                } else {
+                    p.intervals
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{:.3}–{:.3} s",
+                                r.start_us as f64 / 1e6,
+                                r.end_us as f64 / 1e6
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  +  ")
+                };
+                if self.view.export {
+                    self.view.part = self.view.part.min(p.intervals.len() - 1);
+                    self.view.export_ranges = p.intervals;
+                }
                 let label = match (p.format, p.mode) {
                     (Format::Mp4, Mode::Fast) => "Copy H.264 from independent frames",
                     (Format::Mp4, Mode::Precise) => "Re-encode H.264 on CPU",
@@ -347,9 +422,13 @@ impl Session {
                     format!("{ranges}   ·   {label}")
                 } else if self.view.selecting {
                     "Select a range across the tracks     Delete  Remove section     Esc  Cancel selection".to_owned()
+                } else if self.view.edit.cuts.len() > 1 {
+                    format!(
+                        "{ranges}     ·     Click a striped cut or use the arrows beside Restore     ·     Ctrl+Z / Y  Undo / redo"
+                    )
                 } else if self.view.edit.start != 0
                     || self.view.edit.end != self.view.duration
-                    || self.view.edit.cut.is_some()
+                    || !self.view.edit.cuts.is_empty()
                 {
                     format!("Keeping {ranges}     ·     Wheel  Zoom     Ctrl+Z / Y  Undo / redo")
                 } else {
@@ -724,8 +803,8 @@ impl Session {
     fn remove_section(&mut self) -> Result<()> {
         if let Some(pair) = self.view.selection.filter(|(a, b)| a < b) {
             let mut after = self.view.edit.clone();
-            after.cut = Some(pair);
-            // Confirm only when both surviving sides can be played. A failed
+            after.insert_cut(pair)?;
+            // Confirm only when all surviving parts can be played. A failed
             // selection remains adjustable and leaves undo and export intact.
             after.plan(&self.clip.media)?;
             self.pause();
@@ -738,7 +817,16 @@ impl Session {
     }
 
     pub fn apply(&mut self, a: Action) -> Result<()> {
-        if self.view.export && !matches!(a, Action::Format(_) | Action::Mode(_) | Action::Cancel) {
+        if self.view.export
+            && !matches!(
+                a,
+                Action::Format(_)
+                    | Action::Mode(_)
+                    | Action::Cancel
+                    | Action::PrevPart
+                    | Action::NextPart
+            )
+        {
             return Ok(());
         }
         match a {
@@ -763,7 +851,24 @@ impl Session {
                 self.pause();
                 self.view.selection_mode(false);
                 self.view.export = true;
+                self.view.part = 0;
                 self.refresh();
+            }
+            Action::PrevPart | Action::NextPart => {
+                let n = self.view.export_ranges.len();
+                if n > 1 {
+                    let delta = if a == Action::PrevPart { n - 1 } else { 1 };
+                    self.view.part = (self.view.part + delta) % n;
+                }
+            }
+            Action::PrevCut | Action::NextCut => {
+                if let Some(t) = self
+                    .view
+                    .edit
+                    .adjacent_cut(self.view.cursor, a == Action::NextCut)
+                {
+                    self.seek(t);
+                }
             }
             Action::Remove => self.remove_section()?,
             Action::ZoomIn => self.adjust(Action::Zoom(self.view.viewport.level + 1)),
@@ -866,6 +971,71 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn adding_ranges_preserves_the_union_in_any_order() -> Result<()> {
+        let m = media();
+        for order in [[0, 1, 2, 3], [2, 3, 1, 0], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let mut e = Edit::new(&m);
+            let pairs = [
+                (100_000, 200_000),
+                (400_000, 500_000),
+                (300_000, 400_000),
+                (170_000, 320_000),
+            ];
+            for index in order {
+                e.insert_cut(pairs[index])?;
+            }
+            assert_eq!(e.cuts, [(100_000, 500_000)]);
+            let original = e.clone();
+            assert!(e.insert_cut((200_000, 300_000)).is_err());
+            assert!(e.insert_cut((0, 110_000)).is_err());
+            assert!(e.insert_cut((370_000, 200_000)).is_err());
+            assert_eq!(e, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_and_restoration_follow_source_time() -> Result<()> {
+        let m = media();
+        let mut e = Edit::new(&m);
+        for pair in [(600_000, 700_000), (200_000, 300_000), (400_000, 500_000)] {
+            e.insert_cut(pair)?;
+        }
+        assert_eq!(e.adjacent_cut(650_000, true), Some(250_000));
+        assert_eq!(e.adjacent_cut(200_000, false), Some(650_000));
+        assert_eq!(e.restore_index(300_000), None);
+        assert_eq!(e.restore_index(400_000), Some(1));
+        e.change(Action::Restore, m.duration_us, 500_000);
+        assert_eq!(e.cuts.len(), 3);
+        e.change(Action::Restore, m.duration_us, 450_000);
+        assert_eq!(e.cuts, [(200_000, 300_000), (600_000, 700_000)]);
+        let plan = e.plan(&m)?;
+        assert_eq!(range_at(&plan.intervals, 625_000), Some(plan.intervals[2]));
+        e.change(Action::Start(800_000), m.duration_us, 0);
+        e.change(Action::End(1), m.duration_us, 0);
+        assert_eq!((e.start, e.end), (199_999, 700_001));
+        Ok(())
+    }
+
+    #[test]
+    fn only_disjoint_additions_count_toward_the_limit() -> Result<()> {
+        let mut e = Edit::new(&media());
+        for i in 1..=kerwham::edit::MAX_CUTS as i64 {
+            e.insert_cut((i * 20_000, i * 20_000 + 10_000))?;
+        }
+        let before = e.clone();
+        assert!(matches!(
+            e.insert_cut((910_000, 950_000)),
+            Err(Error::Edit(kerwham::edit::EditError::TooManyCuts))
+        ));
+        assert_eq!(e, before);
+        e.insert_cut((30_000, 40_000))?;
+        assert_eq!(e.cuts.len(), kerwham::edit::MAX_CUTS - 1);
+        e.insert_cut((910_000, 950_000))?;
+        Ok(())
+    }
+
+    #[test]
     fn live_edges_follow_retained_vfr_frames_and_respect_exclusive_end() -> Result<()> {
         let mut media = media();
         media.video[1].end_us = 239_000;
@@ -892,7 +1062,7 @@ mod tests {
         assert_eq!(step(&m, 0, -1), 0);
         assert_eq!(step(&m, 199_999, 1), 200_000);
         assert_eq!(step(&m, 200_000, -1), 100_000);
-        e.cut = Some((400_000, 501_000));
+        e.insert_cut((400_000, 501_000))?;
         e.change(Action::Mode(Mode::Fast), m.duration_us, 0);
         let p = e.plan(&m)?;
         assert_eq!(range_at(&p.intervals, 399_999), Some(p.intervals[0]));
@@ -903,7 +1073,7 @@ mod tests {
         assert!(range_at(&p.intervals, m.duration_us).is_none());
         for a in [Action::Start(800_000), Action::End(0)] {
             e.change(a, m.duration_us, 0);
-            let (a, b) = e.cut.ok_or(Error::Worker)?;
+            let &(a, b) = e.cuts.first().ok_or(Error::Worker)?;
             assert!(e.start < a && a < b && b < e.end);
         }
         assert!(matches!(

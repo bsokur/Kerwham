@@ -8,7 +8,7 @@ fn request(format: Format) -> Request {
         mode: Mode::Fast,
         start_us: 1,
         end_us: 4_000_001,
-        cut: Some((2_000_000, 2_500_000)),
+        cuts: vec![(2_000_000, 2_500_000)],
         gains: vec![100, 50, 0],
     }
 }
@@ -53,8 +53,8 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn create(job: &Job) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("Kerwham render & 音 {}", std::process::id()));
+    fn create(job: &Job, name: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("Kerwham {name} & 音 {}", std::process::id()));
         fs::create_dir(&dir)?;
         let fixture = Self(dir);
         // Five one-second picture markers. Game steps by 100 Hz per marker,
@@ -289,7 +289,7 @@ fn playback_mix_is_excluded_from_edits_and_packet_copies() -> Result<()> {
         mode: Mode::Fast,
         start_us: 0,
         end_us: 1_000_000,
-        cut: None,
+        cuts: vec![],
         gains: vec![100, 0, 100],
     };
     let copy = fixture.export(&media, &edit, "without-mic.mp4", &job)?;
@@ -392,7 +392,7 @@ fn five_originals_mix_and_copy_the_selected_application() -> Result<()> {
         mode: Mode::Fast,
         start_us: 0,
         end_us: 1_000_000,
-        cut: None,
+        cuts: vec![],
         gains: vec![0, 0, 0, 50, 100],
     };
     let copy = fixture.export(&media, &edit, "apps.mp4", &job)?;
@@ -439,7 +439,7 @@ fn five_originals_mix_and_copy_the_selected_application() -> Result<()> {
 #[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
 fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
     let job = Job::default();
-    let fixture = Fixture::create(&job)?;
+    let fixture = Fixture::create(&job, "render")?;
     let source = fixture.input();
     let before = fs::read(&source)?;
     let media = inspect::inspect(&source, &job)?;
@@ -459,7 +459,7 @@ fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
     edit.mode = Mode::Precise;
     edit.start_us = 1_150_000;
     edit.end_us = 3_850_000;
-    edit.cut = Some((1_850_000, 3_150_000));
+    edit.cuts = vec![(1_850_000, 3_150_000)];
     let exact = fixture.export(&media, &edit, "precise.mp4", &job)?;
     check_colors(&job, &exact, 6)?;
     assert_eq!(pcm(&job, &exact)?.len(), 57_600);
@@ -490,7 +490,7 @@ fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
         let mut sound = request(format);
         sound.start_us = 1_000_000;
         sound.end_us = 4_000_000;
-        sound.cut = Some((2_000_000, 3_000_000));
+        sound.cuts = vec![(2_000_000, 3_000_000)];
         let path = fixture.export(&media, &sound, name, &job)?;
         check_mix(&pcm(&job, &path)?);
         let opened = inspect::inspect(&path, &job)?;
@@ -500,7 +500,7 @@ fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
         format: Format::Wav,
         start_us: 0,
         end_us: 1_000_000,
-        cut: None,
+        cuts: vec![],
         gains: vec![0, 100, 0],
         ..request(Format::Wav)
     };
@@ -556,6 +556,110 @@ fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
 
 #[test]
 #[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn three_kept_regions_mix_in_source_order_in_every_format() -> Result<()> {
+    let job = Job::default();
+    let fixture = Fixture::create(&job, "joins")?;
+    let source = fixture.input();
+    let before = fs::read(&source)?;
+    let media = inspect::inspect(&source, &job)?;
+    for (format, mode, name) in [
+        (Format::Mp4, Mode::Fast, "copy.mp4"),
+        (Format::Mp4, Mode::Precise, "exact.mp4"),
+        (Format::Wav, Mode::Precise, "mix.wav"),
+        (Format::Mp3, Mode::Precise, "mix.mp3"),
+        (Format::M4a, Mode::Precise, "mix.m4a"),
+    ] {
+        let edit = Request {
+            format,
+            mode,
+            start_us: 0,
+            end_us: 4_500_000,
+            cuts: vec![(500_000, 2_000_000), (2_500_000, 4_000_000)],
+            gains: vec![100, 50, 0],
+        };
+        let path = fixture.export(&media, &edit, name, &job)?;
+        let samples = pcm(&job, &path)?;
+        assert_eq!(samples.len(), 72_000);
+        // Three half seconds of game markers. The microphone starts late,
+        // and neither discarded tone nor the muted track may leak across joins.
+        for (offset, expected) in [(9_600, 400), (33_600, 600), (57_600, 800)] {
+            for hz in [400, 500, 600, 700, 800, 1100, 1600] {
+                let level = tone(&samples, offset, hz);
+                let allowed = if hz == expected {
+                    0.22..0.28
+                } else if hz == 1100 && offset > 24_000 {
+                    0.052..0.07
+                } else {
+                    0.0..0.005
+                };
+                assert!(
+                    allowed.contains(&level),
+                    "{name} at {offset}, {hz} Hz, level {level}"
+                );
+            }
+        }
+    }
+    assert_eq!(fs::read(&source)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn maximum_cuts_keep_all_joins_at_a_fractional_frame_duration() -> Result<()> {
+    let job = Job::default();
+    let dir = std::env::temp_dir().join(format!("Kerwham many cuts {}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let fixture = Fixture(dir);
+    let source = fixture.input();
+    let mut command = args(&[
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=64x48:r=60:d=3.3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:r=48000:d=3.3",
+        "-c:v",
+        "libx264",
+        "-g",
+        "1",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ]);
+    command.push(source.clone().into());
+    job.run(Tool::Ffmpeg, &command, 0)?;
+    let media = inspect::inspect(&source, &job)?;
+    // Keep the first two frames of each six. Copying 33 × 1/30 s differs by
+    // 11 µs from adding the independently rounded source boundaries.
+    for (mode, file) in [(Mode::Fast, "fast.mp4"), (Mode::Precise, "precise.mp4")] {
+        let edit = Request {
+            mode,
+            format: Format::Mp4,
+            start_us: 0,
+            end_us: 3_233_333,
+            cuts: (0..MAX_CUTS as i64)
+                .map(|n| (n * 100_000 + 33_333, n * 100_000 + 100_000))
+                .collect(),
+            gains: vec![100],
+        };
+        let copy = fixture.export(&media, &edit, file, &job)?;
+        assert_eq!(inspect::inspect(&copy, &job)?.video.len(), 66);
+        assert_eq!(pcm(&job, &copy)?.len(), 52_800);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
 fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
     let job = Job::default();
     let dir = std::env::temp_dir().join(format!("Kerwham impulses {}", std::process::id()));
@@ -575,7 +679,8 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
         "lavfi",
         "-i",
         "aevalsrc='if(eq(n,4799)+eq(n,4800)+eq(n,9599)+eq(n,9600)+eq(n,17000)+\
-         eq(n,23999)+eq(n,24000)+eq(n,28799)+eq(n,28800),0.9,0)':s=48000:d=1",
+         eq(n,23999)+eq(n,24000)+eq(n,28799)+eq(n,28800)+eq(n,33599)+\
+         eq(n,33600)+eq(n,38399)+eq(n,38400),0.9,0)':s=48000:d=1",
         "-af",
         "pan=stereo|FL=c0|FR=c0",
         "-c:a",
@@ -591,8 +696,8 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
             format: Format::Wav,
             mode: Mode::Fast,
             start_us: 100_000,
-            end_us: 600_000,
-            cut: Some((200_000, 500_000)),
+            end_us: 800_000,
+            cuts: vec![(200_000, 500_000), (600_000, 700_000)],
             gains: vec![200],
         },
     )?;
@@ -603,10 +708,10 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
         &output,
         &["-map", "0:a:0", "-af", "pan=mono|c0=c0", "-f", "f32le"],
     )?;
-    assert_eq!(samples.len(), 9_600 * 4);
+    assert_eq!(samples.len(), 14_400 * 4);
     for (index, word) in samples.as_chunks::<4>().0.iter().enumerate() {
         let level = f32::from_le_bytes(*word);
-        if matches!(index, 0 | 4799 | 4800 | 9599) {
+        if matches!(index, 0 | 4799 | 4800 | 9599 | 9600 | 14399) {
             assert!((level - 0.95).abs() < 1.0 / 32768.0);
         } else {
             assert_eq!(level, 0.0, "unexpected impulse at {index}");
@@ -626,7 +731,7 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
         .iter()
         .filter(|word| i16::from_le_bytes(**word) == i16::MAX)
         .count();
-    assert_eq!(peaks, 4);
+    assert_eq!(peaks, 6);
     assert_eq!(before, fs::read(source)?);
     Ok(())
 }

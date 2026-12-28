@@ -287,23 +287,7 @@ fn tools(p: &Paint, l: &Layout, v: &View) {
     p.fill(area(0, l.ruler - 1, l.w, 1), RULE);
     let mid = (l.tools + l.ruler) / 2;
     let bounds = |a| l.bounds(a, v);
-    let second = if v.edit.cut.is_some() {
-        Restore
-    } else {
-        SelectRange
-    };
-    for (a, label, icon) in [
-        (Trim, "Trim", "\u{e78a}"),
-        (
-            second,
-            if second == Restore {
-                "Restore"
-            } else {
-                "Select range"
-            },
-            "\u{e7a7}",
-        ),
-    ] {
+    for (a, label) in [(Trim, "Trim"), (SelectRange, "Select range")] {
         let r = bounds(a);
         let color = if a == Trim && !v.selecting {
             p.rounded(r, STRIP, 10);
@@ -323,7 +307,7 @@ fn tools(p: &Paint, l: &Layout, v: &View) {
                 }
             }
         } else {
-            p.icon(area(r.x + 4, r.y, 24, r.h), icon, color);
+            p.icon(area(r.x + 4, r.y, 24, r.h), "\u{e78a}", color);
         }
         p.label(
             area(r.x + 31, r.y, r.w - 31, r.h),
@@ -346,9 +330,15 @@ fn tools(p: &Paint, l: &Layout, v: &View) {
                 INK,
                 DT_LEFT,
             );
+            let overlap: i64 = v
+                .edit
+                .cuts
+                .iter()
+                .map(|&(x, y)| (b.min(y) - a.max(x)).max(0))
+                .sum();
             p.label(
                 area(r.x + r.w + 9, r.y, 96, r.h),
-                &duration(b - a),
+                &duration(b - a - overlap),
                 Strong,
                 CORAL,
                 DT_LEFT,
@@ -366,9 +356,26 @@ fn tools(p: &Paint, l: &Layout, v: &View) {
         for (action, label) in [(In, "Set in"), (Out, "Set out"), (Reset, "Reset")] {
             p.label(bounds(action), label, Label, TEXT, DT_CENTER);
         }
+        if !v.edit.cuts.is_empty() {
+            p.fill(area(409, mid - 10, 1, 20), RULE);
+            p.icon(bounds(PrevCut), "\u{e76b}", MUTED);
+            p.icon(bounds(NextCut), "\u{e76c}", MUTED);
+            let enabled = v.edit.restore_index(v.cursor).is_some();
+            let r = bounds(Restore);
+            if enabled {
+                p.rounded(r, rgb(0x432b2a), 10);
+            }
+            p.label(
+                r,
+                "Restore",
+                Strong,
+                if enabled { CORAL } else { DIM },
+                DT_CENTER,
+            );
+        }
     }
     p.label(
-        area(l.w - 397, mid - 15, 142, 30),
+        area(l.w - 354, mid - 15, 99, 30),
         &format!("{}  kept", duration(v.selected)),
         Strong,
         TEXT,
@@ -492,8 +499,23 @@ fn export(p: &Paint, l: &Layout, v: &View) {
         _ => format!("{tracks} sources mixed to one stereo track"),
     };
     p.label(line(178, 26), &note, Label, MUTED, DT_LEFT);
+    if v.export_ranges.len() > 1
+        && let Some(part) = v.export_ranges.get(v.part)
+    {
+        p.rounded(line(207, 31), INK, 9);
+        p.icon(l.bounds(Action::PrevPart, v), "\u{e76b}", TEXT);
+        p.icon(l.bounds(Action::NextPart, v), "\u{e76c}", TEXT);
+        let label = format!(
+            "Part {} / {}      {:.3}–{:.3} s",
+            v.part + 1,
+            v.export_ranges.len(),
+            part.start_us as f64 / 1e6,
+            part.end_us as f64 / 1e6
+        );
+        p.label(line(207, 31).inset(38, 0), &label, Strong, MINT, DT_CENTER);
+    }
     p.label(
-        line(205, 25),
+        line(r.h - 105, 25),
         "Saves a new file beside the original.",
         Label,
         MUTED,

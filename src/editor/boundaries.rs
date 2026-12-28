@@ -134,16 +134,26 @@ fn muted_vfr_cuts_preserve_every_retained_picture_and_timestamp() -> Result<()> 
     assert_eq!((media.video.len(), media.audio.len()), (36, 1));
     check_markers(&input, &job, &(0..36).collect::<Vec<_>>())?;
 
-    for (mode, name, left, right, start, resume, duration) in [
-        (Mode::Fast, "fast.mp4", 6, 18, 700_000, 2_100_000, 2_450_000),
+    for (mode, name, ids, times) in [
+        (
+            Mode::Fast,
+            "fast.mp4",
+            (6..12).chain(18..22).chain(30..33),
+            [
+                (700_000, 1_400_000),
+                (2_100_000, 2_550_000),
+                (3_500_000, 3_850_000),
+            ],
+        ),
         (
             Mode::Precise,
             "precise.mp4",
-            2,
-            17,
-            200_000,
-            1_950_000,
-            3_100_000,
+            (2..12).chain(17..22).chain(25..33),
+            [
+                (200_000, 1_400_000),
+                (1_950_000, 2_550_000),
+                (2_900_000, 3_850_000),
+            ],
         ),
     ] {
         let plan = resolve(
@@ -153,16 +163,17 @@ fn muted_vfr_cuts_preserve_every_retained_picture_and_timestamp() -> Result<()> 
                 mode,
                 start_us: 125_000,
                 end_us: 3_890_000,
-                cut: Some((1_490_000, 1_890_000)),
+                cuts: vec![(1_490_000, 1_890_000), (2_600_000, 2_860_000)],
                 gains: vec![0],
             },
         )?;
-        let times: Vec<_> = plan
+        let actual: Vec<_> = plan
             .intervals
             .iter()
             .map(|i| (i.start_us, i.end_us))
             .collect();
-        assert_eq!(times, [(start, 1_400_000), (resume, 3_850_000)]);
+        assert_eq!(actual, times);
+        let duration = times.iter().map(|(a, b)| b - a).sum::<i64>();
         let output = files.0.join(name);
         render::render(&input, &media, &plan, true, &output, &job)?;
         render::verify(&output, &plan, &job)?;
@@ -172,7 +183,7 @@ fn muted_vfr_cuts_preserve_every_retained_picture_and_timestamp() -> Result<()> 
 
         // These IDs follow directly from the generator, independent of the
         // resolver and its interpretation of the packet table.
-        let ids: Vec<u8> = (left..12).chain(right..33).collect();
+        let ids: Vec<u8> = ids.collect();
         check_markers(&output, &job, &ids)?;
         assert_eq!(copy.video.len(), ids.len());
         let mut pts = 0;

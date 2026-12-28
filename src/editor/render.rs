@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use kerwham::edit::{Format, Interval, Media, Mode, Plan};
+use kerwham::edit::{Format, Interval, MAX_CUTS, Media, Mode, Plan};
 
 use crate::{Error, Job, Result, Tool, inspect};
 
@@ -74,28 +74,30 @@ fn precise_video(
     filters: &mut Vec<String>,
     options: &mut Vec<OsString>,
 ) -> Result<()> {
-    let (start, end, middle) = match plan.intervals.as_slice() {
-        [only] => (only.first, only.last, None),
-        [left, right] => (
-            left.first,
-            right.last,
-            Some((
-                left.last - left.first,
-                right.first - left.first,
-                right.start_us - left.end_us,
-            )),
-        ),
-        _ => return Err(Error::Invalid(BAD_PLAN)),
-    };
-    // Decode from the beginning, count frames before selection and count retained
-    // frames afterwards. Keep variable frame times, closing only the removed gap.
-    let trim = format!("[0:v:0]trim=start_frame={start}:end_frame={end}");
-    filters.push(match middle {
-        Some((out, back, gap)) => format!(
-            "{trim},select='lt(n,{out})+gte(n,{back})',settb=1/1000000,setpts='PTS-STARTPTS-gte(N,{out})*{gap}'[video]"
-        ),
-        None => format!("{trim},settb=1/1000000,setpts=PTS-STARTPTS[video]"),
-    });
+    let ranges = &plan.intervals;
+    let start = ranges.first().ok_or(Error::Invalid(BAD_PLAN))?.first;
+    let end = ranges.last().ok_or(Error::Invalid(BAD_PLAN))?.last;
+    // One video decode. select counts input pictures after trim (n), while
+    // setpts counts survivors (N). Subtract each gap only after its join,
+    // preserving the original variable frame durations within every range.
+    let mut video = format!("[0:v:0]trim=start_frame={start}:end_frame={end}");
+    if ranges.len() > 1 {
+        let keep = ranges
+            .iter()
+            .map(|r| format!("between(n,{},{})", r.first - start, r.last - start - 1))
+            .collect::<Vec<_>>()
+            .join("+");
+        video.push_str(&format!(",select='{keep}'"));
+    }
+    video.push_str(",settb=1/1000000,setpts='PTS-STARTPTS");
+    let mut retained = 0;
+    for pair in ranges.windows(2) {
+        retained += pair[0].last - pair[0].first;
+        let gap = pair[1].start_us - pair[0].end_us;
+        video.push_str(&format!("-gte(N,{retained})*{gap}"));
+    }
+    video.push_str("'[video]");
+    filters.push(video);
     // There is no next PTS to infer the last frame's duration from. The source
     // sample table, not the encoder's nominal rate, determines the retained end.
     let last = media
@@ -182,15 +184,21 @@ fn mixed_audio(
     );
     // Gain and the unnormalized floating-point sum are linear. Limit *after*
     // trimming so an excluded transient cannot duck the retained audio.
-    let joined = match plan.intervals.as_slice() {
-        [only] => format!("{sum},{}", audio_trim(only)),
-        [left, right] => {
-            filters.push(format!("{sum},asplit[x][y]"));
-            filters.push(format!("[x]{}[before]", audio_trim(left)));
-            filters.push(format!("[y]{}[after]", audio_trim(right)));
-            "[before][after]concat=n=2:v=0:a=1,asetpts=N/SR/TB".to_owned()
+    let joined = if let [only] = plan.intervals.as_slice() {
+        format!("{sum},{}", audio_trim(only))
+    } else {
+        let count = plan.intervals.len();
+        let mut split = format!("{sum},asplit={count}");
+        let mut join = String::new();
+        for i in 0..count {
+            split.push_str(&format!("[part{i}]"));
+            join.push_str(&format!("[kept{i}]"));
         }
-        _ => return Err(Error::Invalid(BAD_PLAN)),
+        filters.push(split);
+        for (i, range) in plan.intervals.iter().enumerate() {
+            filters.push(format!("[part{i}]{}[kept{i}]", audio_trim(range)));
+        }
+        format!("{join}concat=n={count}:v=0:a=1,asetpts=N/SR/TB")
     };
     let limiter = if protect {
         ",alimiter=limit=0.95:level=0:latency=1"
@@ -259,6 +267,21 @@ pub fn render(
     output: &Path,
     job: &Job,
 ) -> Result<()> {
+    // Bound filter size and audio fan-out before constructing the child command.
+    if !(1..=MAX_CUTS + 1).contains(&plan.intervals.len())
+        || plan.intervals.iter().any(|r| {
+            r.start_us < 0
+                || r.start_us >= r.end_us
+                || r.end_us > media.duration_us
+                || (plan.format == Format::Mp4 && (r.first >= r.last || r.last > media.video.len()))
+        })
+        || plan
+            .intervals
+            .windows(2)
+            .any(|pair| pair[0].end_us > pair[1].start_us || pair[0].last > pair[1].first)
+    {
+        return Err(Error::Invalid(BAD_PLAN));
+    }
     let mut command = args(&[
         "-hide_banner",
         "-loglevel",
@@ -323,6 +346,15 @@ fn field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
         .ok_or(Error::Invalid(BAD_OUTPUT))
 }
 
+// Fast copies retain the source time base. The difference between two
+// separately rounded endpoints can accumulate 1 µs per retained range.
+fn tolerance_us(mode: Mode, ranges: usize) -> i64 {
+    match mode {
+        Mode::Fast => ranges.max(4) as i64,
+        Mode::Precise => 4,
+    }
+}
+
 fn check_streams(list: &[u8], plan: &Plan) -> Result<()> {
     let fail = || Error::Invalid(BAD_OUTPUT);
     let mut streams = std::str::from_utf8(list).map_err(|_| fail())?.lines();
@@ -334,12 +366,12 @@ fn check_streams(list: &[u8], plan: &Plan) -> Result<()> {
         let seconds = field(video, "duration")?
             .parse::<f64>()
             .map_err(|_| fail())?;
-        // Each of the four possible endpoints was rounded to microseconds.
+        let tolerance = tolerance_us(plan.mode, plan.intervals.len()) as f64;
         if field(video, "codec_name")? != "h264"
             || field(video, "start_pts")? != "0"
             || frames != frame_count(plan)
             || !seconds.is_finite()
-            || (seconds * 1_000_000.0 - duration_us(plan) as f64).abs() > 4.0
+            || ((seconds * 1_000_000.0).round() - duration_us(plan) as f64).abs() > tolerance
         {
             return Err(fail());
         }
@@ -389,16 +421,24 @@ fn check_pictures(output: &Path, plan: &Plan, job: &Job) -> Result<()> {
         return Err(Error::Invalid(BAD_OUTPUT));
     }
     let mut index = 0;
-    let mut start_us = 0;
-    for range in &plan.intervals {
+    let mut end_us = 0;
+    for (i, range) in plan.intervals.iter().enumerate() {
         let frame = copy.video.get(index).ok_or(Error::Invalid(BAD_OUTPUT))?;
-        if (frame.start_us - start_us).abs() > 4
-            || ((index == 0 || plan.mode == Mode::Fast) && !frame.independent)
+        index += range.last - range.first;
+        end_us += range.end_us - range.start_us;
+        let last = copy
+            .video
+            .get(index.checked_sub(1).ok_or(Error::Invalid(BAD_OUTPUT))?)
+            .ok_or(Error::Invalid(BAD_OUTPUT))?;
+        // inspect already verified continuity. Check both the local duration
+        // and the running endpoint, so rounding never masks a bad join.
+        if (i == 0 && frame.start_us != 0)
+            || (last.end_us - end_us).abs() > tolerance_us(plan.mode, i + 1)
+            || ((last.end_us - frame.start_us) - (range.end_us - range.start_us)).abs() > 4
+            || ((i == 0 || plan.mode == Mode::Fast) && !frame.independent)
         {
             return Err(Error::Invalid(BAD_OUTPUT));
         }
-        index += range.last - range.first;
-        start_us += range.end_us - range.start_us;
     }
     Ok(())
 }
