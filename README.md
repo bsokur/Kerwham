@@ -182,7 +182,7 @@ While capture is off, open **Settings → Audio mixer**. Each row controls one s
 2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game and Microphone start included. Discord and the two app slots start excluded.
 3. Enter a whole number from **0 to 200** in each **Volume %** field, then click **Save settings**. Try **Game 70%** and **Microphone 130%** to bring your voice forward. Changes apply to new recordings.
 
-At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source.
+At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source. See the [measured mixer levels and clipping checks](evidence/M4.md#audio-mixer).
 
 The recording switches on **Recording** and **Audio mixer** stay in sync. Changing a mix preference never enables capture. **F9** and the editor use the original levels. If your player selects another stream, choose the first audio track, **Playback Mix**, when present.
 
