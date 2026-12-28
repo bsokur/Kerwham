@@ -509,6 +509,7 @@ impl Input {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Packet {
     /// PTS equals DTS in signed 100 ns units. The encoder returns relative
     /// timestamps. Live replay adds the session origin before delivery.
@@ -744,6 +745,17 @@ impl Encoder {
 
     /// Read at most one complete access unit without blocking for an event.
     pub(crate) fn poll(&mut self) -> Result<Option<Packet>> {
+        let mut packet = Packet::default();
+        let ready = self.poll_into(&mut packet)?.is_some();
+        Ok(ready.then_some(packet))
+    }
+
+    /// Replay consumes each packet synchronously. Lend it the same bounded
+    /// compressed buffer on every output, with no borrow of the MFT sample.
+    pub(crate) fn poll_into<'a>(
+        &mut self,
+        packet: &'a mut Packet,
+    ) -> Result<Option<&'a mut Packet>> {
         if self.drained() {
             return Ok(None);
         }
@@ -788,12 +800,13 @@ impl Encoder {
                     (pts, dts)
                 };
                 validate_time(expected, pts, dts)?;
-                let mut bytes = read_bytes(&sample)?;
+                read_bytes(&sample, &mut packet.bytes)?;
                 if self.first {
-                    ensure_header(&mut bytes, &self.active.mft)?;
+                    ensure_header(&mut packet.bytes, &self.active.mft)?;
                     self.first = false;
                 }
-                return Ok(Some(Packet { pts, bytes }));
+                packet.pts = pts;
+                return Ok(Some(packet));
             } else if kind == METransformDrainComplete.0 as u32 {
                 if self.state != State::Draining || !self.pending.is_empty() {
                     return Err(Error::Invalid("Unexpected drain or missing output"));
@@ -939,7 +952,7 @@ fn get_output(mft: &IMFTransform, info: MFT_OUTPUT_STREAM_INFO) -> Result<IMFSam
     sample.ok_or(Error::Invalid("Missing output sample"))
 }
 
-fn read_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+fn read_bytes(sample: &IMFSample, bytes: &mut Vec<u8>) -> Result<()> {
     // SAFETY: The owned output sample stays live. Only the compressed buffer
     // is locked. Reserve before Lock, read exactly the initialized prefix with
     // validated non-null pointer and length, release the borrow before Unlock.
@@ -948,7 +961,8 @@ fn read_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
         if !(1..=MAX_AU).contains(&len) {
             return Err(Error::Invalid("Invalid access unit size"));
         }
-        let mut bytes = Vec::with_capacity(len as usize);
+        bytes.clear();
+        bytes.reserve_exact(len as usize);
         let buffer = sample
             .ConvertToContiguousBuffer()
             .map_err(native("Output buffer"))?;
@@ -968,7 +982,7 @@ fn read_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
         if !valid {
             return Err(Error::Invalid("Invalid compressed buffer"));
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 

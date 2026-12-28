@@ -414,6 +414,8 @@ mod tests {
         let result = (|| {
             let mut avc = Avc::default();
             let mut scratch = Vec::new();
+            let mut compressed = crate::encoder::Packet::default();
+            let mut reused = 0;
             let (mut sent, mut received) = (0, 0);
             let start = Instant::now();
             // Include an on-demand refresh before the first periodic one.
@@ -426,7 +428,15 @@ mod tests {
                 if start.elapsed() > Duration::from_secs(15) {
                     return Err(Error::Clock);
                 }
-                while let Some(packet) = encoder.poll()? {
+                loop {
+                    let capacity = compressed.bytes.capacity();
+                    let Some(packet) = encoder.poll_into(&mut compressed)? else {
+                        break;
+                    };
+                    if packet.bytes.len() <= capacity {
+                        assert_eq!(packet.bytes.capacity(), capacity);
+                        reused += 1;
+                    }
                     assert_eq!(packet.pts, pts(received));
                     assert!(avc.convert(&packet.bytes, &mut scratch)?);
                     received += 1;
@@ -444,6 +454,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(received, 182);
+            assert!(reused > 0);
             assert!((1..=3).contains(&encoder.peak()));
             Ok(())
         })();

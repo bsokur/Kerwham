@@ -221,7 +221,7 @@ fn frozen_media_saves_without_live_producers() -> Result<(), Error> {
     session.begin_generation([1920, 1080])?;
     let mut video = Video::default();
     // Interrupt a disposable fixture. Only finalized durations are eligible.
-    let stop = crate::hardware::synthetic(Some(90), |packet| video.push(&mut session, packet));
+    let stop = crate::hardware::synthetic(Some(90), |packet| video.push(&mut session, &packet));
     assert!(matches!(stop, Err(Error::Cancelled)));
     drop(video);
     let audio = crate::aac::encode(76, |_, block| block.fill(0))?;

@@ -311,7 +311,7 @@ fn admit(
     }
 }
 impl Video {
-    fn push(&mut self, session: &mut Session<'_>, packet: Packet) -> Result<(), Error> {
+    fn push(&mut self, session: &mut Session<'_>, packet: &Packet) -> Result<(), Error> {
         if let Some(last) = self.pending {
             admit(
                 session,

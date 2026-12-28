@@ -191,7 +191,7 @@ pub(crate) struct Stats {
 pub(crate) fn run(
     source: &Source,
     quality: Profile,
-    step: impl FnMut(Option<Packet>, Stats) -> Result<bool, Error>,
+    step: impl FnMut(Option<&Packet>, Stats) -> Result<bool, Error>,
     heartbeat: &Cell<Option<i64>>,
     still: &Cell<bool>,
 ) -> Result<(), Error> {
@@ -207,6 +207,7 @@ pub(crate) fn run(
         // Own the input closure inside the pump. Every return path stops
         // WASAPI before WGC retirement or waiting for the encoder to close.
         let mut step = step;
+        let mut compressed = Packet::default();
         let mut clock = Cadence::new(crate::qpc()?, quality.fps());
         let mut sent: Option<Instant> = None;
         let mut deferred = None;
@@ -249,7 +250,7 @@ pub(crate) fn run(
             if !step(None, stats)? {
                 return Ok(());
             }
-            if let Some(mut packet) = encoder.poll()? {
+            if let Some(packet) = encoder.poll_into(&mut compressed)? {
                 capture::check(gate)?;
                 packet.pts = clock.absolute(packet.pts)?;
                 if !step(Some(packet), stats)? {
