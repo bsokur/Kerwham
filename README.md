@@ -188,7 +188,7 @@ Kerwham checks for active playback sessions about every 350 ms. It can miss shor
 
 Kerwham skips system sounds, shared Windows hosts, overlapping process trees and ambiguous sources. A process loopback includes that app's children. A second independent app with the same executable name cannot get another slot. Clips contain the executable names. Kerwham never fills missing tracks from a combined system recording.
 
-Choose **Save settings** and confirm to use Automatic tracks on future launches, including automatic game recordings. Otherwise it lasts for this launch. Returning to **Individual apps** restores your prior choices. Switching away from a remembered automatic or system mode revokes that mode immediately.
+Choose **Save settings** and confirm to use Automatic tracks on future launches, including automatic game recordings. Otherwise it lasts for this launch. Returning to **Individual apps** restores your prior choices. Switching away from a remembered automatic or system mode revokes that mode immediately. See the [live Chrome test and track measurements](evidence/M3.md#automatic-tracks).
 
 #### All system audio
 
