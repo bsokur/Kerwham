@@ -301,6 +301,48 @@ fn thirty_desktop_saves_and_full_decodes() -> Result<(), Error> {
 }
 
 #[test]
+#[ignore = "generated WGC window and silent game audio, no global keys"]
+fn desktop_game_audio_survives_a_video_thread_stall() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let child = Window::silent_motion()?;
+    let source = child.source()?;
+    let options = Options::parse(std::iter::empty())?;
+    // Manual and approved games use this bridge, without detection or app tracks.
+    let bridge = desktop::Bridge::default();
+    let mut session =
+        Session::with_controls(&options, env::temp_dir(), Controls::notifications_only()?)?;
+    session.desktop = Some(&bridge);
+    let mut before = None;
+    let mut resumed = false;
+    let run = session.record(&source, None, |s| {
+        if s.start.elapsed() > Duration::from_secs(10) {
+            return Err(Error::Clock);
+        }
+        if let Ok(audio) = s.replay.coverage(Save::Audio(Source::Game)) {
+            if let Some(end) = before {
+                if audio.end().0 >= end + SECOND / 10 && s.replay.coverage(Save::Video).is_ok() {
+                    assert_eq!(s.drops, 0);
+                    assert_eq!(s.key, KEY);
+                    resumed = true;
+                    return Err(Error::Cancelled);
+                }
+            } else {
+                before = Some(audio.end().0);
+                // Block only the video coordinator, just after it drains audio.
+                // Use real WASAPI packets and keep the normal 40 ms drift guard.
+                thread::sleep(Duration::from_millis(75));
+            }
+        }
+        Ok(())
+    });
+    session.close()?;
+    run?;
+    assert!(resumed);
+    assert_eq!(session.replay.usage(), kerwham::Usage::default());
+    Ok(())
+}
+
+#[test]
 #[ignore = "generated WGC window, injects the sustained pressure signal after warm-up"]
 fn overload_restarts_only_with_consent_and_preserves_the_source() -> Result<(), Error> {
     let _mta = crate::initialize()?;

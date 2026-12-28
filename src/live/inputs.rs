@@ -1,8 +1,7 @@
-//! A detected game may have no render stream when its window first appears.
-//! On the test GPU, polling the video transform then held the coordinator
-//! longer than Windows retained the process audio. Give these inputs a
-//! dedicated MTA. Only encoded units and bounded track metadata cross
-//! back to the replay owner, in the same FIFO.
+//! A video transform can block the coordinator longer than Windows retains
+//! process audio, regardless of how the window was selected. Desktop inputs
+//! own their WASAPI clients and encoders on a dedicated MTA. Only encoded
+//! units and bounded track metadata cross back to the replay owner.
 mod automatic;
 use super::*;
 use std::sync::{
@@ -277,7 +276,6 @@ impl Inputs {
                 .transpose()?,
         };
         if let Some(ui) = session.desktop
-            && (ui.detected || opts.system.is_some() || opts.automatic)
             && !devices.is_empty()
         {
             return Worker::open(devices, plan, Arc::clone(&ui.stop))

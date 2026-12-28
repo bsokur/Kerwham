@@ -217,6 +217,21 @@ mod sync;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_missing_game_packets_still_stop_the_clock() -> Result<(), Error> {
+        let mut clock = Clock::default();
+        clock.align(SECOND, 480)?;
+        // Two 10 ms packets with starts 60 ms apart leave a real 50 ms hole.
+        // A busy video coordinator must never be fixed by accepting this gap.
+        assert!(matches!(
+            clock.align(SECOND + 600_000, 480),
+            Err(Error::ReplayTiming(Fault::AudioDrift(500_000)))
+        ));
+        assert_eq!((clock.previous, clock.frames), (Some(SECOND), 480));
+        Ok(())
+    }
+
     #[test]
     fn gradual_drift_is_bounded_and_clock_jumps_stop_intake() -> Result<(), Error> {
         for drift in [-20, 20] {
