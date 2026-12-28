@@ -203,17 +203,15 @@ fn automatic_chrome_joins_and_leaves_live_replay() -> Result<(), Error> {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    recorder.stop();
-    let status = recorder.status();
-    recorder.join()?;
+    let published = recorder.stop_and_count()?;
     drop(browser);
     println!(
         "Chrome joined {}, saved {} files, elapsed {:.2}s",
         joined.is_some(),
-        status.published,
+        published,
         started.elapsed().as_secs_f64()
     );
-    assert_eq!(status.published, 2);
+    assert_eq!(published, 2);
     let mut saved = [false; 2];
     for entry in fs::read_dir(&root)? {
         let path = entry?.path();

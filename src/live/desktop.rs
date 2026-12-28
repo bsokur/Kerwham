@@ -349,6 +349,16 @@ impl Recorder {
     pub(crate) fn stop(&self) {
         self.ui.stop.store(true, Ordering::Release);
     }
+
+    #[cfg(test)]
+    fn stop_and_count(self) -> Result<u64, Error> {
+        // Stop ends capture. A sealed writer may still publish while
+        // the coordinator shuts down, so count receipts only after join.
+        let bridge = Arc::clone(&self.ui);
+        self.stop();
+        self.join()?;
+        Ok(bridge.status().published)
+    }
     pub(crate) fn sample(&self, requested: bool) {
         self.ui.sample.store(requested, Ordering::Release);
     }
@@ -706,8 +716,7 @@ mod tests {
         assert!(next.status().notice.is_empty());
     }
 
-    #[test]
-    fn selection_cancel_joins_without_opening_a_picker_or_source() -> Result<(), Error> {
+    fn pending_stop(publish: bool) -> Recorder {
         let ui = Arc::new(Bridge::default());
         let observer = Arc::clone(&ui);
         let worker = thread::spawn(move || {
@@ -718,13 +727,29 @@ mod tests {
                 }
                 thread::yield_now();
             }
+            if publish {
+                observer.published();
+            }
             observer.finish();
             Ok(())
         });
-        let recorder = Recorder {
+        Recorder {
             ui,
             worker: Some(worker),
-        };
+        }
+    }
+
+    #[test]
+    fn count_includes_a_receipt_delivered_during_shutdown() -> Result<(), Error> {
+        let recorder = pending_stop(true);
+        assert_eq!(recorder.status().published, 0);
+        assert_eq!(recorder.stop_and_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_cancel_joins_without_opening_a_picker_or_source() -> Result<(), Error> {
+        let recorder = pending_stop(false);
         recorder.stop();
         assert!(!recorder.save(false, false, 60));
         recorder.join()

@@ -106,9 +106,7 @@ fn system_output_live_saves() -> Result<(), Error> {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    recorder.stop();
-    let status = recorder.status();
-    recorder.join()?;
+    let published = recorder.stop_and_count()?;
     // Confirm the independent renderer remained alive throughout both saves.
     drop(tone.source()?);
     drop(tone);
@@ -116,7 +114,7 @@ fn system_output_live_saves() -> Result<(), Error> {
         "System test elapsed through teardown {:.3} s",
         started.elapsed().as_secs_f64()
     );
-    assert_eq!(status.published, 2);
+    assert_eq!(published, 2);
     let mut saved = [false; 2];
     for file in fs::read_dir(&root)? {
         let path = file?.path();
