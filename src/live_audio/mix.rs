@@ -181,21 +181,23 @@ impl Alignment {
         // Only one input gained one block. At most one block can be ready.
         // Five full-scale inputs at 200% sum to at most 32,768,000 in
         // magnitude. Stay wide through averaging and limiting.
-        let count = self
-            .inputs
-            .iter()
-            .filter(|i| !self.reserved[i.source as usize])
-            .count()
-            .max(1) as i32;
         let mut frames = [[0i32; 2]; FRAMES];
-        for pair in &mut frames {
-            let mut sum = [0i32; 2];
-            for input in &mut self.inputs {
-                let frame = input.frames.pop_front().ok_or(Error::MixSkew)?;
-                sum[0] += i32::from(frame[0]) * input.level;
-                sum[1] += i32::from(frame[1]) * input.level;
+        let mut count = 0;
+        for input in &mut self.inputs {
+            if !self.reserved[input.source as usize] {
+                count += 1;
+                // Accumulate each contiguous part before advancing the ring
+                // once. Reserved lanes still keep time but carry only zeros.
+                let (head, tail) = input.frames.as_slices();
+                let n = head.len().min(FRAMES);
+                accumulate(&mut frames[..n], &head[..n], input.level);
+                accumulate(&mut frames[n..], &tail[..FRAMES - n], input.level);
             }
-            *pair = sum.map(|value| value / (count * 100));
+            input.frames.drain(..FRAMES);
+        }
+        let divisor = count.max(1) * 100;
+        for pair in &mut frames {
+            *pair = pair.map(|value| value / divisor);
         }
         if let Some(limiter) = &mut self.limiter {
             limiter.apply(&frames, output);
@@ -206,6 +208,13 @@ impl Alignment {
             }
         }
         Ok(self.origin)
+    }
+}
+
+fn accumulate(sums: &mut [[i32; 2]], frames: &[[i16; 2]], level: i32) {
+    for (sum, frame) in sums.iter_mut().zip(frames) {
+        sum[0] += i32::from(frame[0]) * level;
+        sum[1] += i32::from(frame[1]) * level;
     }
 }
 
@@ -252,6 +261,34 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_stereo_blocks_match_per_sample_mixing() -> Result<(), Error> {
+        let mut mix = Alignment::new([Some(55), Some(95), None, None, None])?;
+        let mut out = [0; 2048];
+        // A 1 ms offset forces the first input to wrap mid-block.
+        let mut a = [0; 2048];
+        let b = [733; 2048];
+        let value = |i: usize| ((i * 17) % 65536) as i16;
+        for block in 0..32 {
+            for (i, sample) in a.iter_mut().enumerate() {
+                *sample = value(block * 2048 + i);
+            }
+            let ready = mix.push(Source::Game, SECOND, &a, &mut out)?;
+            if block != 0 {
+                assert_eq!(ready, Some(SECOND + SECOND / 1000));
+                for (i, &actual) in out.iter().enumerate() {
+                    let sample = value((block - 1) * 2048 + 96 + i);
+                    assert_eq!(i32::from(actual), (i32::from(sample) * 55 + 733 * 95) / 200);
+                }
+            }
+            assert_eq!(
+                mix.push(Source::Microphone, SECOND + SECOND / 1000, &b, &mut out)?,
+                None
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn reserved_silent_lanes_do_not_attenuate_game_audio() -> Result<(), Error> {
