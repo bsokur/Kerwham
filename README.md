@@ -2,26 +2,63 @@
 
 <p align="center">
   <strong>Keep the chaos.</strong><br>
-  Local gameplay recording for Windows, built in Rust.
+  Instant replay and multitrack clip editing for Windows, built in Rust.
 </p>
 
 <p align="center">
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#status">Status</a> ·
   <a href="#portable-beta">Portable beta</a> ·
   <a href="#build">Build</a> ·
   <a href="#desktop-controls">Desktop</a> ·
   <a href="#gallery-and-clip-editor">Editor</a> ·
   <a href="#live-replay">Console</a> ·
-  <a href="#verification">Verify</a> ·
-  <a href="evidence/M0.md">Video report</a> ·
-  <a href="evidence/M0b.md">Audio report</a> ·
-  <a href="evidence/M1.md">Replay core</a> ·
-  <a href="evidence/M2.md">M2 report</a> ·
-  <a href="evidence/M3.md">M3 report</a> ·
-  <a href="evidence/M4.md">M4 report</a>
+  <a href="#verification">Verification</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. **F8** saves a video clip with a playback mix and the original audio tracks for editing. **F9** saves just that mix as one stereo M4A. Both shortcuts use the same [mix and replay length](#shared-playback-mix). Choose [which apps and devices to record](#choose-an-audio-mode). Everything stays on your PC.
+Kerwham keeps a rolling replay of one game in memory. Press **F8** to save a video with a playback mix and separate audio tracks for editing. Press **F9** to save just the mix as a stereo M4A. Both shortcuts use the same [replay length and mix](#shared-playback-mix). You choose [which apps and devices to record](#choose-an-audio-mode). Clips stay on your PC.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/editor.png">
+    <img src="docs/images/editing.gif" width="840" alt="Kerwham editor trimming the start of Sunset Ridge, balancing three audio tracks, removing a section and scrubbing past the cut">
+  </picture>
+</p>
+
+<p align="center">
+  <em>Trim a clip, balance game and voice levels, and cut a section across all tracks.</em><br>
+  <a href="docs/images/editor.png">Full-size editor screenshot</a> ·
+  <a href="#gallery-and-clip-editor">Editing controls</a>
+</p>
+
+## Screenshots
+
+<p align="center">
+  <a href="docs/images/settings.png"><img src="docs/images/settings.png" width="49%" alt="Settings showing a 120-second replay buffer, F8 and F9 shortcuts, and optional microphone and automatic app tracks"></a>
+  <a href="docs/images/gallery.png"><img src="docs/images/gallery.png" width="49%" alt="Gallery with video thumbnails, a saved audio clip, search, filters and Edit buttons"></a>
+</p>
+
+Choose the replay length and audio sources in [Settings](#desktop-controls). Find a save in the [Gallery](#gallery-and-clip-editor) and select **Edit** to open it. The walkthrough and screenshots use generated clips and example settings.
+
+## Benchmarks
+
+Kerwham recorded a moving test pattern on Windows 11 with a **Ryzen 9 5900HX** and **Radeon RX 6800M**. Each profile ran once using hardware H.264 and silent game audio. CPU and memory are averages for the recorder process over one minute with the replay buffer full.
+
+| Metric | 1080p60 | 720p60 |
+| :--- | ---: | ---: |
+| Video bitrate | 20 Mb/s | 15 Mb/s |
+| Replay length | 60 s | 30 s |
+| CPU | 0.69% | 0.78% |
+| Resident RAM | 236.3 MiB | 137.0 MiB |
+| Dedicated GPU memory | 100.0 MiB | 89.4 MiB |
+| F8 save time | 12.29 s | 3.85 s |
+
+Both runs submitted 59.94 frames per second to the encoder with zero capacity skips. FFmpeg decoded both clips without errors. **F8 save time includes writing and verifying the entire clip.** Both saves exceeded the three-second target.
+
+The idle tray app used **23.8 MiB** of resident memory with no measurable CPU time over 60 seconds. These tests did not measure game FPS or frame times.
+
+[Test setup and results](evidence/Replay-benchmarks.md) · [Paired CPU and memory tests](evidence/M3.md#automatic-track-efficiency) · [In-game benchmark plan](docs/14-benchmark.md)
 
 ## Status
 
@@ -30,10 +67,6 @@ Kerwham keeps a rolling replay of one Windows game in memory. **F8** saves a vid
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. [Automatic game recording](#automatic-game-recording), Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
 [Recording quality](#recording-quality) defaults to **1080p60 with Auto bitrate**. Choose Native to keep the game's resolution up to 4K, or cap the output to save GPU work and replay memory.
-
-**Replay performance.** In [four paired 1080p60 tests](evidence/M3.md#automatic-track-efficiency), median recorder CPU fell from 1.22% to 0.99% of the machine. Median peak private memory fell by 5 MB. Both builds submitted about 59 frames per second with zero capacity skips. The tests used generated motion and three empty automatic app slots. In-game frame times remain unmeasured.
-
-F8 still verifies the entire clip before publishing. A 16-second clip took a median of 3.4 seconds to save on the test PC, above the three-second target. See the [recording checks and limitations](evidence/M3.md#paired-1080p60-traces).
 
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate 320 × 180 replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 283 ms at that size. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
@@ -429,6 +462,8 @@ try {
 Open `Kerwham-M0b-7.mp4` in the new directory to try switching tracks. It contains a moving tile, white flashes and short test tones. Start with low playback volume. The [report](evidence/M0b.md#output-matrix) maps every filename to its sources. Each completed file survives a later failure or cancellation.
 
 ## Verification
+
+Milestone reports · [Window capture](evidence/M0.md) · [Multitrack audio](evidence/M0b.md) · [Replay core](evidence/M1.md) · [Live replay](evidence/M2.md) · [Desktop](evidence/M3.md) · [Editor](evidence/M4.md)
 
 ### Replay suite
 
