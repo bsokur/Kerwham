@@ -10,6 +10,8 @@ use std::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
+mod standard;
+
 fn decode(
     bin: &Path,
     clip: &Path,
@@ -79,16 +81,25 @@ struct Timings {
     published: Vec<Duration>,
 }
 
+enum Workload {
+    Quick,
+    Automatic,
+    FullBuffer,
+}
+
 fn preset(
     child: Window,
     quality: Quality,
     expected: ([u16; 2], u32),
     count: usize,
     all: &mut Timings,
-    automatic: bool,
+    workload: Workload,
 ) -> Result<(), Error> {
     let source = child.source()?;
-    let mut options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
+    let automatic = matches!(workload, Workload::Automatic);
+    let full = matches!(workload, Workload::FullBuffer);
+    let history = if full { "120" } else { "15" };
+    let mut options = Options::parse(["--history", history].into_iter().map(Into::into))?;
     options.quality = quality;
     options.automatic = automatic;
     assert_eq!(options.enabled, [true, false, false]);
@@ -97,39 +108,50 @@ fn preset(
     let mut session =
         Session::with_controls(&options, dir.clone(), Controls::notifications_only()?)?;
     session.desktop = Some(&bridge);
-    session.storage = Some(storage::GIB);
+    session.storage = Some(if full { 4 * storage::GIB } else { storage::GIB });
     fs::create_dir(&dir)?;
     let mut started = None;
     let mut sent: Option<Instant> = None;
     let mut completed = 0;
     let mut peak_pinned = 0;
     let mut trace = Trace::default();
+    let mut standard = standard::Trace::default();
     let audio = |i: usize| (i % 2 == 1) ^ (quality == Quality::Economy);
     let run = session.record(&source, None, |s| {
         let elapsed = started.get_or_insert_with(Instant::now).elapsed();
         if automatic {
             trace.sample(elapsed, s)?;
         }
+        if full {
+            standard.sample(elapsed, s)?;
+        }
         peak_pinned = peak_pinned.max(s.replay.pinned_bytes());
-        if elapsed > Duration::from_secs(60) {
+        if elapsed > Duration::from_secs(if full { 2400 } else { 60 }) {
             return Err(Error::Clock);
         }
         if let Some(posted) = sent {
             if s.saved.len() > completed {
                 // The first callback after the coordinator collected the
                 // receipt gives an upper bound on post-to-publication.
-                all.published.push(posted.elapsed());
+                let latency = posted.elapsed();
+                all.published.push(latency);
+                if full {
+                    standard.receipt(elapsed, completed, latency)?;
+                }
                 completed += 1;
                 sent = None;
                 if completed == count {
                     return Err(Error::Cancelled);
                 }
-            } else if posted.elapsed() > Duration::from_secs(6) {
+            } else if posted.elapsed() > Duration::from_secs(if full { 90 } else { 6 }) {
                 return Err(Error::Writer);
             }
         }
         let warmup = if automatic { 18 } else { 2 };
-        if sent.is_none() && elapsed.as_secs() >= warmup + completed as u64 {
+        if sent.is_none()
+            && elapsed.as_secs() >= warmup + completed as u64
+            && (!full || standard.ready(elapsed, s)?)
+        {
             let posted = Instant::now();
             if bridge.save(audio(completed), false, options.quality.fps()) {
                 let snapshot = bridge.status();
@@ -240,7 +262,7 @@ fn automatic_replay_trace() -> Result<(), Error> {
         ([1920, 1080], 10),
         2,
         &mut times,
-        true,
+        Workload::Automatic,
     )?;
     println!(
         "F8/F9 ack {:?} receipt {:?}",
@@ -267,7 +289,7 @@ fn larger_window_keeps_native_or_scales_to_the_default() -> Result<(), Error> {
         let child = Window::silent_qhd()?;
         let size = child.source()?.item().Size()?;
         assert_eq!([size.Width, size.Height], [2560, 1440]);
-        preset(child, quality, expected, 1, &mut all, false)?;
+        preset(child, quality, expected, 1, &mut all, Workload::Quick)?;
     }
     Ok(())
 }
@@ -284,7 +306,7 @@ fn thirty_desktop_saves_and_full_decodes() -> Result<(), Error> {
             ([320, 180], 1),
             15,
             &mut all,
-            false,
+            Workload::Quick,
         )?;
     }
     assert_eq!((all.accepted.len(), all.published.len()), (30, 30));

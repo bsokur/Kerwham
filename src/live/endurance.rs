@@ -34,6 +34,23 @@ impl Drop for Awake {
     }
 }
 
+pub(crate) fn private_working_set() -> Result<usize, Error> {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: current-process pseudo-handle is borrowed. EX2 begins with
+    // the base layout, and the exclusive output covers the entire buffer.
+    unsafe {
+        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)?;
+    }
+    if counters.PrivateWorkingSetSize == 0 {
+        return Err(Error::Device);
+    }
+    Ok(counters.PrivateWorkingSetSize)
+}
+
 pub(crate) fn process_memory() -> Result<[usize; 3], Error> {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,

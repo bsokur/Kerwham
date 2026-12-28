@@ -162,23 +162,6 @@ fn profile(exe: &Path) -> Result<&Path, Error> {
         .ok_or(Error::Device)
 }
 
-fn private_working_set() -> Result<usize, Error> {
-    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: current-process pseudo-handle is borrowed. EX2 begins with
-    // the base layout, and the exclusive output covers the entire buffer.
-    unsafe {
-        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)?;
-    }
-    if counters.PrivateWorkingSetSize == 0 {
-        return Err(Error::Device);
-    }
-    Ok(counters.PrivateWorkingSetSize)
-}
-
 fn idle_minute(app: &mut App) -> Result<(), Error> {
     // SAFETY: this fixture owns the settings HWND. Hide it for the
     // tray-idle measurement after the disposable Gallery has exited.
@@ -205,7 +188,7 @@ fn idle_minute(app: &mut App) -> Result<(), Error> {
         }
         assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
         assert!(!app.view.active && app.status.metrics.is_none());
-        *bytes = private_working_set()?;
+        *bytes = crate::live::endurance::private_working_set()?;
     }
     let seconds = clock.elapsed().as_secs_f64();
     let (end, _) = diagnostics::process()?;
