@@ -12,7 +12,8 @@ fn long_history_estimate_uses_the_actual_audio_mask_and_pool() -> Result<(), Err
     for (flags, bps) in [
         ("--history 300 --no-game", 10_000_000),
         ("--history 300", 10_128_000),
-        ("--history 300 --mic --discord", 10_384_000),
+        ("--history 300 --mic", 10_416_000),
+        ("--history 300 --mic --discord", 10_544_000),
     ] {
         let opts = options(flags)?;
         assert_eq!(
@@ -28,6 +29,18 @@ fn long_history_estimate_uses_the_actual_audio_mask_and_pool() -> Result<(), Err
 fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
     let o = options("")?;
     assert_eq!(o.enabled, [true, false, false]);
+    let mix = options("--mix-discord")?;
+    assert_eq!(mix.enabled, o.enabled);
+    assert!(mix.contributors().is_none());
+    for (args, contributors) in [
+        ("--mic --discord", [true, true, false]),
+        ("--mic --discord --mix-discord", [true; 3]),
+        ("--discord --mix-discord", [true, false, true]),
+    ] {
+        let opt = options(args)?;
+        assert_eq!(opt.contributors(), Some(contributors));
+        assert!(opt.format(KEY, opt.quality)?.has_mix());
+    }
     assert_eq!(
         (o.video_key, o.audio_key(), o.chosen),
         (8, Some(9), Source::Game)

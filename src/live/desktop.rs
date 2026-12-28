@@ -174,6 +174,19 @@ pub(crate) struct Recorder {
     worker: Option<JoinHandle<Result<(), Error>>>,
 }
 
+fn recording_options(settings: &Settings) -> Result<Options, Error> {
+    Ok(Options {
+        quality: settings.quality,
+        adaptive: settings.adaptive,
+        policy: Policy::new(settings.history, settings.grace)?,
+        video_key: settings.video_key,
+        audio_key: settings.audio_key,
+        enabled: settings.enabled,
+        mix_discord: settings.mix_discord,
+        chosen: settings.chosen,
+    })
+}
+
 fn pick(ui: &Bridge, controls: &Controls) -> Result<(picker::Source, ()), Error> {
     thread::scope(|scope| {
         let picker = thread::Builder::new()
@@ -215,15 +228,7 @@ impl Recorder {
         shortcuts: bool,
         select: impl FnOnce(&Bridge, &Controls) -> Result<(picker::Source, T), Error> + Send + 'static,
     ) -> Result<Self, Error> {
-        let options = Options {
-            quality: settings.quality,
-            adaptive: settings.adaptive,
-            policy: Policy::new(settings.history, settings.grace)?,
-            video_key: settings.video_key,
-            audio_key: settings.audio_key,
-            enabled: settings.enabled,
-            chosen: settings.chosen,
-        };
+        let options = recording_options(&settings)?;
         if options.enabled[1] != mic.is_some() {
             return Err(Error::NoAudio);
         }
@@ -372,6 +377,28 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_choice_never_grants_discord_or_changes_the_sound_key() -> Result<(), Error> {
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        settings.chosen = Source::Discord;
+        settings.mix_discord = true;
+        let game_only = recording_options(&settings)?;
+        assert_eq!(game_only.enabled, [true, false, false]);
+        assert_eq!(game_only.contributors(), None);
+        assert_eq!(game_only.audio_key(), None);
+
+        settings.enabled = [true; 3];
+        for include in [false, true] {
+            settings.mix_discord = include;
+            let options = recording_options(&settings)?;
+            assert_eq!(options.enabled, [true; 3]);
+            assert_eq!(options.contributors(), Some([true, true, include]));
+            assert_eq!(options.audio_key(), Some(9));
+            assert_eq!(options.chosen, Source::Discord);
+        }
+        Ok(())
+    }
 
     #[test]
     fn live_queue_cannot_cross_a_frozen_transition() {

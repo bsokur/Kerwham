@@ -44,6 +44,7 @@ The owner approved all seven product decisions and related recommendations. The 
 | D24 | Reserve a single writer per local folder with an exclusive delete-on-close marker. Check recorder packet bytes or the editor estimate on admission and final size before publication. No background scan or automatic deletion. | Both processes use this reservation. Unrelated programs can still modify the folder. |
 | D25 | Launch [Kerwham Editor](src/editor/main.rs) on request. Keep one read-pinned original and use the same [resolved selection](src/edit.rs), render and verification path for preview and export. Play the temporary render with the pinned local FFplay. | Preview latency and scratch space scale with the selection. Revisit if interactive seeking during editing becomes necessary. |
 | D26 | Keep FFmpeg, FFprobe and FFplay external, pinned to the reviewed SDK directory and hashes. Restrict accepted media, child protocols and stream maps. Allow CPU video encoding only in the editor. | Requalify timing, tool hashes and licensing before changing SDK builds or redistributing any binaries. |
+| D27 | F8 adds a default Playback Mix when two or more sources contribute. Combine enabled Game and Microphone audio, with separately approved Discord audio only by preference. Preserve all originals. Encode the mix live at 160 kb/s because the tested Windows player sometimes chose another stream at equal bitrates. The editor and F9 use originals only. | Recheck selection on other players and measure the extra encoder under game load. |
 
 ## Verification still needed
 

@@ -171,11 +171,11 @@ impl Replay {
                 }
             }
         }
-        for s in Source::ALL {
-            if matches!(kind, Save::Audio(chosen) if chosen != s) {
+        for t in format.audio_tracks() {
+            if matches!(kind, Save::Audio(chosen) if Track::Audio(chosen) != t) {
                 continue;
             }
-            let track = &self.index.audio[s as usize];
+            let track = &self.index.audio[t.slot() - 1];
             let first = track.partition_point(|p| p.end() < start);
             for p in track.range(first..) {
                 pending.observe(p);

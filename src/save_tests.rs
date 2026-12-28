@@ -22,6 +22,104 @@ fn check(r: &mut Replay, id: u64, result: Outcome) -> Result<(), Error> {
     Ok(())
 }
 
+fn mix(unit: i64) -> Sample<'static> {
+    let mut sample = audio(Source::Game, unit, 0);
+    sample.track = Track::Mix;
+    sample.bytes = &[4];
+    sample
+}
+
+#[test]
+fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), Error> {
+    for mask in [0, 1, 2, 4] {
+        assert!(matches!(format(1, mask)?.with_mix(), Err(Error::Format)));
+    }
+    let mut legacy = live(7)?;
+    assert_eq!(legacy.push(mix(0)), Err(Error::Disabled));
+    assert_eq!(legacy.usage(), Usage::default());
+
+    let mut r = Replay::new(Limits::default());
+    let format = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?.with_mix()?;
+    r.start(format, Policy::default())?;
+    r.configure_video(KEY, AVC)?;
+    r.push(video(1, 0, true))?;
+    for i in 0..47 {
+        for source in Source::ALL {
+            r.push(audio(source, i, 0))?;
+        }
+    }
+    assert_eq!(r.state(), State::Buffering);
+    let id = r.request(Save::Video, at(1), ZERO)?;
+    for i in 0..46 {
+        r.push(mix(i))?;
+    }
+    assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
+    assert_eq!(r.range(Save::Video, at(1)), Err(Error::Waiting));
+    r.push(mix(46))?;
+    let job = r.seal(ZERO)?;
+    assert!(job.format().has_mix());
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 46)));
+    for source in Source::ALL {
+        assert_eq!(job.track_info(Track::Audio(source)), Some((at(0), 46)));
+    }
+    assert_eq!(job.payload_bytes(), IDR.len() + 4 * 46);
+    r.pause();
+    assert_eq!(r.usage().bytes(), job.payload_bytes());
+    assert_eq!(r.usage().records(), 1 + 4 * 46);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn frozen_mix_limits_video_but_never_shortens_or_enters_f9() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    r.start(format(1, 3)?.with_mix()?, Policy::default())?;
+    r.push(video(1, 0, true))?;
+    for i in 0..6 {
+        r.push(audio(Source::Game, i, 0))?;
+        r.push(audio(Source::Microphone, i, 0))?;
+        if i < 3 {
+            r.push(mix(i))?;
+        }
+    }
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let id = r.request(Save::Video, at(9), ZERO)?;
+    let job = r.seal(ZERO)?;
+    assert_eq!(job.range().end(), Time(640_000));
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 3)));
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    let id = r.request(Save::Audio(Source::Microphone), at(9), ZERO)?;
+    let job = r.seal(ZERO)?;
+    assert_eq!(job.range().end(), Time(1_280_000));
+    assert_eq!(job.track_info(Track::Mix), None);
+    assert_eq!(
+        job.track_info(Track::Audio(Source::Microphone)),
+        Some((at(0), 6))
+    );
+    assert_eq!(job.payload_bytes(), 6);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn mix_yields_to_source_audio_when_only_f9_is_possible() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::new(4, 4)?);
+    r.start(format(1, 3)?.with_mix()?, Policy::default())?;
+    r.push(audio(Source::Game, 0, 0))?;
+    r.push(audio(Source::Microphone, 0, 0))?;
+    r.push(mix(0))?;
+    r.push(audio(Source::Game, 1, 0))?;
+    r.push(audio(Source::Microphone, 1, 0))?;
+    for source in [Source::Game, Source::Microphone] {
+        assert_eq!(r.coverage(Save::Audio(source))?.start(), at(0));
+    }
+    assert_eq!(r.usage().records(), 4);
+    Ok(())
+}
+
 #[test]
 fn live_history_trims_complete_groups_and_audio_then_grows_forward() -> Result<(), Error> {
     let mut r = Replay::new(Limits::default());

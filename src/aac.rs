@@ -20,7 +20,6 @@ const CHANNELS: u32 = 2;
 const SAMPLES: u32 = 1_024;
 const VALUES: usize = (SAMPLES * CHANNELS) as usize;
 const PCM_BYTES: u32 = SAMPLES * CHANNELS * 2;
-const BYTES_PER_SECOND: u32 = 128_000 / 8;
 
 pub(crate) struct Encoded {
     /// Negotiated MPEG-4 AudioSpecificConfig, without Windows wave metadata.
@@ -148,14 +147,24 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     pub(crate) fn new() -> Result<Self> {
+        Self::open(kerwham::Policy::SOURCE_BPS / 8)
+    }
+
+    // Windows playback can prefer the highest bitrate even when the
+    // container marks another track as default. Preserve source fidelity.
+    pub(crate) fn playback() -> Result<Self> {
+        Self::open(kerwham::Policy::MIX_BPS / 8)
+    }
+
+    fn open(bytes_per_second: u32) -> Result<Self> {
         let runtime = Runtime::start()?;
         // SAFETY: In-process nonaggregated transform, synchronous stream 0 on
         // this MTA. All references are released before the runtime guard.
         let mft: IMFTransform =
             unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }
                 .map_err(native("activation"))?;
-        let output = configure(&mft).map_err(native("format negotiation"))?;
-        let config = config(&output)?;
+        let output = configure(&mft, bytes_per_second).map_err(native("format negotiation"))?;
+        let config = config(&output, bytes_per_second)?;
         // SAFETY: Negotiated stream is live, the output is returned by value.
         let info = unsafe { mft.GetOutputStreamInfo(0) }.map_err(native("output requirements"))?;
         message(&mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
@@ -293,7 +302,7 @@ fn message(mft: &IMFTransform, kind: MFT_MESSAGE_TYPE) -> Result<()> {
     unsafe { mft.ProcessMessage(kind, 0) }.map_err(native("stream control"))
 }
 
-fn configure(mft: &IMFTransform) -> windows::core::Result<IMFMediaType> {
+fn configure(mft: &IMFTransform, bytes_per_second: u32) -> windows::core::Result<IMFMediaType> {
     // SAFETY: Both media types are local, and setters copy the GUIDs and
     // scalar values. SetType retains or copies each type on the owner MTA.
     unsafe {
@@ -306,7 +315,7 @@ fn configure(mft: &IMFTransform) -> windows::core::Result<IMFMediaType> {
             ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             ty.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
         }
-        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, BYTES_PER_SECOND)?;
+        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)?;
         output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
         output.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
         mft.SetInputType(0, &input, 0)?;
@@ -315,7 +324,7 @@ fn configure(mft: &IMFTransform) -> windows::core::Result<IMFMediaType> {
     }
 }
 
-fn config(output: &IMFMediaType) -> Result<Vec<u8>> {
+fn config(output: &IMFMediaType, bytes_per_second: u32) -> Result<Vec<u8>> {
     // SAFETY: Read the negotiated type while it is owned by this MTA. The
     // bounded stack buffer and exact length out-parameter stay live for GetBlob.
     unsafe {
@@ -330,7 +339,7 @@ fn config(output: &IMFMediaType) -> Result<Vec<u8>> {
             (MF_MT_AUDIO_BITS_PER_SAMPLE, 16),
             (MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE),
             (MF_MT_AUDIO_NUM_CHANNELS, CHANNELS),
-            (MF_MT_AUDIO_AVG_BYTES_PER_SECOND, BYTES_PER_SECOND),
+            (MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second),
             (MF_MT_AAC_PAYLOAD_TYPE, 0),
         ] {
             if output

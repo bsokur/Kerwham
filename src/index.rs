@@ -1,5 +1,5 @@
 //! The last group alone accepts dependent frames. Audio uses independent deques.
-use crate::{Error, Format, Packet, Policy, Range, SECOND, Save, Shortage, Source, Time, Track};
+use crate::{Error, Format, Packet, Policy, Range, SECOND, Save, Shortage, Time, Track};
 use std::{collections::VecDeque, sync::Arc};
 
 pub(crate) type Packets = VecDeque<Arc<Packet>>;
@@ -12,9 +12,9 @@ pub(crate) struct Group {
 #[derive(Default)]
 pub(crate) struct Index {
     pub video: VecDeque<Group>,
-    pub audio: [Packets; 3],
+    pub audio: [Packets; Track::AUDIO_COUNT],
     // Admission order must survive even eviction of the entire open group.
-    expected: [Option<Time>; 4],
+    expected: [Option<Time>; Track::COUNT],
     pressure: bool,
     gap: bool,
 }
@@ -30,7 +30,7 @@ impl Index {
     pub fn last(&self, track: Track) -> Option<Time> {
         match track {
             Track::Video => self.video.back()?.frames.last(),
-            Track::Audio(s) => self.audio[s as usize].back(),
+            Track::Audio(_) | Track::Mix => self.audio[track.slot() - 1].back(),
         }
         .map(|p| p.end())
     }
@@ -69,7 +69,7 @@ impl Index {
                 group.frames.push(packet);
                 self.trim_video(end, policy);
             }
-            Track::Audio(s) => self.audio[s as usize].push_back(packet),
+            Track::Audio(_) | Track::Mix => self.audio[slot - 1].push_back(packet),
         }
         self.expected[slot] = Some(end);
         self.trim_audio();
@@ -102,8 +102,8 @@ impl Index {
         if self.expected[track.slot()] != Some(pts) {
             return;
         }
-        if let Track::Audio(source) = track {
-            let q = &mut self.audio[source as usize];
+        if track != Track::Video {
+            let q = &mut self.audio[track.slot() - 1];
             Self::trim(q, end, self.video.front());
         }
     }
@@ -131,6 +131,10 @@ impl Index {
             self.trim_audio();
             return true;
         }
+        // No IDR remains. A playback mix cannot satisfy any F9 request.
+        if self.audio[Track::Mix.slot() - 1].pop_front().is_some() {
+            return true;
+        }
         if let Some(track) = self
             .audio
             .iter_mut()
@@ -148,10 +152,8 @@ impl Index {
             Save::Audio(s) => self.last(Track::Audio(s)),
             Save::Video => {
                 let mut end = self.last(Track::Video)?;
-                for s in Source::ALL {
-                    if format.audio(s).is_some() {
-                        end = end.min(self.last(Track::Audio(s))?);
-                    }
+                for track in format.audio_tracks() {
+                    end = end.min(self.last(track)?);
                 }
                 Some(end)
             }
@@ -204,11 +206,8 @@ impl Index {
         }
         let end = match kind {
             Save::Video => {
-                for s in Source::ALL {
-                    if format.audio(s).is_none() {
-                        continue;
-                    }
-                    let track = &self.audio[s as usize];
+                for t in format.audio_tracks() {
+                    let track = &self.audio[t.slot() - 1];
                     if track
                         .get(track.partition_point(|p| p.pts() < start))
                         .is_none_or(|p| p.end() > cutoff)

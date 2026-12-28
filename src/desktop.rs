@@ -59,6 +59,7 @@ const TRACK: u16 = 111;
 const BROWSE: u16 = 112;
 const OPEN: u16 = 113;
 const GALLERY: u16 = 117;
+const MIX_DISCORD: u16 = 118;
 const APPLY: u16 = 114;
 const SETTINGS: u16 = 115;
 const QUIT: u16 = 116;
@@ -127,8 +128,23 @@ const PAGES: &[(u16, &[u16])] = &[
     (
         RECORDING,
         &[
-            20, 21, 22, 23, DETAIL, ESTIMATE, HISTORY, GRACE, VKEY, AKEY, HINT, NOTE, GAME,
-            DISCORD, MIC, TRACK,
+            20,
+            21,
+            22,
+            23,
+            DETAIL,
+            ESTIMATE,
+            HISTORY,
+            GRACE,
+            VKEY,
+            AKEY,
+            HINT,
+            NOTE,
+            GAME,
+            DISCORD,
+            MIC,
+            MIX_DISCORD,
+            TRACK,
         ],
     ),
     (
@@ -153,6 +169,7 @@ const EDITABLE: &[u16] = &[
     GAME,
     DISCORD,
     MIC,
+    MIX_DISCORD,
     TRACK,
     BROWSE,
     APPLY,
@@ -431,6 +448,10 @@ impl App {
             (GAME, format!("Game audio   {}", on(s.enabled[0]))),
             (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
             (MIC, format!("Microphone   {mic}")),
+            (
+                MIX_DISCORD,
+                format!("Include Discord in default mix   {}", on(s.mix_discord)),
+            ),
             (
                 TRACK,
                 format!(
@@ -812,7 +833,7 @@ impl App {
                 self.saved = self.draft.clone();
                 self.form.text(
                     NOTICE,
-                    "Settings saved locally. Microphone and Discord reset on exit.",
+                    "Settings saved locally. Mic and Discord turn off when you quit.",
                 )
             }
             _ => self.change(id),
@@ -881,23 +902,17 @@ impl App {
             }
             GAME => self.draft.enabled[0] = !self.draft.enabled[0],
             CHIME => self.draft.chime = !self.draft.chime,
+            MIX_DISCORD => self.draft.mix_discord = !self.draft.mix_discord,
             DISCORD => {
-                if !self.draft.enabled[2] {
-                    // SAFETY: this synchronous prompt borrows static text and
-                    // our live form. No worker is active during consent.
-                    if unsafe {
-                        MessageBoxW(
-                            Some(self.form.hwnd),
-                            w!(
-                                "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts may be recorded on a separate track."
-                            ),
-                            w!("Record desktop Discord?"),
-                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                        )
-                    } != IDYES
-                    {
-                        return Ok(());
-                    }
+                if !self.draft.enabled[2] && !self.confirm(
+                    "Record desktop Discord?",
+                    if self.draft.mix_discord {
+                        "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts can be recorded on a separate track and included in the default mix."
+                    } else {
+                        "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts will have a separate track."
+                    },
+                ) {
+                    return Ok(());
                 }
                 self.draft.enabled[2] = !self.draft.enabled[2];
             }
@@ -944,6 +959,8 @@ impl App {
             NOTICE,
             if self.draft.video_key == self.draft.audio_key {
                 "Choose different clip and sound keys."
+            } else if id == MIX_DISCORD && self.draft.mix_discord && !self.draft.enabled[2] {
+                "Turn on Discord separately to record it. Save settings to keep your mix choice."
             } else {
                 "Changes apply to your next recording. Save settings to keep them."
             },

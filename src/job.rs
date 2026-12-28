@@ -90,8 +90,8 @@ impl View<'_> {
 
 #[derive(Default)]
 pub(crate) struct Selection {
-    packets: [Packets; 4],
-    covered: [bool; 4],
+    packets: [Packets; Track::COUNT],
+    covered: [bool; Track::COUNT],
     bytes: usize,
 }
 
@@ -144,10 +144,8 @@ impl Pending {
             Save::Audio(s) => complete(Track::Audio(s).slot()),
             Save::Video => {
                 complete(0)?;
-                for s in crate::Source::ALL {
-                    if format.audio(s).is_some() {
-                        complete(Track::Audio(s).slot())?;
-                    }
+                for track in format.audio_tracks() {
+                    complete(track.slot())?;
                 }
                 Ok(self.cutoff)
             }
@@ -170,7 +168,7 @@ pub struct Job {
     kind: Save,
     format: Arc<Format>,
     range: Range,
-    packets: [Packets; 4],
+    packets: [Packets; Track::COUNT],
     writer: Arc<WriterState>,
     result: SyncSender<Outcome>,
     finished: bool,
@@ -220,7 +218,7 @@ impl Job {
                 .is_ok()
     }
 
-    /// Borrow the earliest unread unit in decode order. Equal times use file order.
+    /// Borrow the earliest unread unit. Ties use video, source, then mix order.
     pub fn front(&self) -> Option<View<'_>> {
         let packet = self
             .packets

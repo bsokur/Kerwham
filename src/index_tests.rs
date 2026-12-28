@@ -171,6 +171,20 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
     assert!((724_000_000..725_000_000).contains(&estimate));
     assert!(p.estimate(21, 0, Limits::default()).is_err());
     assert!(p.estimate(10, 4, Limits::default()).is_err());
+    assert!(
+        p.estimate_replay(1, 1, true, 30, Limits::default())
+            .is_err()
+    );
+    assert!(p.estimate_replay(1, 3, true, 0, Limits::default()).is_err());
+    assert_eq!(
+        p.estimate_replay(1, 3, true, 60, Limits::default())? / SECOND,
+        264
+    );
+    assert_eq!(
+        p.estimate_replay(1, 3, true, 30, Limits::default())?,
+        300 * SECOND
+    );
+    assert_eq!(p.estimate(1, 3, Limits::default())?, 300 * SECOND);
     Ok(())
 }
 

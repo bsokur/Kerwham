@@ -113,9 +113,7 @@ impl Replay {
         if !current.avcc().is_empty() {
             return Err(self.invalidate(Error::Format));
         }
-        let audio = crate::Source::ALL.map(|s| current.audio(s));
-        let format =
-            Format::new(key, current.size(), avcc, audio).map_err(|e| self.invalidate(e))?;
+        let format = current.configured(avcc).map_err(|e| self.invalidate(e))?;
         self.format = Some(Arc::new(format));
         Ok(())
     }

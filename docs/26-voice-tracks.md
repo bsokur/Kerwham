@@ -1,6 +1,12 @@
 # Keep each sound source separate
 
-Game audio starts enabled. Microphone and Discord each require a separate opt-in. Show the selected sources and explain their scope before starting. F8 saves one H.264 MP4 with one independently labeled AAC track per enabled source. Never add a mixed track to the original.
+Game audio starts enabled. Microphone and Discord each require a separate opt-in. Show the selected sources and explain their scope before starting. F8 saves one H.264 MP4 with one independently labeled AAC track per enabled source.
+
+## Default F8 playback
+
+Mix Game and Microphone when enabled. Include Discord only when recorded and **Include Discord in default mix** is on. This preference defaults off and grants no capture permission. With at least two contributors, write **Playback Mix** first and mark it as the sole default audio stream. Keep the original tracks in Game, Microphone, Discord order. With fewer contributors, omit the mix and mark the first recorded source as default if present.
+
+The editor ignores the derived stream and enables every original source initially. To share only selected sources, mute the others and export a new file. Sharing an original gives access to every recorded source.
 
 ## Selection and identity
 
@@ -20,7 +26,7 @@ During optional crash grace, freeze F9 at that track's last complete end and F8 
 
 ## M0b proof
 
-Write Game, Microphone and Discord in that order, skipping disabled tracks. Mark only the first enabled audio track default. Check handler names, default flags, independent selection, seeking, sync and cross-track isolation with distinct markers. Confirm ordinary players may play just one track. Export a mix for sharing.
+The M0b diagnostic tests original tracks alone. Write Game, Microphone and Discord in that order, skipping disabled tracks. Mark only the first enabled audio track default. Check handler names, default flags, independent selection, seeking, sync and cross-track isolation with distinct markers. Test F8 playback separately with and without Discord in the mix.
 
 ---
 

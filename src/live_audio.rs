@@ -1,7 +1,9 @@
 //! Per-input clock and AAC state. No packet, endpoint or partial block is
 //! retained across a privacy stop. All native calls run on the capture MTA.
 use crate::{Error, aac, timing::Fault, wasapi::Input};
-use kerwham::{SECOND, Source};
+use kerwham::{SECOND, Source, Track};
+mod mix;
+pub(crate) use mix::{Mixer, mix_sources};
 const RATE: i64 = 48_000;
 const BLOCK: i64 = 1024;
 
@@ -104,7 +106,8 @@ impl Stream {
     pub(crate) fn pump(
         &mut self,
         scratch: &mut [i16],
-        mut emit: impl FnMut(Source, i64, i64, &[u8]) -> Result<(), Error>,
+        mut mixer: Option<&mut Mixer>,
+        mut emit: impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         for _ in 0..8 {
             if crate::stop::cancelled() {
@@ -118,7 +121,8 @@ impl Stream {
                 break;
             };
             let pcm = &scratch.as_chunks::<2>().0[..frames];
-            self.pipeline.accept(time, crate::qpc()?, pcm, &mut emit)?;
+            self.pipeline
+                .accept(time, crate::qpc()?, pcm, mixer.as_deref_mut(), &mut emit)?;
         }
         Ok(())
     }
@@ -140,7 +144,8 @@ impl Pipeline {
         time: i64,
         now: i64,
         pcm: &[[i16; 2]],
-        mut emit: impl FnMut(Source, i64, i64, &[u8]) -> Result<(), Error>,
+        mut mixer: Option<&mut Mixer>,
+        mut emit: impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         validate_age(time, now)?;
         let (origin, count) = self.clock.align(time, pcm.len())?;
@@ -148,29 +153,48 @@ impl Pipeline {
             self.block[self.used..self.used + 2].copy_from_slice(&interpolate(pcm, n, count));
             self.used += 2;
             if self.used == self.block.len() {
-                let mut result = Ok(());
-                self.encoder.push(&self.block, |index, unit| {
-                    if result.is_err() {
-                        return;
-                    }
-                    result = (|| {
-                        let frame = i64::from(index) * BLOCK;
-                        let pts = ticks(frame)?;
-                        let duration = ticks(frame + BLOCK)? - pts;
-                        emit(
-                            self.source,
-                            origin.checked_add(pts).ok_or(Error::Clock)?,
-                            duration,
-                            &unit,
-                        )
-                    })();
-                })?;
-                result?;
+                encode(
+                    &mut self.encoder,
+                    Track::Audio(self.source),
+                    origin,
+                    &self.block,
+                    &mut emit,
+                )?;
+                if let Some(mixer) = mixer.as_deref_mut() {
+                    mixer.push(self.source, origin, &self.block, &mut emit)?;
+                }
                 self.used = 0;
             }
         }
         Ok(())
     }
+}
+
+// Each encoder counts its own complete blocks from its own QPC origin.
+fn encode(
+    encoder: &mut aac::Encoder,
+    track: Track,
+    origin: i64,
+    block: &[i16; 2048],
+    emit: &mut impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    encoder.push(block, |index, unit| {
+        if result.is_ok() {
+            result = (|| {
+                let frame = i64::from(index) * BLOCK;
+                let pts = ticks(frame)?;
+                let duration = ticks(frame + BLOCK)? - pts;
+                emit(
+                    track,
+                    origin.checked_add(pts).ok_or(Error::Clock)?,
+                    duration,
+                    &unit,
+                )
+            })();
+        }
+    })?;
+    result
 }
 
 #[cfg(test)]
@@ -260,7 +284,10 @@ mod tests {
                 return Err(Error::Identity);
             }
             for s in &mut streams {
-                s.pump(&mut scratch, |source, _, _, _| {
+                s.pump(&mut scratch, None, |track, _, _, _| {
+                    let Track::Audio(source) = track else {
+                        return Err(Error::NoAudio);
+                    };
                     units[source as usize] += 1;
                     Ok(())
                 })?;

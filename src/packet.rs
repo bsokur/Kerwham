@@ -21,20 +21,26 @@ impl Source {
     pub const ALL: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
 }
 
-/// One of the four independent timelines.
+/// One encoded timeline. Only original sources can be selected by F9.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Track {
     /// Low-delay AVC without presentation reordering.
     Video,
     /// A single 48 kHz stereo AAC-LC source.
     Audio(Source),
+    /// Derived stereo AAC-LC playback track for video saves only.
+    Mix,
 }
 
 impl Track {
+    pub(crate) const AUDIO_COUNT: usize = Source::ALL.len() + 1;
+    pub(crate) const COUNT: usize = 1 + Self::AUDIO_COUNT;
+
     pub(crate) fn slot(self) -> usize {
         match self {
             Self::Video => 0,
             Self::Audio(source) => source as usize + 1,
+            Self::Mix => Self::AUDIO_COUNT,
         }
     }
 }
@@ -68,6 +74,7 @@ pub struct Format {
     size: [u16; 2],
     avcc: Box<[u8]>,
     audio: [Option<[u8; 2]>; 3],
+    mix: bool,
 }
 
 impl Format {
@@ -91,6 +98,7 @@ impl Format {
             size,
             avcc: Box::default(),
             audio,
+            mix: false,
         })
     }
 
@@ -112,6 +120,39 @@ impl Format {
         format.avcc = avcc.into();
         Ok(format)
     }
+
+    /// Require an additional 48 kHz stereo AAC-LC stream (ASC 11 90) on F8.
+    /// The producer must supply [Track::Mix] alongside the original sources.
+    ///
+    /// # Errors
+    /// Returns [Error::Format] if fewer than two sources are enabled.
+    pub fn with_mix(mut self) -> Result<Self, Error> {
+        if self.audio.iter().flatten().count() < 2 {
+            return Err(Error::Format);
+        }
+        self.mix = true;
+        Ok(self)
+    }
+
+    /// Whether F8 requires the additional playback track.
+    pub fn has_mix(&self) -> bool {
+        self.mix
+    }
+
+    pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
+        let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
+        format.mix = self.mix;
+        Ok(format)
+    }
+
+    pub(crate) fn audio_tracks(&self) -> impl Iterator<Item = Track> + '_ {
+        Source::ALL
+            .into_iter()
+            .filter(|&s| self.audio(s).is_some())
+            .map(Track::Audio)
+            .chain(self.mix.then_some(Track::Mix))
+    }
+
     /// Required session and format identity.
     pub fn key(&self) -> Key {
         self.key
@@ -155,8 +196,9 @@ impl Format {
                 }
                 avc_sample::inspect(&self.avcc, sample.bytes).ok_or(Error::Packet)
             }
-            Track::Audio(source) => {
-                self.audio(source).ok_or(Error::Disabled)?;
+            Track::Audio(source) if self.audio(source).is_none() => Err(Error::Disabled),
+            Track::Mix if !self.mix => Err(Error::Disabled),
+            Track::Audio(_) | Track::Mix => {
                 // Adjacent cumulative sample positions differ by either rounded width.
                 if !matches!(sample.duration, 213_333 | 213_334) {
                     return Err(Error::Clock);
@@ -219,6 +261,10 @@ impl Limits {
     /// Configured byte ceiling.
     pub fn bytes(self) -> usize {
         self.0.bytes
+    }
+    /// Maximum number of simultaneously retained access units across all tracks.
+    pub fn records(self) -> usize {
+        self.0.records
     }
     /// Lower one or both hard ceilings for a constrained recorder or a test.
     ///

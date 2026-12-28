@@ -18,6 +18,11 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    /// AAC-LC bitrate of each independent input, in bits per second.
+    pub const SOURCE_BPS: u32 = 128_000;
+    /// Higher bitrate for the combined playback track, in bits per second.
+    pub const MIX_BPS: u32 = 160_000;
+
     /// Choose history and crash grace in whole seconds. Zero grace disables freezing.
     ///
     /// # Errors
@@ -41,16 +46,44 @@ impl Policy {
         self.grace
     }
 
-    /// Estimated retained time in 100 ns ticks, before metadata, other owners and IDR alignment.
+    /// Estimated retained time for source tracks alone at 60 fps in 100 ns ticks.
     ///
     /// # Errors
-    /// Accepts 1–20 decimal Mb/s of video and at most three AAC tracks.
+    /// Accepts 1–20 decimal Mb/s of video and up to three AAC sources.
     pub fn estimate(self, mbps: u8, tracks: u8, limits: crate::Limits) -> Result<i64, Error> {
-        if !(1..=20).contains(&mbps) || tracks > 3 {
+        self.estimate_replay(mbps, tracks, false, 60, limits)
+    }
+
+    /// Estimate history from both payload and packet limits in 100 ns ticks.
+    /// Count the optional mix separately from the original sources. Pinned
+    /// packets, IDR alignment and actual frame rates can change retention.
+    ///
+    /// # Errors
+    /// Accepts 1–20 decimal Mb/s at 30 or 60 fps, up to three original sources
+    /// and a playback mix if at least two sources are recorded.
+    pub fn estimate_replay(
+        self,
+        mbps: u8,
+        sources: u8,
+        mix: bool,
+        fps: u32,
+        limits: crate::Limits,
+    ) -> Result<i64, Error> {
+        if !(1..=20).contains(&mbps)
+            || sources > 3
+            || (mix && sources < 2)
+            || !matches!(fps, 30 | 60)
+        {
             return Err(Error::Settings);
         }
-        let bps = i64::from(mbps) * 1_000_000 + i64::from(tracks) * 128_000;
-        Ok(self.history.min(limits.bytes() as i64 * 8 * SECOND / bps))
+        let tracks = sources + u8::from(mix);
+        let audio = u32::from(sources) * Self::SOURCE_BPS + u32::from(mix) * Self::MIX_BPS;
+        let bps = i64::from(mbps) * 1_000_000 + i64::from(audio);
+        let bytes = limits.bytes() as i64 * 8 * SECOND / bps;
+        // One video packet per frame, one AAC packet per 1,024 sample frames.
+        let packets = limits.records() as i64 * SECOND * 1024
+            / (i64::from(fps) * 1024 + i64::from(tracks) * 48_000);
+        Ok(self.history.min(bytes).min(packets))
     }
 }
 

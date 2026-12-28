@@ -20,7 +20,7 @@
   <a href="evidence/M4.md">M4 report</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with separate audio tracks or **F9** to save one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
+Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with game audio and your selected microphone mixed for playback. Each source stays available separately for editing. **F9** saves one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
@@ -67,7 +67,7 @@ The [M1 report](evidence/M1.md) covers the 65,536-packet limit, privacy stops, c
 The [multitrack report](evidence/M0b.md) covers 25 streams across 13 files. FFmpeg and Windows Media Foundation both recovered the expected markers within the 50 ms limit. The largest measured timing error was 10 ms in the Windows reader. Each full audio-only sample contains 14.976 seconds of complete AAC packets from the final 15 seconds.
 
 > [!NOTE]
-> Ordinary players may play only one track. The MP4 marks the first enabled audio track as default. On this Windows build, the player initially selected the last one and displayed blank names. Use the [verification tools](#verification) to identify each track by its signal.
+> The M0b diagnostic deliberately writes only the original tracks. An earlier Windows test selected a different track than the file requested. New F8 clips have their own [playback mix](#f8-playback-mix).
 
 ### M0 · Window capture
 
@@ -129,7 +129,7 @@ After the [Windows build](#windows-diagnostic), launch `target\release\kerwham.e
 Start-Process .\target\release\kerwham.exe
 ```
 
-1. Choose a history length from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
+1. Choose a history length from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track and any playback mix. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
 2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Turn off every track for video only. **Save sound from** chooses one track. If it is off, sound saving is disabled.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
@@ -151,13 +151,24 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
+### F8 playback mix
+
+Before recording, open **Recording**, leave **Game audio** on and select a **Microphone**. New F8 clips play both together in players that honor the default track. If you hear only one source, select the first audio track, **Playback Mix**. Existing clips stay unchanged.
+
+To hear Discord in the mix, enable **Discord** and **Include Discord in default mix**. Choose **Save settings** to remember the mix preference. It starts off and never grants permission to record Discord. Microphone and Discord capture both reset when you quit.
+
+The recorder adds a 160 kb/s stereo mix when at least two sources contribute. That costs about 2.4 MB per two minutes of replay. Otherwise the first recorded source is the default. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
+
+> [!IMPORTANT]
+> Anyone with the original MP4 can switch to any recorded track, including Discord when it was left out of the mix. To share fewer sources, mute them in the editor and share the exported copy.
+
 ## Gallery and clip editor
 
 Choose **Open gallery** in settings or the tray. The gallery lists completed files in your clips folder, newest first. Cycle the sort button through date, name, size and type. Switch direction independently. Use **Page Up**, **Page Down** or the mouse wheel to browse, **F5** to refresh, and **Tab** and **Enter** to select an action. **Delete** asks for confirmation and permanently removes the named file. Closing the editor leaves replay running.
 
 1. Choose **Edit**. Enter start and end times in seconds or click the timeline to move the nearest handle. Fill in **Remove from** and **Resume at** to cut out the middle. The **Keep** line shows the actual ranges.
 2. For MP4, **Fast** copies video and moves each start forward to an independent frame. **Precise** keeps complete frames and re-encodes H.264 on the CPU. Recording stays on the GPU. Audio-only cuts use 48 kHz sample boundaries.
-3. Toggle each recorded track and set its level from 0 to 200%. MP4 combines enabled sources into one stereo AAC track. Mute everything for video only. With sound enabled, choose M4A, WAV or MP3 to extract audio. M4A copies unchanged AAC when one continuous selection fits whole packets.
+3. Toggle each recorded track and set its level from 0 to 200%. The editor starts with all original sources on and skips the playback mix to avoid doubling the sound. MP4 combines enabled sources into one stereo AAC track. Mute everything for video only. With sound enabled, choose M4A, WAV or MP3 to extract audio. M4A copies unchanged AAC when one continuous selection fits whole packets.
 4. **Preview** renders and verifies a temporary copy using the same settings as export. In the player, press **Space** to pause, **Left** or **Right** to seek and **Q** to close. Use **Cancel** or **Escape** in the editor to stop work.
 5. **Export copy** creates a new `Kerwham-edit-…` file alongside the original after verification. The recorder and editor share one writer slot per folder. Wait for a busy write to finish before saving another clip. Save changes to the folder limit in **Storage** before exporting.
 
@@ -183,7 +194,7 @@ Start-Process conhost.exe -WorkingDirectory $clips.FullName -ArgumentList ('"{0}
 
 | Control | Result |
 | :--- | :--- |
-| **F8** | Save the available history as H.264 MP4, starting at an independent frame. Each enabled source gets a labeled AAC track. |
+| **F8** | Save the available history as H.264 MP4, starting at an independent frame. Keep each enabled source and add the [playback mix](#f8-playback-mix) when applicable. |
 | **F9** | Save up to 15 seconds of complete AAC packets from the chosen source as M4A. This works during warm-up and on a static picture. |
 | **Ctrl+C** | Stop inputs, clear history and cancel unfinished work before publication. A new session requires a new selection. |
 
@@ -198,6 +209,7 @@ Append options after `--m2` inside the quoted command above. For example, `--m2 
 | `--no-game` | Disable game process audio, including in-game voice. With no other sources this gives video only. |
 | `--mic` | Choose a numbered microphone in the console. It can record nearby people. |
 | `--discord` | Include one verified desktop Discord process tree. This can record calls, alerts and other sounds. Browser tabs and ambiguous or overlapping process trees are refused. |
+| `--mix-discord` | Include Discord in the F8 playback mix when `--discord` and at least one other input are enabled. |
 | `--audio game`, `--audio mic` or `--audio discord` | Choose the F9 source. Game is the default. A disabled source leaves that shortcut unbound. |
 | `--history 15` through `--history 300` | Request seconds of history. Default 120. A 300-second request retained about 131 seconds in the moving-window test. |
 | `--video-key F6 --audio-key F7` | Change bindings independently within F1–F11. A conflict stops setup. |

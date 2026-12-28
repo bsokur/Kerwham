@@ -6,7 +6,7 @@ use crate::{
     controls::{Controls, Event},
     encoder::Packet,
     identity::Process,
-    live_audio::Stream,
+    live_audio::{Mixer, Stream, mix_sources},
     live_video, picker, qpc,
     quality::Quality,
     replay_writer, stop,
@@ -36,6 +36,7 @@ struct Options {
     quality: Quality,
     adaptive: bool,
     enabled: [bool; 3],
+    mix_discord: bool,
     chosen: Source,
     video_key: u8,
     audio_key: u8,
@@ -51,6 +52,7 @@ fn key(s: &str) -> Result<u8, Error> {
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
         let mut enabled = [true, false, false];
+        let mut mix_discord = false;
         let mut chosen = Source::Game;
         let (mut video_key, mut audio_key, mut history, mut grace) = (8, 9, 120, 30);
         while let Some(arg) = args.next() {
@@ -62,6 +64,7 @@ impl Options {
             match arg.to_str().ok_or(Error::Usage)? {
                 "--mic" => enabled[1] = true,
                 "--discord" => enabled[2] = true,
+                "--mix-discord" => mix_discord = true,
                 "--no-game" => enabled[0] = false,
                 "--history" => history = next()?.parse().map_err(|_| Error::Usage)?,
                 "--grace" => grace = next()?.parse().map_err(|_| Error::Usage)?,
@@ -85,6 +88,7 @@ impl Options {
             quality: Quality::Standard,
             adaptive: false,
             enabled,
+            mix_discord,
             chosen,
             video_key,
             audio_key,
@@ -92,11 +96,25 @@ impl Options {
         })
     }
 
+    fn contributors(&self) -> Option<[bool; 3]> {
+        mix_sources(self.enabled, self.mix_discord)
+    }
+
+    fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
+        let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
+        let format = Format::awaiting_video(key, quality.size(), audio)?;
+        if self.contributors().is_some() {
+            return Ok(format.with_mix()?);
+        }
+        Ok(format)
+    }
+
     fn limited_history(&self) -> Result<Option<i64>, Error> {
-        let tracks = self.enabled.into_iter().map(u8::from).sum();
-        let estimate = self.policy.estimate(
+        let estimate = self.policy.estimate_replay(
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
-            tracks,
+            self.enabled.into_iter().map(u8::from).sum(),
+            self.contributors().is_some(),
+            self.quality.fps(),
             Limits::new(PAYLOAD, 65_536)?,
         )?;
         Ok((estimate < self.policy.history_ticks()).then_some(estimate))
@@ -257,11 +275,7 @@ impl<'a> Session<'a> {
         controls: Controls,
     ) -> Result<Self, Error> {
         let mut replay = Replay::new(Limits::new(PAYLOAD, 65_536)?);
-        let audio = options.enabled.map(|on| on.then_some([0x11, 0x90]));
-        replay.start(
-            Format::awaiting_video(KEY, options.quality.size(), audio)?,
-            options.policy,
-        )?;
+        replay.start(options.format(KEY, options.quality)?, options.policy)?;
         Ok(Self {
             counters: metrics::Counters::default(),
             key: KEY,
@@ -542,6 +556,9 @@ impl<'a> Session<'a> {
             let still = Cell::new(false);
             let result = {
                 let mut streams = Vec::with_capacity(3);
+                // This encoder and its PCM queues belong to this generation
+                // alone. Drop them with the inputs on stop or a rate change.
+                let mut mixer = opts.contributors().map(Mixer::new).transpose()?;
                 for s in Source::ALL {
                     if !opts.enabled[s as usize] {
                         continue;
@@ -611,8 +628,8 @@ impl<'a> Session<'a> {
                             video.push(session, packet)?;
                         }
                         for input in &mut streams {
-                            input.pump(&mut scratch, |s, t, d, b| {
-                                admit(session, Track::Audio(s), t, d, b)
+                            input.pump(&mut scratch, mixer.as_mut(), |track, t, d, b| {
+                                admit(session, track, t, d, b)
                             })?;
                         }
                         drive(session)?;
@@ -738,9 +755,8 @@ impl<'a> Session<'a> {
         self.stats = live_video::Stats::default();
         self.counters.restart();
         self.next_update = Duration::ZERO;
-        let audio = self.options.enabled.map(|on| on.then_some([0x11, 0x90]));
         self.replay.start(
-            Format::awaiting_video(self.key, self.quality.size(), audio)?,
+            self.options.format(self.key, self.quality)?,
             Policy::new(self.history, self.options.policy.grace_seconds())?,
         )?;
         Ok(())

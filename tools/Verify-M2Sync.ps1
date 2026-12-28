@@ -39,7 +39,7 @@ public static class ReplayMarker {
         return Math.Sqrt(x*x+y*y)/1920;
     }
     // Return peak foreign/own amplitude and the stereo onset errors in samples.
-    public static double[] Scan(byte[] raw,int hz,int[] positions) {
+    public static double[] Scan(byte[] raw,int[] tones,int[] positions) {
         if (raw.Length%4!=0) throw new Exception("Incomplete stereo sample");
         var pcm=new short[raw.Length/2];
         Buffer.BlockCopy(raw,0,pcm,0,raw.Length);
@@ -61,10 +61,14 @@ public static class ReplayMarker {
                 result[2*j+1+c]=first-positions[j];
                 if(c==1 && Math.Abs(result[2*j+1]-result[2*j+2])>48)
                     throw new Exception("Stereo onsets differ by more than 1 ms");
-                double own=Bin(pcm,first,c,hz);
-                if(own<0.1) throw new Exception("Wrong marker");
+                double own=1;
+                foreach(int hz in tones) {
+                    double level=Bin(pcm,first,c,hz);
+                    if(level<0.1) throw new Exception("Missing marker at "+hz+" Hz");
+                    own=Math.Min(own,level);
+                }
                 foreach(int f in new int[]{600,1200,2400,3600}){
-                    if(f==hz) continue;
+                    if(Array.IndexOf(tones,f)>=0) continue;
                     double leakage=Bin(pcm,first,c,f)/own;
                     if(leakage>0.01) throw new Exception("Foreign marker");
                     result[0]=Math.Max(result[0],leakage);
@@ -87,7 +91,7 @@ public static class ReplayMarker {
         }
         var raw=new byte[data.Length*2];
         Buffer.BlockCopy(data,0,raw,0,raw.Length);
-        try { Scan(raw,600,new int[]{7200}); }
+        try { Scan(raw,new int[]{600},new int[]{7200}); }
         catch(Exception e) when(e.Message=="Foreign marker") { return; }
         throw new Exception("Negative control did not reject the excluded tone");
     }
@@ -146,11 +150,16 @@ function Test-MarkerCase([string]$Case) {
     $fields = 'stream=index,id,codec_name,start_pts,time_base,nb_frames,sample_rate,channels:stream_tags=handler_name:stream_disposition=default:packet=stream_index,pts,dts,duration,data_hash'
     $metadata = & $probe -v error -read_intervals '%+#4097' -show_data_hash sha256 -show_entries $fields -of json @inputOptions | ConvertFrom-Json
     if ($LASTEXITCODE -or $metadata.packets.Count -gt 4096) { throw "Probe failed in $Case." }
-    $mask = if ($warm -or $audioOnly) { 7 } else { [int]$Case }
+    $withDiscord = $Case.StartsWith('mix')
+    $mask = if ($warm -or $audioOnly) { 7 } elseif ($withDiscord) { [int]$Case.Substring(3) } else { [int]$Case }
+    $members = @(foreach ($n in 0..2) {
+        if (($mask -band (1 -shl $n)) -and ($n -ne 2 -or $withDiscord)) { $n }
+    })
     $tracks = @(
         if ($audioOnly) { [array]::IndexOf($names,$Case) }
         else {
             -1
+            if ($members.Count -ge 2) { 3 }
             foreach ($n in 0..2) { if ($mask -band (1 -shl $n)) { $n } }
         }
     )
@@ -166,7 +175,8 @@ function Test-MarkerCase([string]$Case) {
         $track = $tracks[$i]
         $video = $track -eq -1
         $s = $metadata.streams[$i]
-        $label = if ($video) { 'VideoHandler' } else { $names[$track] }
+        $mix = $track -eq 3
+        $label = if ($video) { 'VideoHandler' } elseif ($mix) { 'Playback Mix' } else { $names[$track] }
         if ($s.index -ne $i -or [int]$s.id -ne $i+1 -or $s.tags.handler_name -cne $label -or
             $s.disposition.default -ne [int]($video -or $i -eq [int](!$audioOnly))) {
             throw "Unexpected label or disposition for $Case $label."
@@ -180,7 +190,10 @@ function Test-MarkerCase([string]$Case) {
                 throw "Unexpected AAC configuration for $Case $label."
             }
             $step = 1024
-            $offset = ((144*$track - 48000*$sourceStart)%1024+1024)%1024
+            # The mix starts at the latest participating input, 144 samples apart.
+            $clock = if ($mix) { $members[-1] } else { $track }
+            $tones = if ($mix) { $hz[$members] } else { $hz[$track] }
+            $offset = ((144*$clock - 48000*$sourceStart)%1024+1024)%1024
         }
         $expected = [math]::Floor(($seconds*48000-$offset)/$step)
         $origin = if ($audioOnly) {0} else {$offset}
@@ -195,6 +208,10 @@ function Test-MarkerCase([string]$Case) {
                 [math]::Round($p.duration*$scale) -ne $step) { throw "Bad packet clock in $Case $label." }
         }
         if ($Case -eq '7') { $hashes[$label] = $packets.data_hash }
+        if (!$Realtime -and $Case -eq 'mix7' -and !$mix -and
+            (Compare-Object $hashes[$label] $packets.data_hash -SyncWindow 0)) {
+            throw "Discord mix preference changed the original $label packets."
+        }
         if ($audioOnly -and (Compare-Object $hashes[$label] $packets.data_hash -SyncWindow 0)) {
             throw "F9 payloads differ for $Case."
         }
@@ -207,7 +224,7 @@ function Test-MarkerCase([string]$Case) {
             }
         } else {
             if ($full.Length -ne 4*$step*$expected) { throw "Short PCM in $Case $label." }
-            $scan = [ReplayMarker]::Scan($full,$hz[$track],$marks)
+            $scan = [ReplayMarker]::Scan($full,[int[]]$tones,$marks)
             $foreign = [math]::Max($foreign,$scan[0])
             foreach ($j in 0..2) {
                 $min[$j] = [math]::Min([double]$min[$j],[math]::Min($scan[2*$j+1],$scan[2*$j+2]))
@@ -223,7 +240,7 @@ function Test-MarkerCase([string]$Case) {
                 $minSeek[$j] = [math]::Min([double]$minSeek[$j],800*($frame-9))
                 $maxSeek[$j] = [math]::Max([double]$maxSeek[$j],800*($frame-9))
             } else {
-                $scan = [ReplayMarker]::Scan($chunk,$hz[$track],@(7200))
+                $scan = [ReplayMarker]::Scan($chunk,[int[]]$tones,@(7200))
                 $foreign = [math]::Max($foreign,$scan[0])
                 $minSeek[$j] = [math]::Min([double]$minSeek[$j],[math]::Min($scan[1],$scan[2]))
                 $maxSeek[$j] = [math]::Max([double]$maxSeek[$j],[math]::Max($scan[1],$scan[2]))
@@ -236,6 +253,6 @@ function Test-MarkerCase([string]$Case) {
     [pscustomobject]@{Case=$Case; Streams=$tracks.Count; MaxSkewMs=$worst/48; MaxSeekMs=$worstSeek/48; ForeignRatio=$foreign}
 }
 
-foreach ($case in @('warm','0','1','2','3','4','5','6','7') + $names) {
+foreach ($case in @('warm','0','1','2','3','4','5','6','7','mix5','mix6','mix7') + $names) {
     Test-MarkerCase $case
 }

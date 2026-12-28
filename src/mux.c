@@ -114,12 +114,16 @@ typedef struct {
     uint8_t asc[2];
 } Audio;
 _Static_assert(sizeof(Audio) == 16, "Rust Audio layout");
-static const char *const labels[] = { "Game", "Microphone", "Discord" };
+enum { PLAYBACK_MIX = 3, AUDIO_LIMIT = 4 };
+static const char *const labels[] = { "Game", "Microphone", "Discord", "Playback Mix" };
 
 static int valid_audio(const Audio *a, uint32_t n, int video) {
-    if (n > 3 || (!video && n != 1)) return 0;
+    if (n > AUDIO_LIMIT || (!video && n != 1)) return 0;
+    const uint32_t first_source = (n && a[0].source == PLAYBACK_MIX) ? 1 : 0;
+    if (first_source && (!video || n < 3)) return 0;
     for (uint32_t i = 0; i < n; ++i) {
-        if (a[i].source >= 3 || (i && a[i-1].source >= a[i].source)
+        if ((i >= first_source && a[i].source >= PLAYBACK_MIX)
+            || (i > first_source && a[i-1].source >= a[i].source)
             || a[i].asc[0] != 0x11 || a[i].asc[1] != 0x90 || !a[i].units
             || a[i].units > 302*48000/1024 || a[i].start_sample > 302*48000 - 1024*a[i].units
             || (!video && (a[i].start_sample || a[i].units > 703))) return 0;
@@ -172,7 +176,7 @@ static int add_audio(AVFormatContext *fmt, const Audio *a, int first) {
     p->profile = AV_PROFILE_AAC_LOW;
     p->sample_rate = 48000;
     p->frame_size = 1024;
-    p->bit_rate = 128000;
+    p->bit_rate = a->source == PLAYBACK_MIX ? 160000 : 128000;
     av_channel_layout_default(&p->ch_layout, 2);
     p->extradata = av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!p->extradata) return AVERROR(ENOMEM);
@@ -411,8 +415,8 @@ static int seek_audio(AVFormatContext *fmt, AVCodecContext *ctx, AVPacket *packe
 // One decoder per audio stream. Check full decode before seeking.
 static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint32_t n,
                        const Control *control) {
-    AVCodecContext *ctx[3] = {0};
-    uint32_t seen[3] = {0};
+    AVCodecContext *ctx[AUDIO_LIMIT] = {0};
+    uint32_t seen[AUDIO_LIMIT] = {0};
     AVPacket *p = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
@@ -483,7 +487,7 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
 invalid:
     ret = AVERROR_INVALIDDATA;
 done:
-    for (unsigned i = 0; i < 3; ++i) avcodec_free_context(&ctx[i]);
+    for (unsigned i = 0; i < AUDIO_LIMIT; ++i) avcodec_free_context(&ctx[i]);
     av_packet_free(&p);
     av_frame_free(&frame);
     return ret;

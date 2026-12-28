@@ -68,6 +68,10 @@ fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
     click(&mut app, ADAPTIVE)?;
     assert!(app.draft.adaptive);
     click(&mut app, RECORDING)?;
+    assert!(!app.draft.mix_discord);
+    click(&mut app, MIX_DISCORD)?;
+    assert!(app.draft.mix_discord);
+    assert_eq!(app.draft.enabled, [true, false, false]);
     click(&mut app, GAME)?;
     assert_eq!(app.draft.enabled, [false; 3]);
     click(&mut app, APPLY)?;
@@ -176,6 +180,9 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     pump_until(&mut app, |a| a.status.video && a.status.audio)?;
     assert!(!app.status.source.is_empty());
     assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    assert!(!enabled(&app.form, MIX_DISCORD)?);
+    app.command(MIX_DISCORD)?;
+    assert!(!app.draft.mix_discord);
     app.form.text(HISTORY, "15")?;
     click(&mut app, APPLY)?;
     pump_until(&mut app, |a| a.status.history == 15)?;
@@ -208,6 +215,7 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     pump_until(&mut app, |a| a.worker.is_none())?;
     assert!(!enabled(&app.form, VIDEO)? && !enabled(&app.form, AUDIO)?);
     assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    assert!(enabled(&app.form, MIX_DISCORD)?);
     let mut buffer = [0_u16; 256];
     let notice = app.form.control(NOTICE)?;
     // SAFETY: read a test-only child into a bounded stack buffer.

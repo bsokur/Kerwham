@@ -2,14 +2,16 @@
 # Exercise the Windows playback engine separately from the decoded PCM tests.
 # JSON lines describe actual player selections and transport, never audible output.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $Directory)
+param([Parameter(Mandatory)][string] $Directory, [switch] $ReplayMix)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # The .NET Framework in Windows PowerShell supplies the built-in WinRT projection.
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $shell -NoProfile -NonInteractive -File $PSCommandPath -Directory $Directory
+    $options = @()
+    if ($ReplayMix) { $options += '-ReplayMix' }
+    & $shell -NoProfile -NonInteractive -File $PSCommandPath -Directory $Directory @options
     if ($LASTEXITCODE) { throw 'Windows player inspection failed.' }
     return
 }
@@ -53,6 +55,15 @@ function Test-MarkerSeek($Player, $Item, [int]$Index, [double]$Marker) {
 
 function Test-PlayerFile([string]$Name, [int]$Audio, [double]$Seconds, [double[]]$Markers) {
     $path = Join-Path $folder.FullName "Kerwham-M0b-$Name"
+    if ($ReplayMix) {
+        $case = [IO.Path]::GetFileNameWithoutExtension($Name)
+        $files = @(Get-ChildItem -LiteralPath (Join-Path $folder.FullName $case) -File)
+        if ($files.Count -ne 1 -or $files[0].Extension -ne '.mp4' -or
+            ($files[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected one synthetic replay for $Name."
+        }
+        $path = $files[0].FullName
+    }
     $video = [int]$Name.EndsWith('.mp4')
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $Name." }
     $source = $null
@@ -79,6 +90,12 @@ function Test-PlayerFile([string]$Name, [int]$Audio, [double]$Seconds, [double[]
         $tracks = @($list | ForEach-Object {
             [ordered]@{Id=$_.Id; Label=$_.Label; Name=$_.Name; Bitrate=$_.GetEncodingProperties().Bitrate}
         })
+        # Windows can leave handler names blank and enumerate streams in
+        # another order. Only the generated playback mix is 160 kb/s.
+        if ($ReplayMix -and ($tracks[$default].Bitrate -lt 150000 -or
+            @($tracks | Where-Object { $_.Bitrate -ge 150000 }).Count -ne 1)) {
+            throw "Windows did not select the unique playback mix for $Name."
+        }
         # Exercise the player's own choice before setting any explicit selection.
         $results = [ordered]@{}
         $indices = @($default)
@@ -101,6 +118,14 @@ function Test-PlayerFile([string]$Name, [int]$Audio, [double]$Seconds, [double[]
 
 $library = Get-Item -LiteralPath "$env:SystemRoot\System32\Windows.Media.Playback.MediaPlayer.dll"
 [ordered]@{Player=$library.Name; Version=$library.VersionInfo.ProductVersion; Muted=$true} | ConvertTo-Json -Compress
+if ($ReplayMix) {
+    foreach ($case in 'warm','3','7','mix5','mix6','mix7') {
+        $count = if ($case -in 'warm','7','mix7') { 4 } else { 3 }
+        $duration = if ($case -eq 'warm') { 12 } else { 15 }
+        Test-PlayerFile "$case.mp4" $count $duration @(1,6,11)
+    }
+    return
+}
 foreach ($mask in 0..7) {
     $count = @(1,2,4 | Where-Object { $mask -band $_ }).Count
     Test-PlayerFile "$mask.mp4" $count 30 @(1,6,11,16,21,26)

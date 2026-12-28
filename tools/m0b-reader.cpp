@@ -142,7 +142,7 @@ struct Bin {
 
 // Seek before the pulse. Decode a fixed 500 ms window at original sample
 // times so a delayed source cannot pass by resetting the first PCM PTS to 0.
-static bool pulse(IMFSourceReader* reader, DWORD stream, int tone, int ms) {
+static bool pulse(IMFSourceReader* reader, DWORD stream, int tones, int ms) {
     PROPVARIANT start{};
     start.vt = VT_I8;
     start.hVal.QuadPart = (ms - 250) * 10000LL;
@@ -181,25 +181,29 @@ static bool pulse(IMFSourceReader* reader, DWORD stream, int tone, int ms) {
     if (!complete) throw E_UNEXPECTED;
     bool ok = true;
     for (int ch = 0; ch < 2; ++ch) {
-        double expected = 0, other = 0;
-        for (const auto& bin : bins) {
-            expected = std::max(expected, bin.level(ch, tone));
-            for (int f = 0; f < 3; ++f)
-                if (f != tone) other = std::max(other, bin.level(ch, f));
+        double peaks[3]{}, other = 0;
+        for (int f = 0; f < 3; ++f) {
+            for (const auto& bin : bins)
+                peaks[f] = std::max(peaks[f], bin.level(ch, f));
+            if (!(tones & (1 << f))) other = std::max(other, peaks[f]);
         }
-        int first = 0;
-        while (first < 50 && bins[first].level(ch, tone) < expected / 2) ++first;
-        const int delta = first * 10 - 250;
-        const double ratio = other / std::max(expected, 1e-9);
-        std::printf(" %dms/ch%d=%+dms,%.4f", ms, ch, delta, ratio);
-        if (std::abs(delta) > 50 || expected < 0.01 || ratio > 0.1) ok = false;
+        for (int tone = 0; tone < 3; ++tone) {
+            if (!(tones & (1 << tone))) continue;
+            const double expected = peaks[tone];
+            int first = 0;
+            while (first < 50 && bins[first].level(ch, tone) < expected / 2) ++first;
+            const int delta = first * 10 - 250;
+            const double ratio = other / std::max(expected, 1e-9);
+            std::printf(" %dms/ch%d/%dHz=%+dms,%.4f", ms, ch, hz[tone], delta, ratio);
+            if (std::abs(delta) > 50 || expected < 0.01 || ratio > 0.1) ok = false;
+        }
     }
     return ok;
 }
 
 static bool inspect(const path& file, const wchar_t* name, DWORD audioCount, DWORD index,
-                    int tone, int count, int first) {
-    std::printf("%ls expected=%dHz", name, hz[tone]);
+                    int tones, int count, int first) {
+    std::printf("%ls expected_mask=%d", name, tones);
     ComPtr<IMFSourceReader> reader;
     check(MFCreateSourceReaderFromURL(file.c_str(), nullptr, &reader));
     // The Windows MP4 source can enumerate tracks in reverse mux order.
@@ -213,6 +217,11 @@ static bool inspect(const path& file, const wchar_t* name, DWORD audioCount, DWO
     BOOL selected = FALSE;
     check(reader->GetStreamSelection(stream, &selected));
     std::printf(" stream=%lu initially_selected=%d", stream, selected);
+    // A mix has multiple tones. Require Windows to select it unaided.
+    if ((tones & (tones - 1)) && !selected) {
+        std::puts(" FAIL");
+        return false;
+    }
     check(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE));
     check(reader->SetStreamSelection(stream, TRUE));
     ComPtr<IMFMediaType> type;
@@ -228,7 +237,7 @@ static bool inspect(const path& file, const wchar_t* name, DWORD audioCount, DWO
         MFGetAttributeUINT32(pcm.Get(), MF_MT_AUDIO_BLOCK_ALIGNMENT, 0) != 4) throw E_UNEXPECTED;
     bool ok = true;
     for (int i = 0; i < count; ++i)
-        ok &= pulse(reader.Get(), stream, tone, first + i * 5000);
+        ok &= pulse(reader.Get(), stream, tones, first + i * 5000);
     std::puts(ok ? " PASS" : " FAIL");
     return ok;
 }
@@ -251,16 +260,20 @@ static bool verify(const path& folder, bool replay, bool realtime) {
     if (!folder.is_absolute() || GetDriveTypeW(folder.root_path().c_str()) != DRIVE_FIXED)
         throw E_INVALIDARG;
     bool ok = true;
-    for (int slot = replay ? -1 : 0; slot < 8; ++slot) {
-        const int mask = slot < 0 ? 7 : slot;
-        const std::wstring name = slot < 0 ? L"warm.mp4" : std::to_wstring(mask) + L".mp4";
+    for (int slot = replay ? -1 : 0; slot < (replay ? 11 : 8); ++slot) {
+        const bool includeDiscord = slot >= 8;
+        const int mask = slot < 0 ? 7 : (includeDiscord ? slot - 3 : slot);
+        const int mix = includeDiscord ? mask : (replay && (mask & 3) == 3 ? 3 : 0);
+        const std::wstring name = slot < 0 ? L"warm.mp4" :
+            (includeDiscord ? L"mix" : L"") + std::to_wstring(mask) + L".mp4";
         const auto file = fixture(folder, name, replay);
         ok &= video(file, name, replay);
-        const DWORD tracks = (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1);
+        const DWORD tracks = (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + (mix ? 1 : 0);
         DWORD index = 0;
+        if (mix) ok &= inspect(file, name.c_str(), tracks, index++, mix, 3, 1000);
         for (int f = 0; f < 3; ++f) {
             if (mask & (1 << f))
-                ok &= inspect(file, name.c_str(), tracks, index++, f, replay ? 3 : 6,
+                ok &= inspect(file, name.c_str(), tracks, index++, 1 << f, replay ? 3 : 6,
                               !replay && f == 2 ? 1120 : 1000);
         }
     }
@@ -272,12 +285,12 @@ static bool verify(const path& folder, bool replay, bool realtime) {
         for (int f = 0; f < 3; ++f) {
             const int offset = ((144*f - cut) % 1024 + 1024) % 1024;
             const int first = 1000 - (offset + 24) / 48;
-            ok &= inspect(fixture(folder, labels[f], true), labels[f], 1, 0, f, 3, first);
+            ok &= inspect(fixture(folder, labels[f], true), labels[f], 1, 0, 1 << f, 3, first);
         }
         return ok;
     }
     const auto single = [&](const wchar_t* name, int tone, int count, int first) {
-        return inspect(fixture(folder, name, false), name, 1, 0, tone, count, first);
+        return inspect(fixture(folder, name, false), name, 1, 0, 1 << tone, count, first);
     };
     // F9 origin is the first complete AU at/after 15 s. Subtract offsets
     // of 304, 896 and 512 samples respectively and round to the nearest ms.

@@ -15,6 +15,8 @@ use std::{path::Path, time::SystemTime};
 pub(crate) const RESERVE: usize = 4 * 1024 * 1024 + 64 + 65_536;
 const RATE: i64 = 48_000;
 const UNIT: i64 = 1_024;
+// Mirrors the playback-only handler in mux.c. Never a selectable F9 source.
+const PLAYBACK_MIX: u32 = 3;
 
 fn relative(time: Time, origin: Time) -> Result<i64, Error> {
     time.0
@@ -35,21 +37,26 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
         }
         Save::Audio(_) => 0,
     };
-    let mut tracks = Vec::with_capacity(3);
-    for source in Source::ALL {
-        let asc = job.format().audio(source);
+    let mut tracks = Vec::with_capacity(4);
+    let mix = (
+        Track::Mix,
+        PLAYBACK_MIX,
+        job.format().has_mix().then_some([0x11, 0x90]),
+    );
+    let sources = Source::ALL.map(|s| (Track::Audio(s), s as u32, job.format().audio(s)));
+    for (track, id, asc) in std::iter::once(mix).chain(sources) {
         let enabled = match job.kind() {
             Save::Video => asc.is_some(),
-            Save::Audio(chosen) => source == chosen,
+            Save::Audio(chosen) => track == Track::Audio(chosen),
         };
-        let info = job.track_info(Track::Audio(source));
+        let info = job.track_info(track);
         if enabled != info.is_some() {
             return Err(Error::NoAudio);
         }
         if let Some((first, count)) = info {
             let offset = relative(first, origin)?;
             tracks.push(Audio {
-                source: source as u32,
+                source: id,
                 start_sample: u32::try_from((offset * RATE + SECOND / 2) / SECOND)
                     .map_err(|_| Error::Clock)?,
                 units: u32::try_from(count).map_err(|_| Error::NoAudio)?,
@@ -136,29 +143,33 @@ fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
 
 fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
     let origin = job.range().start();
-    let mut sent = [0; 3];
+    let mut sent = [0; 4];
     while let Some(packet) = job.front() {
         check_cancel(job)?;
         let pts = relative(packet.pts(), origin)?;
         let end = relative(packet.end(), origin)?;
-        match packet.track() {
-            Track::Video => output
+        let audio_id = match packet.track() {
+            Track::Video => None,
+            Track::Audio(s) => Some(s as u32),
+            Track::Mix => Some(PLAYBACK_MIX),
+        };
+        if let Some(id) = audio_id {
+            let (i, header) = output
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, h)| h.source == id)
+                .ok_or(Error::NoAudio)?;
+            let stream = u32::from(output.video > 0) + i as u32;
+            let (start, duration) = audio_time(header, sent[i], pts, end)?;
+            output
                 .mux
-                .write(0, packet.bytes(), pts, end - pts, packet.idr())?,
-            Track::Audio(source) => {
-                let (i, header) = output
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, h)| h.source == source as u32)
-                    .ok_or(Error::NoAudio)?;
-                let stream = u32::from(output.video > 0) + i as u32;
-                let (start, duration) = audio_time(header, sent[i], pts, end)?;
-                output
-                    .mux
-                    .write(stream, packet.bytes(), start, duration, true)?;
-                sent[i] += 1;
-            }
+                .write(stream, packet.bytes(), start, duration, true)?;
+            sent[i] += 1;
+        } else {
+            output
+                .mux
+                .write(0, packet.bytes(), pts, end - pts, packet.idr())?;
         }
         // av_write_frame has returned and the padded staging packet was released.
         job.advance();

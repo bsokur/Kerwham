@@ -8,7 +8,7 @@ These ten behaviors protect the player and the source files. Chapter 30 adds the
 | R02 | Use one approved game window and only enabled, independently authorized audio sources. Display active sources. Never substitute desktop capture or system audio. | T02 |
 | R03 | Target the configured 15 to 300 seconds. When history permits, begin at most two seconds early at a verified independent frame. Show the actual shorter duration when limited. | T03 |
 | R04 | Acknowledge either shortcut within 100 ms at p95. A held key triggers once. When the writer is occupied, report Busy. A binding conflict offers rebinding and tray controls. | T04 |
-| R05 | F8 saves H.264 MP4 with one labeled AAC stream per enabled source. Video-only is explicit. Verify before reporting success. Existing files survive every failure. | T05 |
+| R05 | F8 saves H.264 MP4 with one labeled AAC stream per enabled source and a default [playback mix](26-voice-tracks.md) when applicable. Video-only is explicit. Verify before reporting success. Existing files survive every failure. | T05 |
 | R06 | Pause, lock, sleep, source change or revoked permission stops intake and clears live history. Only a confirmed unexpected game exit may enter the frozen state in R14. | T06 |
 | R07 | Bound memory even during a stalled save. Show actual retained seconds and the reason a requested interval is unavailable. Never block the frame callback waiting for space. | T07 |
 | R08 | Preview and export use the same resolved selection. Muting all sources produces a video-only copy. Keep the source byte-for-byte unchanged. | T08 |

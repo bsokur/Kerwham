@@ -15,6 +15,8 @@ Represent session time as checked, signed 100-nanosecond ticks. Keep durations, 
 
 Give each enabled source its own bounded conversion state and Media Foundation AAC encoder. Convert to 48 kHz stereo PCM16, then AAC-LC at 128 kb/s per source. Retain raw access units and AudioSpecificConfig. One 1,024-frame unit spans about 21.33 ms.
 
+For the [F8 playback mix](26-voice-tracks.md), take complete clock-corrected PCM blocks before compression. Align to the latest contributing input origin, rounding each offset once to the nearest sample frame. Average each channel in 32-bit arithmetic with fixed weights and encode the result once at 160 kb/s. Bound each contributor to ten queued blocks and stop on overflow. Discard queues, partial blocks and the extra encoder with that generation. F8 copies the resulting AAC packets.
+
 Calculate durations by differencing cumulative sample positions. Compare each device clock to QPC and correct gradual drift with bounded resampling. Handle valid silence as zeros without reading a silent pointer. Bound gap filling by confirmed live time. Never manufacture coverage for a missing source. Invalidate the generation on an unrecoverable discontinuity, clock jump or source loss.
 
 ## Sync proof

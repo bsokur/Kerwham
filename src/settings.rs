@@ -18,6 +18,8 @@ pub(crate) struct Settings {
     pub(crate) video_key: u8,
     pub(crate) audio_key: u8,
     pub(crate) enabled: [bool; 3],
+    // Playback preference only. Voice capture permissions are never persisted.
+    pub(crate) mix_discord: bool,
     pub(crate) chosen: Source,
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
@@ -36,6 +38,7 @@ impl Settings {
             video_key: 8,
             audio_key: 9,
             enabled: [true, false, false],
+            mix_discord: false,
             chosen: Source::Game,
             folder,
             limit_gib: 0,
@@ -95,10 +98,13 @@ impl Settings {
     }
 
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
-        let tracks = self.enabled.into_iter().map(u8::from).sum();
-        let ticks = Policy::new(self.history, self.grace)?.estimate(
+        let sources = self.enabled.into_iter().map(u8::from).sum::<u8>();
+        let mixed = crate::live_audio::mix_sources(self.enabled, self.mix_discord).is_some();
+        let ticks = Policy::new(self.history, self.grace)?.estimate_replay(
             u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
-            tracks,
+            sources,
+            mixed,
+            self.quality.fps(),
             Limits::new(PAYLOAD, 65_536)?,
         )?;
         u16::try_from(ticks / SECOND).map_err(|_| INVALID)
@@ -140,6 +146,7 @@ impl Settings {
         for game in &self.games {
             text.push_str(&format!("game={}\n", game.encode()));
         }
+        text.push_str(&format!("mix_discord={}\n", self.mix_discord));
         if text.len() > MAX_BYTES {
             return Err(INVALID);
         }
@@ -172,6 +179,7 @@ impl Settings {
             video_key: field("video=")?.parse().map_err(|_| INVALID)?,
             audio_key: field("audio=")?.parse().map_err(|_| INVALID)?,
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
+            mix_discord: false,
             chosen: match field("choice=")? {
                 "game" => Source::Game,
                 "mic" => Source::Microphone,
@@ -254,6 +262,13 @@ impl Settings {
                 settings.games.push(Game::decode(encoded)?);
             }
         }
+        if let Some(mix) = lines.next() {
+            settings.mix_discord = mix
+                .strip_prefix("mix_discord=")
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+        }
         if lines.next().is_some() {
             return Err(INVALID);
         }
@@ -277,13 +292,13 @@ mod tests {
         s.enabled = [true; 3];
         assert!(s.estimate_seconds()? < game_only && game_only < 300);
         s.quality = Quality::Economy;
-        assert_eq!(s.estimate_seconds()?, 300);
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 4_544_000) as u16);
         s.quality = Quality::Custom {
             height: 720,
             fps: 60,
             mbps: 20,
         };
-        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 20_384_000) as u16);
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 20_544_000) as u16);
         for (history, grace, video_key, audio_key) in [
             (14, 0, 1, 2),
             (301, 0, 1, 2),
@@ -317,6 +332,29 @@ mod tests {
     }
 
     #[test]
+    fn estimate_charges_only_derived_playback_tracks() -> Result<(), Error> {
+        let mut s = Settings::defaults(env::temp_dir());
+        s.history = 300;
+        s.enabled = [true, false, true];
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_256_000) as u16);
+        s.mix_discord = true;
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_416_000) as u16);
+        s.mix_discord = false;
+        s.enabled = [true, true, false];
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_416_000) as u16);
+        s.enabled = [true; 3];
+        for (fps, seconds) in [(30, 300), (60, 264)] {
+            s.quality = Quality::Custom {
+                height: 720,
+                fps,
+                mbps: 1,
+            };
+            assert_eq!(s.estimate_seconds()?, seconds);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preferences_round_trip_without_voice_consent() -> Result<(), Error> {
         let dir = env::temp_dir().join(format!("Kerwham-記録-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -329,6 +367,10 @@ mod tests {
         let legacy = saved.split_once("limit=").ok_or(INVALID)?.0;
         fs::write(&path, legacy)?;
         assert_eq!(Settings::load(&path, dir.clone())?, s);
+        let before_mix = saved.split_once("mix_discord=").ok_or(INVALID)?.0;
+        fs::write(&path, before_mix)?;
+        assert!(!Settings::load(&path, dir.clone())?.mix_discord);
+        s.mix_discord = true;
         s.chime = true;
         s.quality = Quality::Custom {
             height: 1080,
@@ -395,6 +437,10 @@ mod tests {
                 .replace("quality=standard", "quality=720,30,1,1")
                 .into_bytes(),
             valid.replace("adaptive=false", "adaptive=1").into_bytes(),
+            valid
+                .replace("mix_discord=false", "mix_discord=1")
+                .into_bytes(),
+            format!("{valid}mix_discord=true\n").into_bytes(),
             format!("{valid}mic=true\n").into_bytes(),
             valid.trim_end().as_bytes().to_vec(),
             vec![0xff],

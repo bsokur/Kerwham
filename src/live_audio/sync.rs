@@ -1,6 +1,6 @@
 //! Synthetic PCM at the WASAPI packet boundary. No endpoint or window is
 //! opened. A five-second hardware-encoded fixture is repeated from its IDR.
-use super::{Pipeline, SECOND};
+use super::{Mixer, Pipeline, SECOND, mix_sources};
 use crate::{Error, avc::Avc, hardware, qpc, replay_writer};
 use kerwham::{Format, Key, Limits, Outcome, Policy, Replay, Sample, Save, Source, Time, Track};
 use std::{
@@ -70,6 +70,7 @@ impl Device {
     fn ingest(
         &mut self,
         replay: &mut Replay,
+        mut mixer: Option<&mut Mixer>,
         origin: i64,
         until: i64,
         now: i64,
@@ -94,17 +95,11 @@ impl Device {
                 origin + self.time,
                 now,
                 &pcm,
-                |source, pts, duration, bytes| {
-                    self.units += 1;
+                mixer.as_deref_mut(),
+                |track, pts, duration, bytes| {
+                    self.units += u64::from(track != Track::Mix);
                     let t = Time(pts);
-                    replay.push(Sample::new(
-                        KEY,
-                        Track::Audio(source),
-                        t,
-                        t,
-                        duration,
-                        bytes,
-                    ))?;
+                    replay.push(Sample::new(KEY, track, t, t, duration, bytes))?;
                     Ok(())
                 },
             )?;
@@ -151,11 +146,24 @@ fn finished(
     Ok(())
 }
 
-fn run(root: &Path, video: &Pattern, mask: u8, realtime: bool) -> Result<(), Error> {
+fn run(
+    root: &Path,
+    video: &Pattern,
+    mask: u8,
+    realtime: bool,
+    mix_discord: bool,
+) -> Result<(), Error> {
     let mut replay = Replay::new(Limits::new(100 * 1024 * 1024, 65_536)?);
     let asc = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some([0x11, 0x90]));
+    let contributors = mix_sources(asc.map(|a| a.is_some()), mix_discord);
+    let mut mixer = contributors.map(Mixer::new).transpose()?;
+    let format = Format::new(KEY, [1920, 1080], &video.avcc, asc)?;
     replay.start(
-        Format::new(KEY, [1920, 1080], &video.avcc, asc)?,
+        if mixer.is_some() {
+            format.with_mix()?
+        } else {
+            format
+        },
         Policy::new(15, 0)?,
     )?;
     let mut devices = Source::ALL
@@ -199,9 +207,9 @@ fn run(root: &Path, video: &Pattern, mask: u8, realtime: bool) -> Result<(), Err
             frame += 1;
         }
         for device in &mut devices {
-            device.ingest(&mut replay, origin, horizon, now)?;
+            device.ingest(&mut replay, mixer.as_mut(), origin, horizon, now)?;
         }
-        if step == 1220 && mask == 7 {
+        if step == 1220 && mask == 7 && !mix_discord {
             warm = Some(save(
                 &mut replay,
                 &root.join("warm"),
@@ -228,15 +236,20 @@ fn run(root: &Path, video: &Pattern, mask: u8, realtime: bool) -> Result<(), Err
         start.elapsed(),
         devices.iter().map(|d| d.units).collect::<Vec<_>>()
     );
+    let case = if mix_discord {
+        format!("mix{mask}")
+    } else {
+        mask.to_string()
+    };
     let video_save = save(
         &mut replay,
-        &root.join(mask.to_string()),
+        &root.join(case),
         Save::Video,
         end,
         start.elapsed(),
     )?;
     finished(&mut replay, video_save)?;
-    if mask == 7 {
+    if mask == 7 && !mix_discord {
         for source in Source::ALL {
             let audio_save = save(
                 &mut replay,
@@ -263,9 +276,12 @@ fn synthetic_sync_matrix() -> Result<(), Error> {
         println!("Synthetic sync directory {}", dir.display());
     }
     let video = pattern()?;
-    run(&dir, &video, 7, realtime_requested())?;
+    run(&dir, &video, 7, realtime_requested(), false)?;
     for mask in 0..7 {
-        run(&dir, &video, mask, false)?;
+        run(&dir, &video, mask, false, false)?;
+    }
+    for mask in [5, 6, 7] {
+        run(&dir, &video, mask, false, true)?;
     }
     if !retain_fixtures() {
         fs::remove_dir(dir)?;

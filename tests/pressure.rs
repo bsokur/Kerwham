@@ -110,7 +110,7 @@ fn long_replay() -> Result<(), Error> {
     assert_eq!(range.start(), Time(228 * SECOND));
     assert_eq!(range.end(), cutoff);
     assert_eq!(range.shortage(), Some(Shortage::Capacity));
-    let mut counts = [0; 4];
+    let mut counts = [0; 5];
     let mut pts = range.start();
     let mut pinned = 0;
     r.pause();
@@ -122,6 +122,7 @@ fn long_replay() -> Result<(), Error> {
         let slot = match v.track() {
             Track::Video => 0,
             Track::Audio(s) => 1 + s as usize,
+            Track::Mix => 4,
         };
         counts[slot] += 1;
         pinned += v.bytes().len();
@@ -133,12 +134,61 @@ fn long_replay() -> Result<(), Error> {
         r.take_receipt().map(|x| (x.id(), x.outcome())),
         Some((id, Outcome::Drained))
     );
-    assert_eq!(counts, [4320, 3374, 3374, 3374]);
+    assert_eq!(counts, [4320, 3374, 3374, 3374, 0]);
     assert_eq!(r.usage(), Usage::default());
     mark("released", &r);
     println!(
         "peak={peak} peak_records={peak_records} copied={copied} counts={counts:?} replay={recording:?} latch_and_seal={elapsed:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn three_sources_and_mix_hit_record_limit_before_payload_limit() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    let format = Format::new(KEY, [1920, 1080], AVCC, [Some([0x11, 0x90]); 3])?.with_mix()?;
+    let policy = Policy::new(300, 30)?;
+    r.start(format, policy)?;
+    // Tiny synthetic packets isolate the record ceiling. One IDR per second.
+    let mut unit = 0;
+    let tick = |u: i64| u * 1024 * SECOND / 48_000;
+    for i in 0..18_000_i64 {
+        let frame = if i % 60 == 0 {
+            [0, 0, 0, 2, 0x65, 0xb8]
+        } else {
+            [0, 0, 0, 2, 0x41, 0xe0]
+        };
+        let end = (i + 1) * SECOND / 60;
+        submit(&mut r, Track::Video, i * SECOND / 60, end, &frame)?;
+        while tick(unit) < end {
+            let start = tick(unit);
+            unit += 1;
+            for s in Source::ALL {
+                submit(&mut r, Track::Audio(s), start, tick(unit), &[1])?;
+            }
+            submit(&mut r, Track::Mix, start, tick(unit), &[2])?;
+        }
+        assert!(r.usage().records() <= 65_536);
+    }
+    let range = r.coverage(Save::Video)?;
+    assert_eq!(range.shortage(), Some(Shortage::Capacity));
+    assert_eq!(range.start(), Time(36 * SECOND));
+    assert_eq!(range.end(), Time(300 * SECOND));
+    assert_eq!(
+        policy.estimate_replay(1, 3, true, 60, Limits::default())? / SECOND,
+        range.ticks() / SECOND
+    );
+    assert!(r.usage().bytes() < 1_000_000);
+    r.request(Save::Video, range.end(), Duration::ZERO)?;
+    let job = r.seal(Duration::ZERO)?;
+    for s in Source::ALL {
+        assert_eq!(job.track_info(Track::Audio(s)), job.track_info(Track::Mix));
+    }
+    assert_eq!(job.track_info(Track::Mix).map(|(_, n)| n), Some(12_374));
+    r.pause();
+    assert_eq!(r.usage().records(), 65_336);
+    drop(job);
+    assert_eq!(r.usage(), Usage::default());
     Ok(())
 }
 

@@ -406,22 +406,30 @@ impl Form {
             HINT,
             "Game audio can include in-game voices.",
             432,
-            215,
+            211,
             333,
-            22,
+            20,
             1,
         )?;
-        button(GAME, "Game audio", 432, 243, 160, 34)?;
-        button(DISCORD, "Discord", 604, 243, 160, 34)?;
-        button(MIC, "Microphone", 432, 286, 332, 34)?;
         label(
             NOTE,
-            "Mic and desktop Discord reset on exit.",
+            "Mic and Discord turn off when you quit.",
+            432,
+            231,
+            334,
+            20,
+            1,
+        )?;
+        button(GAME, "Game audio", 432, 253, 160, 32)?;
+        button(DISCORD, "Discord", 604, 253, 160, 32)?;
+        button(MIC, "Microphone", 432, 291, 332, 32)?;
+        button(
+            MIX_DISCORD,
+            "Include Discord in default mix",
             432,
             329,
-            334,
-            22,
-            1,
+            332,
+            32,
         )?;
         button(TRACK, "Save sound from", 432, 367, 332, 36)?;
         label(24, "Clips folder", 44, 445, 412, 24, 0)?;

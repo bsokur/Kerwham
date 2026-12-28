@@ -10,8 +10,8 @@ use std::{
     ptr::{self, NonNull},
 };
 
-/// Ordered by source (0 Game, 1 Microphone, 2 Discord). The verifier
-/// expects exactly these raw AAC units and offsets on the 48 kHz clock.
+/// Optional playback mix (3) followed by 0 Game, 1 Microphone, 2 Discord.
+/// The verifier expects these exact raw AAC units and offsets at 48 kHz.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Audio {
@@ -24,7 +24,7 @@ pub(crate) struct Audio {
 fn track_count(tracks: &[Audio]) -> Result<u32, Error> {
     u32::try_from(tracks.len())
         .ok()
-        .filter(|&n| n <= 3)
+        .filter(|&n| n <= 4)
         .ok_or(Error::InvalidSize)
 }
 
@@ -325,6 +325,33 @@ mod tests {
             Mux::new(create()?, &[1, 2], &[]),
             Err(Error::Native("container header", _))
         ));
+        let mix = Audio {
+            source: 3,
+            ..MICROPHONE
+        };
+        let game = Audio {
+            source: 0,
+            ..MICROPHONE
+        };
+        assert!(matches!(
+            Mux::new(create()?, &[], &[mix]),
+            Err(Error::Native("container header", _))
+        ));
+        let avcc = [
+            1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
+        ];
+        for invalid in [
+            &[mix, game][..],
+            &[game, mix, MICROPHONE],
+            &[mix, mix, game],
+            &[mix, MICROPHONE, game],
+            &[mix, game, MICROPHONE, MICROPHONE],
+        ] {
+            assert!(matches!(
+                Mux::replay(create()?, &avcc, invalid, [1920, 1080]),
+                Err(Error::Native("container header", _))
+            ));
+        }
         assert!(matches!(
             verify(create()?, 1, &[]),
             Err(Error::Native("container metadata", _))

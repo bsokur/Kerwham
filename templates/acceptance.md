@@ -49,7 +49,7 @@ All times are relative to a synthetic session origin. Give every packet a track 
 | F9 during warm-up | At 8 seconds of audio with no usable video start, select Discord | File contains only complete Discord audio for the available span. F8 remains unavailable. |
 | Crash while saving | F8 sealed before a crash. F9 retried after writer completion but before the 30 s deadline | First job finishes. F9 uses its original frozen track cutoff. Expiry remains unchanged. |
 | Privacy race | Trigger Pause or lock with 12 seconds remaining, then send a late callback and hotkey | Frozen data is cleared immediately. No new successful save or automatic restart. |
-| Muxing matrix | Game, microphone and Discord each on and off in all combinations | Zero to three independent tracks. Only the first enabled track defaults. Distinct markers decode separately. |
+| Muxing matrix | Game, microphone and Discord in all combinations, with and without Discord in the F8 mix | Zero to three independent tracks. Mark only Playback Mix as default when present, otherwise the first recorded source. Verify every marker separately. |
 | Folder pressure | Two processes request 80 MB each with only 100 MB unreserved | Admit at most one reservation. Never remove existing files to make space. |
 | Adaptive boundary | Exactly 5 percent capacity skips, then over 5 percent for two full windows | First case does not change rate. Sustained overload gives one notification. Only consent permits a new 30 fps generation. |
 | Edit boundary | Distinct images and tones around both sides of a middle cut | Verify fast boundaries against the adjusted selection. Precise mode contains only requested frames and sound. |
