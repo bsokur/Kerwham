@@ -209,7 +209,7 @@ extern "C" HRESULT kw_endpoints(Endpoint* results, UINT32 capacity, UINT32* coun
     return S_OK;
 }
 
-extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, bool output, Input** out) noexcept {
+extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, bool output, HANDLE ready, Input** out) noexcept {
     if (!out || (pid != 0) == (id != nullptr) || pid == GetCurrentProcessId() || (output && !id))
         return E_INVALIDARG;
     auto audio = std::unique_ptr<Input>(new (std::nothrow) Input);
@@ -219,8 +219,14 @@ extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, bool output, Input** out
     // Shared mode converts to the same explicit PCM format for all clients.
     DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
     if (pid || output) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    if (ready) flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     hr = audio->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_time, 0, &pcm_format, nullptr);
     if (FAILED(hr)) return hr;
+    if (ready) {
+        // Borrowed until the last client interface is released by kw_audio_close.
+        hr = audio->client->SetEventHandle(ready);
+        if (FAILED(hr)) return hr;
+    }
     UINT32 frames = 0;
     hr = audio->client->GetBufferSize(&frames);
     if (FAILED(hr)) return hr;

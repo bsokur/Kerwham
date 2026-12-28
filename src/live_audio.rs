@@ -109,6 +109,11 @@ impl Stream {
         Ok(())
     }
 
+    pub(crate) fn wait(&self) -> Result<(), Error> {
+        self.input.wait()?;
+        Ok(())
+    }
+
     pub(crate) fn pump(
         &mut self,
         scratch: &mut [i16],

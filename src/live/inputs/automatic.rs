@@ -263,7 +263,7 @@ fn read(
     if cancelled() || !unlocked() {
         return Ok(());
     }
-    let mut input = Input::process(target.pid())?;
+    let mut input = Input::notified_process(target.pid())?;
     Process::separate(&pinned)?;
     if cancelled() || !unlocked() {
         return Ok(());
@@ -277,7 +277,7 @@ fn read(
             if qpc()?.saturating_sub(last) > SECOND / 2 {
                 return Err(Error::NoAudio);
             }
-            thread::sleep(Duration::from_millis(2));
+            input.wait()?;
             continue;
         };
         last = qpc()?;

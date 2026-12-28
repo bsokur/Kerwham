@@ -61,6 +61,7 @@ impl Bank {
     fn open(
         devices: Vec<Device>,
         plan: AudioPlan,
+        background: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut streams = Vec::with_capacity(devices.len());
@@ -72,6 +73,9 @@ impl Bank {
             let (source, input) = match device {
                 Device::Microphone(id) => (Source::Microphone, Input::microphone(&id)?),
                 Device::System(id) => (Source::Game, Input::system(&id)?),
+                Device::Process(source, pid) if background && streams.is_empty() => {
+                    (source, Input::notified_process(pid)?)
+                }
                 Device::Process(source, pid) => (source, Input::process(pid)?),
             };
             streams.push(Stream::open(source, input)?);
@@ -151,7 +155,7 @@ impl Worker {
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
                     let config = plan.automatic.take();
-                    let mut bank = Bank::open(devices, plan, cancelled)?;
+                    let mut bank = Bank::open(devices, plan, true, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
@@ -174,7 +178,9 @@ impl Worker {
                         if let Some(apps) = &mut apps {
                             apps.pump(bank.mixer.as_mut().ok_or(Error::NoAudio)?, &send)?;
                         }
-                        thread::sleep(Duration::from_millis(2));
+                        // One wake source per worker. Always drain all streams,
+                        // even when the primary one has no render session yet.
+                        bank.streams.first().ok_or(Error::NoAudio)?.wait()?;
                     }
                     Ok(())
                 })
@@ -279,6 +285,7 @@ impl Inputs {
         Ok(Self(Owner::Local(Box::new(Bank::open(
             devices,
             plan,
+            false,
             || session.controls.stopped(),
         )?))))
     }

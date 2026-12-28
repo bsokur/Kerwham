@@ -5,7 +5,12 @@ use std::{
     ffi::c_void,
     fmt,
     io::Write,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{self, NonNull},
+};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{CreateEventW, WaitForSingleObject},
 };
 use windows::core::{Error as Native, HRESULT};
 
@@ -67,7 +72,13 @@ unsafe extern "C" {
         only_default: bool,
         output: bool,
     ) -> i32;
-    fn kw_audio_open(pid: u32, id: *const u16, output: bool, out: *mut *mut c_void) -> i32;
+    fn kw_audio_open(
+        pid: u32,
+        id: *const u16,
+        output: bool,
+        ready: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
     fn kw_audio_start(input: *mut c_void) -> i32;
     fn kw_audio_poll(
         input: *mut c_void,
@@ -162,6 +173,8 @@ pub(crate) fn default_output() -> Result<String, Error> {
 /// A unique thread-bound WASAPI owner. NonNull prevents Send and Sync.
 pub(crate) struct Input {
     handle: NonNull<c_void>,
+    // Drop releases the WASAPI services before this field closes the event.
+    ready: Option<OwnedHandle>,
     output: bool,
     first: bool,
 }
@@ -170,10 +183,31 @@ impl Input {
     /// The coordinator must check the selected process identity before and
     /// after activation. Only its tree is included, never device loopback.
     pub(crate) fn process(pid: u32) -> Result<Self, Error> {
+        Self::process_client(pid, false)
+    }
+
+    pub(crate) fn notified_process(pid: u32) -> Result<Self, Error> {
+        Self::process_client(pid, true)
+    }
+
+    fn process_client(pid: u32, notify: bool) -> Result<Self, Error> {
         if pid == 0 || pid == std::process::id() {
             return Err(Error::Invalid("process identity"));
         }
-        Self::open(pid, None)
+        let ready = if notify {
+            // SAFETY: unnamed, initially clear auto-reset event. Transfer
+            // the only owned handle to Rust, including on activation failure.
+            Some(unsafe {
+                OwnedHandle::from_raw_handle(
+                    CreateEventW(None, false, false, None)
+                        .map_err(|e| Error::Native("create packet event", e))?
+                        .0,
+                )
+            })
+        } else {
+            None
+        };
+        Self::open(pid, None, ready)
     }
 
     /// Open exactly the explicitly selected endpoint, with no fallback.
@@ -192,11 +226,18 @@ impl Input {
             return Err(Error::Invalid("endpoint ID"));
         }
         let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
-        Self::open(0, Some((&wide, direction)))
+        Self::open(0, Some((&wide, direction)), None)
     }
 
-    fn open(pid: u32, device: Option<(&[u16], Direction)>) -> Result<Self, Error> {
+    fn open(
+        pid: u32,
+        device: Option<(&[u16], Direction)>,
+        ready: Option<OwnedHandle>,
+    ) -> Result<Self, Error> {
         let mut raw = ptr::null_mut();
+        let signal = ready
+            .as_ref()
+            .map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
         let (endpoint, output, stage) = match device {
             None => (ptr::null(), false, "process activation"),
             Some((id, Direction::Microphone)) => (id.as_ptr(), false, "microphone activation"),
@@ -205,13 +246,31 @@ impl Input {
         // SAFETY: Device activation borrows a terminated ID from endpoint()
         // synchronously. Process activation keeps its own COM state.
         // Success transfers one owner, failure drops all native resources.
-        let status = unsafe { kw_audio_open(pid, endpoint, output, &mut raw) };
+        // The optional event stays live through kw_audio_close on this MTA.
+        let status = unsafe { kw_audio_open(pid, endpoint, output, signal, &mut raw) };
         check(stage, status)?;
         Ok(Self {
             handle: NonNull::new(raw).ok_or(Error::Invalid("missing audio client"))?,
+            ready,
             output,
             first: true,
         })
+    }
+
+    /// Only dedicated audio workers wait. A timeout still services the
+    /// other clocks, privacy stop and stalls when this process goes quiet.
+    pub(crate) fn wait(&self) -> Result<bool, Error> {
+        let Some(event) = &self.ready else {
+            // Preserve endpoint polling for banks without a process clock.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            return Ok(false);
+        };
+        // SAFETY: exclusive MTA owner, no borrowed packet, live event.
+        match unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 12) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(Error::Native("wait for packet", Native::from_thread())),
+        }
     }
 
     pub(crate) fn is_output(&self) -> bool {
@@ -434,7 +493,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()?;
         let trial = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let mut input = Input::process(child.id())?;
+            let mut input = Input::notified_process(child.id())?;
             input.start()?;
             let mut pcm = vec![0i16; 24_000];
             let start = Instant::now();
@@ -443,6 +502,7 @@ mod tests {
             let mut samples = 0;
             let mut active = 0;
             let mut empty = 0;
+            let mut signals = 0;
             while start.elapsed() < Duration::from_secs(3) && child.try_wait()?.is_none() {
                 if let Some((time, n)) = input.poll(&mut pcm)? {
                     if time <= last {
@@ -456,14 +516,14 @@ mod tests {
                     }
                 } else {
                     empty += 1;
-                    std::thread::sleep(Duration::from_millis(2));
+                    signals += u32::from(input.wait()?);
                 }
             }
             eprintln!(
-                "WASAPI frames={samples}, 997 Hz frames={active}, empty polls={empty}, elapsed ticks={}",
+                "WASAPI frames={samples}, 997 Hz frames={active}, empty polls={empty}, signals={signals}, elapsed ticks={}",
                 last - first.unwrap_or(last)
             );
-            if active < 48_000 || last - first.unwrap_or(last) < 9_000_000 {
+            if signals == 0 || active < 48_000 || last - first.unwrap_or(last) < 9_000_000 {
                 return Err("insufficient synthetic process signal".into());
             }
             Ok(())
