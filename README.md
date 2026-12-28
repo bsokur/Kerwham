@@ -149,13 +149,23 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 
 **Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
-While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Microphone and Discord permissions reset on exit. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+
+### Remember your microphone and Discord
+
+1. In **Recording**, select your microphone and enable **Discord** if you want its audio.
+2. While idle, click **Save settings**. Kerwham asks once for each new voice input. Choose **Yes** to restore it on future launches. **No** keeps that input on for this launch only. You can still save your other preferences.
+3. Check the **Remembered** line under **Audio tracks**. Turning an input off forgets it immediately. If Kerwham warns that it couldn't update the file, retry **Save settings** before restarting. Selecting a different microphone requires a new confirmation to remember it.
+
+Saved inputs apply to manual recordings and to approved games when **Record approved games** is on, including after Windows sign-in. Saving an input leaves those startup switches unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
+
+Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. You can also click **Microphone** to forget the missing device. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags.
 
 ### F8 playback mix
 
 Before recording, open **Recording**, leave **Game audio** on and select a **Microphone**. New F8 clips play both together in players that honor the default track. If you hear only one source, select the first audio track, **Playback Mix**. Existing clips stay unchanged.
 
-To hear Discord in the mix, enable **Discord** and **Include Discord in default mix**. Choose **Save settings** to remember the mix preference. It starts off and never grants permission to record Discord. Microphone and Discord capture both reset when you quit.
+To hear Discord in the mix, enable **Discord** and **Include Discord in default mix**. Choose **Save settings** to remember the mix preference. It starts off and never grants permission to record Discord.
 
 The recorder adds a 160 kb/s stereo mix when at least two sources contribute. That costs about 2.4 MB per two minutes of replay. Otherwise the first recorded source is the default. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
 

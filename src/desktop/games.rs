@@ -27,6 +27,14 @@ impl App {
         }
     }
 
+    fn approval_audio(&self) -> String {
+        format!(
+            "This launch · {}. {}",
+            enabled_names(&self.draft),
+            self.voice_scope()
+        )
+    }
+
     pub(super) fn games_status(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
         let armed = self.watch.is_some();
@@ -89,6 +97,12 @@ impl App {
             && self.draft.automatic
             && !self.draft.games.is_empty()
         {
+            if let Err(error) = self.check_voice_ready() {
+                // The switch may already be saved. Show that detection
+                // remains paused and leave Resume available after repair.
+                self.games_status()?;
+                return Err(error);
+            }
             self.watch = Some(Watch::new(self.form.hwnd, window::INSPECT)?);
         }
         self.games_status()
@@ -128,8 +142,8 @@ impl App {
         }
     }
 
-    // Persist just this permission change. Never silently save edits to the
-    // other controls or the voice permissions for the current launch.
+    // Start from saved permissions. Approving a game must never promote
+    // this launch's microphone or Discord selection to a remembered one.
     pub(super) fn permissions(&mut self, automatic: bool, games: Vec<Game>) -> Result<(), Error> {
         let mut next = self.saved.clone();
         next.automatic = automatic;
@@ -171,8 +185,18 @@ impl App {
             }
             AUTO => {
                 let enable = !self.draft.automatic;
-                if enable && (self.worker.is_some() || !self.confirm("Record approved games automatically?",
-                    "While Kerwham is running, one verified match can start recording with your enabled audio sources. Game audio may include voices. This permission lasts until switched off.")){return Ok(())}
+                if enable
+                    && (self.worker.is_some()
+                        || !self.confirm(
+                            "Record approved games automatically?",
+                            &format!(
+                                "One verified game can start recording while Kerwham is running, including after Windows sign-in. This permission lasts until switched off.\n\n{}\n\nGame audio may include voices. Review each approval on Games.",
+                                self.approval_audio()
+                            ),
+                        ))
+                {
+                    return Ok(());
+                }
                 if !enable {
                     self.watch = None;
                     if self.automatic_session {
@@ -201,8 +225,16 @@ impl App {
                 if self.draft.games.contains(&game) {
                     return self.form.text(NOTICE, "This game is already approved.");
                 }
-                if !self.confirm("Remember this game?", &format!(
-                    "Allow future matching windows of this executable and window class when automatic recording is on?\n\n{}\n\nOnly approve a dedicated game. A browser or shared launcher can display private content.",game.label())){return Ok(())}
+                if !self.confirm(
+                    "Remember this game?",
+                    &format!(
+                        "Allow future matching windows of this executable and window class when automatic recording is on?\n\n{}\n\n{}\n\nOnly approve a dedicated game. A browser or shared launcher can display private content.",
+                        game.label(),
+                        self.approval_audio()
+                    ),
+                ) {
+                    return Ok(());
+                }
                 let current = self.worker.as_ref().ok_or(Error::Identity)?.status();
                 if current.frozen || current.game.as_deref() != Some(&game) {
                     return Err(Error::Identity);
@@ -217,11 +249,12 @@ impl App {
                 )
             }
             REVIEW => {
+                let audio = self.approval_audio();
                 let labels = self
                     .draft
                     .games
                     .iter()
-                    .map(Game::description)
+                    .map(|game| format!("{} · {audio}", game.description()))
                     .collect::<Vec<_>>();
                 let Some(i) = self.pick(REVIEW, &labels)? else {
                     return Ok(());
@@ -229,8 +262,8 @@ impl App {
                 if self.confirm(
                     "Revoke game approval?",
                     &format!(
-                        "Stop recording, clear history and revoke this approval?\n\n{}",
-                        labels[i]
+                        "Stop recording, clear history and revoke this approval?\n\n{}\n\n{audio}\n\nOther game approvals and saved voice settings stay unchanged.",
+                        self.draft.games[i].description()
                     ),
                 ) {
                     self.revoke(i)?;

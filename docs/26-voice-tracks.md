@@ -2,6 +2,12 @@
 
 Game audio starts enabled. Microphone and Discord each require a separate opt-in. Show the selected sources and explain their scope before starting. F8 saves one H.264 MP4 with one independently labeled AAC track per enabled source.
 
+## Remembering a voice input
+
+Voice inputs start off. In the desktop app, **Save settings** asks separately whether each newly enabled voice input should return on future launches. Declining keeps the selection for the current launch only. Show current and remembered sources when approving games. Explain that future recordings include automatic starts for approved games when enabled, even after Windows sign-in.
+
+Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave recording and automatic detection paused. Resolve desktop Discord again at recording time. Never restore a process ID or infer permission from a playback preference or an F9 source. Turning off an input removes its grant immediately. If the write fails, keep it off for this launch, pause detection and warn that the user must retry saving before restart.
+
 ## Default F8 playback
 
 Mix Game and Microphone when enabled. Include Discord only when recorded and **Include Discord in default mix** is on. This preference defaults off and grants no capture permission. With at least two contributors, write **Playback Mix** first and mark it as the sole default audio stream. Keep the original tracks in Game, Microphone, Discord order. With fewer contributors, omit the mix and mark the first recorded source as default if present.

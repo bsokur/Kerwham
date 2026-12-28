@@ -413,7 +413,7 @@ impl Form {
         )?;
         label(
             NOTE,
-            "Mic and Discord turn off when you quit.",
+            "Save settings to remember voice inputs.",
             432,
             231,
             334,

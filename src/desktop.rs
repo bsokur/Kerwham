@@ -8,6 +8,7 @@ mod palette;
 mod tests;
 mod theme;
 mod tray;
+mod voice;
 mod window;
 
 use crate::{
@@ -299,7 +300,7 @@ struct App {
     form: Form,
     file: PathBuf,
     draft: Settings,
-    mic: Option<(String, String)>,
+    mic: Option<voice::Endpoint>,
     status: Status,
     quitting: bool,
 }
@@ -327,6 +328,14 @@ impl Drop for App {
 }
 impl App {
     fn create(file: PathBuf, default: PathBuf) -> Result<Self, Error> {
+        Self::open_profile(file, default, voice::microphones)
+    }
+
+    fn open_profile(
+        file: PathBuf,
+        default: PathBuf,
+        devices: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
+    ) -> Result<Self, Error> {
         let (draft, notice) = match Settings::load(&file, default.clone()) {
             Ok(s) => (
                 s,
@@ -376,10 +385,12 @@ impl App {
         app.form.text(GRACE, &app.draft.grace.to_string())?;
         app.form.text(LIMIT, &app.draft.limit_gib.to_string())?;
         app.form.page(RECORDING)?;
+        let restored = app.resolve_microphone(devices);
         app.form.text(NOTICE, &notice)?;
         app.preferences()?;
         app.sync()?;
-        if let Err(error) = app.arm() {
+        if let Err(error) = restored.and_then(|()| app.arm()) {
+            app.games_status()?;
             app.form.text(NOTICE, &error.to_string())?;
         }
         Ok(app)
@@ -418,7 +429,11 @@ impl App {
         } else {
             "Sound off".into()
         };
-        let mic = self.mic.as_ref().map_or("Off", |(_, name)| name.as_str());
+        let mic = match &self.mic {
+            Some((_, name)) => name.as_str(),
+            None if s.enabled[1] => "Missing · click to forget",
+            None => "Off",
+        };
         let q = s.quality;
         let preset = match q {
             Quality::Standard => "Standard",
@@ -448,6 +463,7 @@ impl App {
             (GAME, format!("Game audio   {}", on(s.enabled[0]))),
             (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
             (MIC, format!("Microphone   {mic}")),
+            (NOTE, self.voice_scope().to_owned()),
             (
                 MIX_DISCORD,
                 format!("Include Discord in default mix   {}", on(s.mix_discord)),
@@ -677,6 +693,7 @@ impl App {
             self.games_status()?;
             self.read_numbers()?;
             self.draft.validate()?;
+            self.check_voice_ready()?;
             let mic = self.mic.as_ref().map(|(id, _)| id.clone());
             self.form.timer(true)?;
             self.automatic_session = candidate.is_some();
@@ -778,10 +795,23 @@ impl App {
                 )
             }
             edit if self.worker.is_some() && LIVE_EDITS.contains(&edit) => {
-                if self.after_stop.is_none() && self.confirm("Stop recording and clear history?",
-                    "Changing this setting ends the current selection. A sealed save can finish. Choose a window again to resume.") {
-                    self.after_stop=Some(edit);
+                let revoke = (edit == MIC && self.draft.remembered.mic_id.is_some())
+                    || (edit == DISCORD && self.draft.remembered.discord);
+                let message = if revoke {
+                    "Turn off this input and forget its saved permission? Recording will stop and replay history will clear. A sealed save can finish."
+                } else {
+                    "Changing this setting ends the current selection. A sealed save can finish. Choose a window again to resume."
+                };
+                if self.after_stop.is_none()
+                    && self.confirm("Stop recording and clear history?", message)
+                {
                     self.suspend()?;
+                    if revoke {
+                        // A quit, lock or worker error can discard deferred
+                        // edits. Revoke now that the worker has a stop request.
+                        return self.change(edit);
+                    }
+                    self.after_stop = Some(edit);
                 }
                 Ok(())
             }
@@ -827,15 +857,7 @@ impl App {
             }
             _ if self.worker.is_some() => Ok(()),
             GRACE | LIMIT => self.estimate(),
-            APPLY => {
-                self.read_numbers()?;
-                self.draft.save(&self.file)?;
-                self.saved = self.draft.clone();
-                self.form.text(
-                    NOTICE,
-                    "Settings saved locally. Mic and Discord turn off when you quit.",
-                )
-            }
+            APPLY => self.save_preferences(Self::confirm),
             _ => self.change(id),
         }
     }
@@ -903,8 +925,9 @@ impl App {
             GAME => self.draft.enabled[0] = !self.draft.enabled[0],
             CHIME => self.draft.chime = !self.draft.chime,
             MIX_DISCORD => self.draft.mix_discord = !self.draft.mix_discord,
+            DISCORD if self.draft.enabled[2] => return self.forget_voice(voice::Input::Discord),
             DISCORD => {
-                if !self.draft.enabled[2] && !self.confirm(
+                if !self.confirm(
                     "Record desktop Discord?",
                     if self.draft.mix_discord {
                         "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts can be recorded on a separate track and included in the default mix."
@@ -914,28 +937,21 @@ impl App {
                 ) {
                     return Ok(());
                 }
-                self.draft.enabled[2] = !self.draft.enabled[2];
+                self.draft.enabled[2] = true;
             }
-            MIC if self.mic.is_some() => {
-                // Revocation must work even if the selected device disappeared.
-                self.mic = None;
-                self.draft.enabled[1] = false;
-            }
+            MIC if self.draft.enabled[1] => return self.forget_voice(voice::Input::Microphone),
             MIC => {
-                let list = std::thread::Builder::new()
-                    .spawn(|| {
-                        let _mta = crate::initialize()?;
-                        Ok::<_, Error>(crate::wasapi::microphones()?)
-                    })?
-                    .join()
-                    .map_err(|_| Error::Device)??;
+                let list = voice::microphones()?;
                 let mut labels = vec!["Off".to_owned()];
                 labels.extend(list.iter().map(|(_, name)| format!("Record · {name}")));
                 let Some(n) = self.pick(MIC, &labels)? else {
                     return Ok(());
                 };
-                self.mic = n.checked_sub(1).and_then(|i| list.into_iter().nth(i));
-                self.draft.enabled[1] = self.mic.is_some();
+                let Some(index) = n.checked_sub(1) else {
+                    return self.form.text(NOTICE, "Microphone is off.");
+                };
+                self.mic = Some(list.into_iter().nth(index).ok_or(Error::NoAudio)?);
+                self.draft.enabled[1] = true;
             }
             TRACK => {
                 let labels = TRACKS.map(String::from);
@@ -959,6 +975,8 @@ impl App {
             NOTICE,
             if self.draft.video_key == self.draft.audio_key {
                 "Choose different clip and sound keys."
+            } else if matches!(id, MIC | DISCORD) {
+                "This input is on for this launch. Choose Save settings to remember it."
             } else if id == MIX_DISCORD && self.draft.mix_discord && !self.draft.enabled[2] {
                 "Turn on Discord separately to record it. Save settings to keep your mix choice."
             } else {
@@ -1001,6 +1019,9 @@ impl App {
     fn run(mut self, sign_in: bool) -> Result<(), Error> {
         if !sign_in || !self.tray.available() {
             self.form.show();
+        } else if self.draft.enabled[1] && self.mic.is_none() {
+            self.tray
+                .notice("Saved microphone unavailable. Open settings to review.");
         }
         loop {
             let action = self.form.next()?;

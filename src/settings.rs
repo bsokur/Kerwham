@@ -1,4 +1,4 @@
-//! Versioned local preferences. A source choice grants no recording permission.
+//! Versioned local preferences. Only explicit grants can restore voice capture.
 use crate::approvals::Game;
 use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
@@ -11,6 +11,23 @@ use std::{
 const MAX_BYTES: usize = 16 * 1024;
 const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
 
+/// Confirmed choices for future launches. The device name and Discord process
+/// identity are temporary and must be resolved afresh by the desktop.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Remembered {
+    pub(crate) mic_id: Option<String>,
+    pub(crate) discord: bool,
+}
+
+impl std::fmt::Debug for Remembered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Remembered")
+            .field("microphone", &self.mic_id.is_some())
+            .field("discord", &self.discord)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) history: u16,
@@ -18,7 +35,8 @@ pub(crate) struct Settings {
     pub(crate) video_key: u8,
     pub(crate) audio_key: u8,
     pub(crate) enabled: [bool; 3],
-    // Playback preference only. Voice capture permissions are never persisted.
+    pub(crate) remembered: Remembered,
+    // Playback preference only. This cannot enable Discord capture.
     pub(crate) mix_discord: bool,
     pub(crate) chosen: Source,
     pub(crate) folder: PathBuf,
@@ -38,6 +56,7 @@ impl Settings {
             video_key: 8,
             audio_key: 9,
             enabled: [true, false, false],
+            remembered: Remembered::default(),
             mix_discord: false,
             chosen: Source::Game,
             folder,
@@ -51,6 +70,15 @@ impl Settings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        // Match the WASAPI endpoint buffer, including its terminating NUL.
+        // Reject line breaks on write as well as untrusted IDs on read.
+        if let Some(id) = &self.remembered.mic_id
+            && (id.is_empty()
+                || id.encode_utf16().count() >= 1024
+                || id.chars().any(char::is_control))
+        {
+            return Err(INVALID);
+        }
         if self.games.len() > 8
             || self
                 .games
@@ -147,6 +175,13 @@ impl Settings {
             text.push_str(&format!("game={}\n", game.encode()));
         }
         text.push_str(&format!("mix_discord={}\n", self.mix_discord));
+        if self.remembered.mic_id.is_some() || self.remembered.discord {
+            match &self.remembered.mic_id {
+                Some(id) => text.push_str(&format!("remember_mic=endpoint:{id}\n")),
+                None => text.push_str("remember_mic=off\n"),
+            }
+            text.push_str(&format!("remember_discord={}\n", self.remembered.discord));
+        }
         if text.len() > MAX_BYTES {
             return Err(INVALID);
         }
@@ -179,6 +214,7 @@ impl Settings {
             video_key: field("video=")?.parse().map_err(|_| INVALID)?,
             audio_key: field("audio=")?.parse().map_err(|_| INVALID)?,
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
+            remembered: Remembered::default(),
             mix_discord: false,
             chosen: match field("choice=")? {
                 "game" => Source::Game,
@@ -268,6 +304,22 @@ impl Settings {
                 .ok_or(INVALID)?
                 .parse()
                 .map_err(|_| INVALID)?;
+        }
+        // Files ending at the mix preference or earlier have no voice grants.
+        // Never infer one from the F9 source, automatic mode or playback mix.
+        if let Some(mic) = lines.next() {
+            settings.remembered.mic_id = match mic.strip_prefix("remember_mic=").ok_or(INVALID)? {
+                "off" => None,
+                value => Some(value.strip_prefix("endpoint:").ok_or(INVALID)?.to_owned()),
+            };
+            settings.remembered.discord = lines
+                .next()
+                .and_then(|s| s.strip_prefix("remember_discord="))
+                .ok_or(INVALID)?
+                .parse()
+                .map_err(|_| INVALID)?;
+            settings.enabled[1] = settings.remembered.mic_id.is_some();
+            settings.enabled[2] = settings.remembered.discord;
         }
         if lines.next().is_some() {
             return Err(INVALID);
@@ -415,6 +467,58 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_voice_inputs_survive_relaunch_and_revoke_independently() -> Result<(), Error>
+    {
+        let dir = env::temp_dir().join(format!("Kerwham-voice-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.mix_discord = true;
+        s.chosen = Source::Discord;
+        s.automatic = true;
+        // Session toggles alone must never persist a grant.
+        s.enabled = [true; 3];
+        let id = "fixture:🎤=A";
+        for (mic, discord) in [
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            s.remembered.mic_id = mic.then(|| id.to_owned());
+            s.remembered.discord = discord;
+            assert!(!format!("{s:?}").contains(id));
+            s.save(&path)?;
+            let loaded = Settings::load(&path, dir.clone())?;
+            assert_eq!(loaded.remembered, s.remembered);
+            assert_eq!(loaded.enabled, [true, mic, discord]);
+            let text = fs::read_to_string(&path)?;
+            assert_eq!(text.contains(id), mic);
+            assert_eq!(text.contains("remember_discord=true"), discord);
+        }
+
+        let original = fs::read(&path)?;
+        for bad in [
+            "",
+            "device\0A",
+            "x\nremember_discord=true",
+            "x\r",
+            &"🎤".repeat(512),
+        ] {
+            s.remembered.mic_id = Some(bad.to_owned());
+            assert!(s.save(&path).is_err());
+            assert_eq!(fs::read(&path)?, original);
+        }
+        s.remembered.mic_id = Some(format!("{}x", "🎤".repeat(511)));
+        s.save(&path)?;
+        assert_eq!(Settings::load(&path, dir.clone())?.remembered, s.remembered);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_preferences_are_reported_and_preserved() -> Result<(), Error> {
         let dir = env::temp_dir().join(format!("Kerwham-invalid-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -441,6 +545,19 @@ mod tests {
                 .replace("mix_discord=false", "mix_discord=1")
                 .into_bytes(),
             format!("{valid}mix_discord=true\n").into_bytes(),
+            format!("{valid}remember_mic=endpoint:fixture\n").into_bytes(),
+            format!("{valid}remember_discord=true\n").into_bytes(),
+            format!("{valid}remember_mic=default\nremember_discord=true\n").into_bytes(),
+            format!("{valid}remember_mic=endpoint:\nremember_discord=true\n").into_bytes(),
+            format!("{valid}remember_mic=endpoint:x\0y\nremember_discord=true\n").into_bytes(),
+            format!(
+                "{valid}remember_mic=endpoint:{}\nremember_discord=true\n",
+                "x".repeat(1024)
+            )
+            .into_bytes(),
+            format!("{valid}remember_mic=off\nremember_discord=1\n").into_bytes(),
+            format!("{valid}remember_mic=off\nremember_discord=false\nremember_discord=true\n")
+                .into_bytes(),
             format!("{valid}mic=true\n").into_bytes(),
             valid.trim_end().as_bytes().to_vec(),
             vec![0xff],

@@ -28,6 +28,94 @@ fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
     Ok(unsafe { IsWindowEnabled(c) }.as_bool())
 }
 
+#[test]
+#[ignore = "temporary native settings and tray, simulated microphone list and confirmations only"]
+fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let file = app.file.clone();
+    let mic = ("fixture-id".to_owned(), "Fixture headset".to_owned());
+    app.mic = Some(mic.clone());
+    app.draft.enabled = [true; 3];
+    app.draft.mix_discord = true;
+    let mut decisions = 0;
+    app.save_preferences(|_, _, _| {
+        decisions += 1;
+        true
+    })?;
+    assert_eq!(decisions, 2);
+    let game = crate::approvals::Game::decode(r"12|64|72|Game|X:\Games\Fixture.exe")?;
+    app.permissions(false, vec![game.clone()])?;
+    drop(app);
+
+    let mut restored = App::open_profile(file.clone(), root.clone(), || {
+        Ok(vec![("another-id".into(), mic.1.clone()), mic.clone()])
+    })?;
+    assert_eq!(restored.mic, Some(mic.clone()));
+    assert_eq!(restored.draft.enabled, [true; 3]);
+    assert!(restored.worker.is_none() && restored.watch.is_none());
+    restored.save_preferences(|_, _, _| {
+        decisions += 1;
+        false
+    })?;
+    assert_eq!(decisions, 2);
+    restored.command(DISCORD)?;
+    // Writing the game list again must not bring Discord back.
+    restored.permissions(true, vec![game])?;
+    drop(restored);
+
+    let mut missing = App::open_profile(file.clone(), root.clone(), || {
+        Ok(vec![("another-id".into(), mic.1.clone())])
+    })?;
+    assert!(missing.worker.is_none() && missing.watch.is_none());
+    assert!(missing.mic.is_none() && missing.draft.enabled[1]);
+    assert!(!missing.draft.enabled[2] && missing.draft.mix_discord);
+    missing.resolve_microphone(|| Ok(vec![mic.clone()]))?;
+    assert_eq!(missing.mic, Some(mic));
+    missing.command(MIC)?;
+    missing.permissions(false, Vec::new())?;
+    drop(missing);
+    let mut lookups = 0;
+    let last = App::open_profile(file.clone(), root.clone(), || {
+        lookups += 1;
+        Err(Error::NoAudio)
+    })?;
+    assert_eq!(lookups, 0);
+    assert_eq!(last.draft.enabled, [true, false, false]);
+    drop(last);
+    fs::remove_file(file)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "temporary native settings and tray, simulated Discord consent and a blocked write"]
+fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    app.draft.enabled[2] = true;
+    app.save_preferences(|_, _, _| false)?;
+    app.permissions(false, Vec::new())?;
+    assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
+    assert!(app.draft.enabled[2]);
+    let alias = root.join("alias");
+    fs::hard_link(&app.file, &alias)?;
+    assert!(app.save_preferences(|_, _, _| true).is_err());
+    assert!(!app.saved.remembered.discord && !app.draft.remembered.discord);
+    fs::remove_file(&alias)?;
+    app.save_preferences(|_, _, _| true)?;
+    assert!(Settings::load(&app.file, root.clone())?.enabled[2]);
+    fs::hard_link(&app.file, &alias)?;
+    assert!(app.command(DISCORD).is_err());
+    assert!(!app.draft.enabled[2] && !app.saved.remembered.discord);
+    assert!(!app.draft.remembered.discord && app.watch.is_none());
+    fs::remove_file(alias)?;
+    app.permissions(false, Vec::new())?;
+    assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
+    fs::remove_file(&app.file)?;
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
 fn click(app: &mut App, id: u16) -> Result<(), Error> {
     assert!(enabled(&app.form, id)?);
     let c = app.form.control(id)?;
