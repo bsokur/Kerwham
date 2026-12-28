@@ -31,7 +31,9 @@ Kerwham runs in the Windows notification area and opens native settings. A fresh
 
 [Recording quality](#recording-quality) defaults to **1080p60 with Auto bitrate**. Choose Native to keep the game's resolution up to 4K, or cap the output to save GPU work and replay memory.
 
-**Replay performance.** In [three paired 1080p60 tests](evidence/M3.md#replay-resource-use), Kerwham used less CPU in every pair. Median recorder CPU fell from 1.39% to 1.09% of the machine. Both builds delivered about 60 frames per second with zero capacity skips. Median peak private memory rose by 3.9 MB, and F8 still took about 3.4 seconds to save and verify a 16-second clip. These measurements used generated motion and Automatic tracks with no additional apps playing. In-game frame times remain unmeasured.
+**Replay performance.** In [four paired 1080p60 tests](evidence/M3.md#automatic-track-efficiency), median recorder CPU fell from 1.22% to 0.99% of the machine. Median peak private memory fell by 5 MB. Both builds submitted about 59 frames per second with zero capacity skips. The tests used generated motion and three empty automatic app slots. In-game frame times remain unmeasured.
+
+F8 still verifies the entire clip before publishing. A 16-second clip took a median of 3.4 seconds to save on the test PC, above the three-second target. See the [recording checks and limitations](evidence/M3.md#paired-1080p60-traces).
 
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate 320 × 180 replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 283 ms at that size. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
@@ -174,7 +176,7 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 
 **Apply history** changes the live replay length. Shortening releases complete old groups. Increasing the target keeps future footage. Changing recording quality or audio inputs during capture asks before stopping and clearing history. Choose a window again to resume.
 
-**Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
+**Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. **Buffer** counts encoded bytes held in memory. **Save payload** counts the media bytes still to write, including each copy of repeated silence in the file. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
@@ -233,7 +235,9 @@ The **microphone** is optional and stays separate in every mode. Switching modes
 3. Press **F8**. The MP4 plays a mix by default and keeps Game, the enabled Microphone and each assigned app as independent originals. To remove browser audio, open the clip in the editor, mute Chrome and export a copy.
 4. Press **F9** for the same mix in one M4A. Assigned apps contribute at 100% each. Game and Microphone use your mixer settings.
 
-Kerwham checks for active playback sessions about every 350 ms. It can miss short sounds and the beginning of a new app. A silent but active session can take a slot. The first three eligible apps keep their slots for the recording. Closing one leaves silence on its track and preserves replay history. Reopening it at the same path can resume that track. Extra apps are skipped when the mixer shows that all slots are full. Stop and restart recording to clear assignments.
+Kerwham checks for active playback sessions about every 350 ms. It skips repeated Windows process scans when the same apps keep playing. New or restarted apps trigger fresh checks. Kerwham can miss short sounds and the beginning of a new app. A silent but active session can take a slot.
+
+The first three eligible apps keep their slots for the recording. Before an app joins, Kerwham shares identical silent audio packets in memory and keeps their timestamps so the track stays in sync. Closing an app leaves silence on its track and preserves replay history. Reopening it at the same path can resume that track. Extra apps are skipped when the mixer shows that all slots are full. Stop and restart recording to clear assignments.
 
 Kerwham skips system sounds, shared Windows hosts, overlapping process trees and ambiguous sources. A process loopback includes that app's children. A second independent app with the same executable name cannot get another slot. Clips contain the executable names. Kerwham never fills missing tracks from a combined system recording.
 
