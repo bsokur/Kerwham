@@ -11,7 +11,7 @@ The owner approved all seven product decisions and related recommendations. The 
 | 3. Audio-only shortcut | F9 saves up to the last 15 s of the selected enabled source to M4A. No video required. F8 and F9 share the writer. | M2 · T04, T13 |
 | 4. Minimal gallery | Same process as editor. Sort local media, generate visible thumbnails on demand and confirm any removal. | M4 · T16 |
 | 5. Custom recording settings | Two presets and a custom choice of dimensions, fps, target bitrate and replay duration. Preview memory-limited duration. | M3 · T15 |
-| 6. Precise trim | Provide fast and frame-accurate video options. Audio-only precision is sample-based. Support a middle cut, per-track gain, mute and mixed export. | M4 · T08, T09, T17 |
+| 6. Precise trim | Provide fast and frame-accurate video options. Audio-only precision is sample-based. Support up to 32 separate cuts per clip, individual restoration, per-track gain, mute and mixed export. | M4 · T08, T09, T17 |
 | 7. Open source on GitHub | Publish Kerwham's original source under the [MIT License](LICENSE). Review privacy, reproducibility and third-party notices separately before distributing binaries. | M5 · T20 |
 
 ## Design tradeoffs

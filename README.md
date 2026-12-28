@@ -24,7 +24,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** In the Side mixer, scrub through your clip, zoom in on a moment, preview both trim edges and remove a section across all tracks. Adjust individual tracks while listening. The editor reads the original without rendering a temporary movie. See the [timeline checks](evidence/M4.md#interactive-timeline) for playback, scrubbing and export results.
+**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** In the Side mixer, scrub through your clip, zoom in, preview trim edges and remove multiple sections across all tracks. Adjust individual tracks while listening. The editor reads the original without rendering a temporary movie. See the [multi-cut checks](evidence/M4.md#multiple-section-removal) and [timeline measurements](evidence/M4.md#timeline-measurements).
 
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
@@ -204,15 +204,16 @@ Choose **Edit** to open the Side mixer. Striped areas are excluded from playback
 | Play or scrub | Click the picture or press **Space**. Drag the white playhead along the ruler in either direction. Release to load the exact picture and resume if you were playing. |
 | Trim the ends | Drag a mint handle to preview the first or last frame you’ll keep. Hold it still for an exact preview. The white playhead stays put. Release to return to that position. **I** and **O** set the edges at the playhead. |
 | Zoom and pan | Scroll over the timeline to zoom around the pointer, or use **+**, **−** or the slider. Drag the bar below the tracks to pan. **Fit** or **0** shows the whole clip. |
-| Remove a section | Choose **Select range** and drag across the tracks in either direction, or mark the range with **I** and **O**. Fine-tune the coral handles, then choose **Remove section** or press **Delete**. Keep at least one complete frame or audio sample on each side. |
-| Change your mind | **Esc** cancels a drag or pending selection. **Restore** brings back the removed section. **Reset** clears all cuts. One middle section can be removed at a time. |
+| Remove sections | Choose **Select range** and drag across the tracks in either direction, or mark a range with **I** and **O**. Adjust the coral handles, then choose **Remove section** or press **Delete**. Repeat in any order for up to 32 separate cuts. Touching or overlapping cuts merge. Each part you keep needs a complete frame or audio sample. |
+| Restore one section | Use the arrows beside **Restore** to find the cut, or pause and click inside its striped area. Choose **Restore** to bring back just that section. **Ctrl+Z** can undo a merge. |
+| Start over | **Esc** cancels a drag or pending selection. **Reset** clears all cuts and restores both trim points. |
 | Navigate | **←** and **→** step by one frame or 10 ms for audio. **Home** and **End** jump to the first and last retained frames. |
 | Balance sound | Drag a track slider from 0 to 200%. Click its speaker to mute or **S** to solo. Changes affect playback and export. The speaker under the video mutes only your preview. |
 | Undo or redo | Use **Ctrl+Z** or **Ctrl+Y**. A drag counts as one edit. Use **Tab** or **Shift+Tab** to focus controls, **Enter** to activate and the arrows to adjust a focused handle or level. |
 
 **Check the mix before sharing.** Each clip opens with up to five original sources at 100%, including any recorded voices. The editor skips the file’s Playback Mix. Solo exports only that source. Keep **Peak protection** on to limit combined levels. Edits apply to this session and leave your recording settings unchanged.
 
-Choose **Export** to review the duration, included sources and format. For MP4, **Precise** keeps whole frames and re-encodes H.264 on the CPU. **Fast** copies video and can shorten the result by moving each start forward to an independent frame. Check the effective ranges in the footer before saving. Closing the dialog returns to the original trim points. Audio-only exports use 48 kHz sample boundaries.
+Choose **Export** to review the duration, included sources and format. After removing sections, use the arrows beside **Part** to check each kept range on the original timeline. For MP4, **Precise** keeps whole frames and re-encodes H.264 on the CPU. **Fast** copies video and can shorten each part by moving its start forward to an independent frame. If a part has no such frame, choose **Precise**. Closing the dialog preserves your cuts and trim points. Audio-only exports use 48 kHz sample boundaries.
 
 - **MP4** includes one stereo AAC mix. Mute all sources for video only.
 - **M4A**, **WAV** and **MP3** export sound alone. M4A can copy unchanged AAC when a single source and continuous selection align to whole packets.
