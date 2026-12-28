@@ -180,7 +180,7 @@ While capture is off, open **Settings → Audio mixer → Audio mode**.
 - **F8** saves a video with the system track and a separate microphone track when enabled. Adjust **In mix** and **Volume %** for the default playback mix. You can edit the two originals independently. You cannot separate apps from the system track later.
 - **F9** saves up to 15 seconds of system audio, microphone, or both mixed equally into one M4A. Choose under **Recording → F9 audio sources**. Each mode remembers its own selection.
 
-Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disappears, reconnect it or choose another before recording. Switching back to **Individual apps** forgets the saved output and restores your individual choices.
+Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disappears, reconnect it or choose another before recording. Switching back to **Individual apps** forgets the saved output and restores your individual choices. See the [system audio tests and limitations](evidence/M3.md#all-system-audio).
 
 ### Remember your microphone and Discord
 
