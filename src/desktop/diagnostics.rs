@@ -79,7 +79,7 @@ impl View {
         self.rows[1] = format!("H.264 hardware   ·   {} s elapsed", d.elapsed.as_secs());
         self.rows[2] = format!("{:?}", stats.encoder);
         self.rows[3] = format!(
-            "Buffer   {:.2} MiB    ·    Pinned   {:.2} MiB",
+            "Buffer   {:.2} MiB    ·    Save payload   {:.2} MiB",
             d.total as f64 / MIB,
             d.pinned as f64 / MIB
         );

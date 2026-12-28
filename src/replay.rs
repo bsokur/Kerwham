@@ -2,6 +2,7 @@
 use crate::{
     Error, Format, Limits, Policy, Pool, Range, Sample, Save, Source, Time, Track, Usage,
     index::{Index, Packets},
+    packet::Admission,
 };
 use std::sync::Arc;
 
@@ -167,9 +168,9 @@ impl Replay {
         self.pool.usage()
     }
 
-    /// Bytes held by the pending selection or unread by its writer. These
-    /// packets are already charged to [Self::usage]. Sampled independently
-    /// as a diagnostic only, never a signal to release storage.
+    /// Logical bytes in the pending selection or unread by its writer. Repeated
+    /// AAC counts once per timestamp here and once per allocation in [Self::usage].
+    /// Sampled independently for diagnostics, never a signal to release storage.
     pub fn pinned_bytes(&self) -> usize {
         self.flight
             .as_ref()
@@ -230,8 +231,8 @@ impl Replay {
             return Err(Error::Stale);
         }
         let format = self.format.as_ref().ok_or(Error::Stale)?;
-        let idr = match format.check(sample) {
-            Ok(idr) => idr,
+        let mut next = match Admission::checked(format, sample) {
+            Ok(next) => next,
             Err(e) => return Err(self.invalidate(e)),
         };
         let video = sample.track == Track::Video;
@@ -245,7 +246,9 @@ impl Replay {
         {
             return Err(self.invalidate(Error::QueueFull));
         }
-        if self.pool.fits(sample.bytes.len()).is_err() {
+        next.share_silence(format, &self.queue, &self.index);
+        let needed = next.additional_bytes();
+        if self.pool.fits(needed).is_err() {
             // Format validation above checked this exact end for overflow.
             self.index.expire_for(
                 sample.track,
@@ -254,23 +257,23 @@ impl Replay {
                 self.policy,
             );
         }
-        while let Err(limit) = self.pool.fits(sample.bytes.len()) {
+        while let Err(limit) = self.pool.fits(needed) {
             if !self.index.evict() {
                 if let Some(f) = &mut self.flight
                     && self.pool.usage().records() > self.queue.len()
-                    && self.pool.fits_with_queue(sample.bytes.len(), &self.queue)
+                    && self.pool.fits_with_queue(&next, &self.queue)
                 {
                     f.cancel();
                     // Pending pins may have been released synchronously. Never
                     // assume a stalled writer has released a single byte.
-                    if self.pool.fits(sample.bytes.len()).is_ok() {
+                    if self.pool.fits(needed).is_ok() {
                         break;
                     }
                 }
                 return Err(self.invalidate(limit));
             }
         }
-        let packet = self.pool.copy_checked(sample, idr)?;
+        let packet = self.pool.store_checked(next)?;
         self.queue.push_back(Arc::new(packet));
         Ok(())
     }

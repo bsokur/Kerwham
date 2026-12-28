@@ -496,6 +496,82 @@ impl Drop for Permit {
     }
 }
 
+// An automatic lane keeps one timestamped record per AAC unit. Only the
+// immutable bytes may outlive an individual record, including in the writer.
+// Drop the allocation before returning its separate byte permit.
+struct SharedBytes {
+    bytes: Box<[u8]>,
+    _permit: Permit,
+}
+
+enum Payload {
+    Owned(Box<[u8]>),
+    Shared(Arc<SharedBytes>),
+}
+
+enum Allocation {
+    Owned,
+    First,
+    Repeat(Arc<SharedBytes>),
+}
+
+pub(crate) struct Admission<'a> {
+    sample: Sample<'a>,
+    idr: bool,
+    allocation: Allocation,
+}
+
+impl<'a> Admission<'a> {
+    pub(crate) fn checked(format: &Format, sample: Sample<'a>) -> Result<Self, Error> {
+        Ok(Self {
+            sample,
+            idr: format.check(sample)?,
+            allocation: Allocation::Owned,
+        })
+    }
+
+    pub(crate) fn share_silence(
+        &mut self,
+        format: &Format,
+        queue: &crate::index::Packets,
+        index: &crate::index::Index,
+    ) {
+        let Track::Audio(source) = self.sample.track else {
+            return;
+        };
+        // Validation rejected disabled tracks. Only an unassigned automatic
+        // lane accepts packets without a published audio configuration.
+        if format.audio(source).is_some() {
+            return;
+        }
+        // The encoder repeats a three-unit cycle. Never assume all transforms
+        // do so, or that two same-sized AAC packets are interchangeable.
+        let recent = queue
+            .iter()
+            .rev()
+            .filter(|p| p.track == self.sample.track)
+            .chain(index.audio[source as usize].iter().rev())
+            .take(3);
+        self.allocation = Allocation::First;
+        for packet in recent {
+            if let Payload::Shared(shared) = &packet.bytes
+                && shared.bytes.as_ref() == self.sample.bytes
+            {
+                // Keep the permit live through any index eviction below.
+                self.allocation = Allocation::Repeat(Arc::clone(shared));
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn additional_bytes(&self) -> usize {
+        match self.allocation {
+            Allocation::Repeat(_) => 0,
+            _ => self.sample.bytes.len(),
+        }
+    }
+}
+
 /// Admission owner. Keep one instance across generations, even while a writer drains.
 pub struct Pool {
     limits: Limits,
@@ -519,9 +595,27 @@ impl Pool {
         }
     }
 
-    pub(crate) fn fits_with_queue(&self, bytes: usize, queue: &crate::index::Packets) -> bool {
-        queue.len() < self.limits.0.records
-            && bytes + queue.iter().map(|p| p.bytes().len()).sum::<usize>() <= self.limits.0.bytes
+    pub(crate) fn fits_with_queue(
+        &self,
+        next: &Admission<'_>,
+        queue: &crate::index::Packets,
+    ) -> bool {
+        // Pressure only, at most 96 entries. Count the incoming allocation
+        // once even if its last indexed reference has just been evicted.
+        let mut bytes = next.sample.bytes.len();
+        for (i, packet) in queue.iter().enumerate() {
+            if let Payload::Shared(shared) = &packet.bytes
+                && (matches!(&next.allocation, Allocation::Repeat(p) if Arc::ptr_eq(p, shared))
+                    || queue
+                        .iter()
+                        .take(i)
+                        .any(|p| std::ptr::eq(p.bytes(), packet.bytes())))
+            {
+                continue;
+            }
+            bytes += packet.bytes().len();
+        }
+        queue.len() < self.limits.0.records && bytes <= self.limits.0.bytes
     }
     pub(crate) fn fits(&self, bytes: usize) -> Result<(), Error> {
         let used = self.usage();
@@ -539,17 +633,38 @@ impl Pool {
     /// # Errors
     /// Rejects an invalid, stale or disabled sample or either quota limit.
     pub fn store(&mut self, format: &Format, sample: Sample<'_>) -> Result<Packet, Error> {
-        let idr = format.check(sample)?;
-        self.copy_checked(sample, idr)
+        self.store_checked(Admission::checked(format, sample)?)
     }
 
-    pub(crate) fn copy_checked(&mut self, sample: Sample<'_>, idr: bool) -> Result<Packet, Error> {
-        self.fits(sample.bytes.len())?;
-        let permit = Permit {
+    pub(crate) fn store_checked(&mut self, next: Admission<'_>) -> Result<Packet, Error> {
+        let additional = next.additional_bytes();
+        self.fits(additional)?;
+        let Admission {
+            sample,
+            idr,
+            allocation,
+        } = next;
+        let mut permit = Permit {
             counter: Arc::clone(&self.counter),
-            charge: ONE + sample.bytes.len() as u64,
+            charge: ONE + additional as u64,
         };
         self.counter.fetch_add(permit.charge, Relaxed);
+        let bytes = match allocation {
+            Allocation::Owned => Payload::Owned(sample.bytes.into()),
+            Allocation::Repeat(shared) => Payload::Shared(shared),
+            Allocation::First => {
+                // Reserve both atomically, then separate their lifetimes.
+                permit.charge = ONE;
+                let payload = Permit {
+                    counter: Arc::clone(&self.counter),
+                    charge: additional as u64,
+                };
+                Payload::Shared(Arc::new(SharedBytes {
+                    bytes: sample.bytes.into(),
+                    _permit: payload,
+                }))
+            }
+        };
         Ok(Packet {
             key: sample.key,
             track: sample.track,
@@ -562,7 +677,7 @@ impl Pool {
                     .ok_or(Error::Clock)?,
             ),
             idr,
-            bytes: sample.bytes.into(),
+            bytes,
             _permit: permit,
         })
     }
@@ -576,7 +691,7 @@ pub struct Packet {
     end: Time,
     idr: bool,
     // Struct field destruction order releases the exact-size allocation before credit.
-    bytes: Box<[u8]>,
+    bytes: Payload,
     _permit: Permit,
 }
 impl Packet {
@@ -602,7 +717,10 @@ impl Packet {
     }
     /// Borrow the payload. Never exposes the permit or a mutable byte slice.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.bytes {
+            Payload::Owned(bytes) => bytes,
+            Payload::Shared(shared) => &shared.bytes,
+        }
     }
 }
 

@@ -45,6 +45,39 @@ fn mark(stage: &str, r: &Replay) {
 }
 
 #[test]
+fn automatic_silence_allocations() -> Result<(), Error> {
+    // Isolate the reserved lanes from video and the mix for paired traces.
+    // Three distinct payloads model one 64 ms cycle at 128 kb/s per slot.
+    const CYCLE: [&[u8]; 3] = [&[1; 341], &[2; 341], &[3; 342]];
+    let format = Format::new(KEY, [1920, 1080], AVCC, [Some([0x11, 0x90]), None, None])?;
+    let mut r = Replay::new(Limits::default());
+    r.start(format.with_automatic()?, Policy::new(120, 0)?)?;
+    mark("empty", &r);
+    let tick = |n: i64| n * 1024 * SECOND / 48_000;
+    for n in 0..5625 {
+        for source in Source::AUTOMATIC {
+            submit(
+                &mut r,
+                Track::Audio(source),
+                tick(n),
+                tick(n + 1),
+                CYCLE[n as usize % 3],
+            )?;
+        }
+    }
+    mark("reserved", &r);
+    assert_eq!(r.usage().records(), 16_875);
+    for source in Source::AUTOMATIC {
+        r.assign_application(source, &format!("slot{}.exe", source as usize))?;
+        assert_eq!(r.coverage(Save::Audio(source))?.ticks(), 120 * SECOND);
+    }
+    r.pause();
+    mark("cleared", &r);
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
 fn long_replay() -> Result<(), Error> {
     let mut r = replay(3)?;
     let mut frame = vec![0x31; 41_667];

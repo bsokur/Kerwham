@@ -328,7 +328,7 @@ const BYTES: usize = (kerwham::Policy::SOURCE_BPS as i64 * SPAN / SECOND / 8) as
 
 #[derive(Default)]
 struct Silence {
-    units: Vec<(i64, i64, Box<[u8]>)>,
+    units: Vec<(i64, i64, Arc<[u8]>)>,
     phase: usize,
 }
 
@@ -352,7 +352,7 @@ impl AppEncoder {
         track: Track,
         origin: i64,
         pcm: Option<&[i16; 2048]>,
-        emit: &mut impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
+        emit: &mut impl FnMut(Track, i64, i64, Arc<[u8]>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if pcm.is_some() {
             // Once assigned (including app restarts) always encode the real
@@ -375,7 +375,7 @@ impl AppEncoder {
                     track,
                     pts.checked_add(offset).ok_or(Error::Clock)?,
                     *duration,
-                    bytes,
+                    Arc::clone(bytes),
                 )?;
                 cache.phase = (cache.phase + 1) % PERIOD;
                 if cache.phase == 0 {
@@ -395,8 +395,9 @@ impl AppEncoder {
                 &[0; 2048],
                 &mut |t, p, d, bytes| {
                     count += 1;
+                    let bytes: Arc<[u8]> = bytes.into();
                     if count == 1 && bytes.len() <= BYTES {
-                        cache.units.push((p, d, bytes.into()));
+                        cache.units.push((p, d, Arc::clone(&bytes)));
                     }
                     emit(t, p, d, bytes)
                 },
@@ -415,7 +416,7 @@ impl AppEncoder {
             track,
             start,
             pcm.unwrap_or(&[0; 2048]),
-            emit,
+            &mut |t, p, d, bytes| emit(t, p, d, bytes.into()),
         )
     }
 }
@@ -520,14 +521,15 @@ impl Apps {
                     post(send, Message::Assigned(source, name))?;
                     mixer.assign_app(source);
                 }
-                let mut emit = |t, p, d, bytes: &[u8]| enqueue(send, t, p, d, bytes);
                 self.encoders[i].push(
                     Track::Audio(source),
                     self.shared.origin,
                     assigned.then_some(&pcm),
-                    &mut emit,
+                    &mut |t, p, d, bytes| enqueue(send, t, p, d, bytes),
                 )?;
-                mixer.push(source, self.shared.origin, &pcm, &mut emit)?;
+                mixer.push(source, self.shared.origin, &pcm, &mut |t, p, d, bytes| {
+                    enqueue(send, t, p, d, bytes)
+                })?;
             }
             self.next += BLOCK as i64;
         }
@@ -661,7 +663,7 @@ mod tests {
                     track,
                     origin,
                     (n >= start).then_some(&pcm),
-                    &mut |t, p, d, unit| actual.add(t, p, d, unit),
+                    &mut |t, p, d, unit| actual.add(t, p, d, &unit),
                 )?;
                 assert_eq!(actual.boundaries.len(), expected.boundaries.len());
                 if n >= start {

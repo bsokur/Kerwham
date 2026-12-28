@@ -119,7 +119,9 @@ struct Unit {
     track: Track,
     pts: i64,
     duration: i64,
-    data: Box<[u8]>,
+    // A reserved lane can post many timestamps for the same immutable
+    // AAC unit. Replay owns a separate, budgeted copy of each template.
+    data: Arc<[u8]>,
 }
 
 enum Message {
@@ -219,9 +221,9 @@ fn enqueue(
     track: Track,
     pts: i64,
     duration: i64,
-    bytes: &[u8],
+    bytes: impl AsRef<[u8]> + Into<Arc<[u8]>>,
 ) -> Result<(), Error> {
-    if bytes.len() > crate::aac::MAX_UNIT as usize {
+    if bytes.as_ref().len() > crate::aac::MAX_UNIT as usize {
         return Err(Error::AudioBacklog);
     }
     let unit = Unit {
@@ -400,7 +402,7 @@ mod tests {
     #[test]
     fn full_or_closed_audio_queue_never_waits_or_overwrites() -> Result<(), Error> {
         let (tx, rx) = mpsc::sync_channel(SLOTS);
-        let send = |n| enqueue(&tx, Track::Audio(Source::Game), n, 1, &[n as u8]);
+        let send = |n| enqueue(&tx, Track::Audio(Source::Game), n, 1, &[n as u8][..]);
         for n in 0..SLOTS as i64 {
             send(n)?;
         }

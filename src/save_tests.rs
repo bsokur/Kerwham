@@ -152,6 +152,86 @@ fn automatic_slots_are_single_use_and_exclude_other_modes() -> Result<(), Error>
 }
 
 #[test]
+fn two_minutes_of_reserved_aac_keep_every_timestamp_and_one_cycle_per_lane() -> Result<(), Error> {
+    const CYCLE: [&[u8]; 3] = [&[1; 341], &[2; 341], &[3; 342]];
+    let mut replay = Replay::new(Limits::new(3 * 1024, 16_875)?);
+    replay.start(format(1, 1)?.with_automatic()?, Policy::new(120, 0)?)?;
+    for i in 0..5625 {
+        for source in Source::AUTOMATIC {
+            let mut sample = audio(source, i, 0);
+            sample.bytes = CYCLE[i as usize % 3];
+            replay.push(sample)?;
+        }
+    }
+    assert_eq!(replay.usage().records(), 16_875);
+    assert_eq!(replay.usage().bytes(), 3072);
+    let slot = Source::App1;
+    replay.assign_application(slot, "Browser.exe")?;
+    let id = replay.request(Save::Audio(slot), at(120), ZERO)?;
+    let mut job = replay.seal(ZERO)?;
+    replay.pause();
+    assert_eq!(replay.usage().bytes(), 1024);
+    assert_eq!(replay.usage().records(), 5625);
+    assert_eq!(job.payload_bytes(), 1_920_000);
+    assert_eq!(replay.pinned_bytes(), job.payload_bytes());
+    for i in 0..5625 {
+        let view = job.front().ok_or(Error::Waiting)?;
+        assert_eq!(view.pts(), audio(slot, i, 0).pts);
+        assert_eq!(view.end(), audio(slot, i + 1, 0).pts);
+        assert_eq!(view.bytes(), CYCLE[i as usize % 3]);
+        job.advance();
+    }
+    job.finish();
+    check(&mut replay, id, Outcome::Drained)?;
+    assert_eq!(replay.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn queued_silence_keeps_record_limits_and_stops_sharing_after_assignment() -> Result<(), Error> {
+    let slot = Source::App2;
+    let mut replay = Replay::new(Limits::new(1, 2)?);
+    replay.start(format(1, 1)?.with_automatic()?, Policy::default())?;
+    replay.enqueue(audio(slot, 0, 0))?;
+    replay.enqueue(audio(slot, 1, 0))?;
+    assert_eq!(replay.usage().bytes(), 1);
+    assert_eq!(replay.enqueue(audio(slot, 2, 0)), Err(Error::Records));
+    assert_eq!(replay.usage(), Usage::default());
+    replay.push(audio(slot, 0, 0))?;
+    replay.assign_application(slot, "Player.exe")?;
+    replay.push(audio(slot, 1, 0))?;
+    // Even matching bytes on a now assigned source need their own budget.
+    assert_eq!(replay.usage().records(), 1);
+    assert_eq!(
+        replay.index.last(Track::Audio(slot)),
+        Some(audio(slot, 2, 0).pts)
+    );
+    Ok(())
+}
+
+#[test]
+fn pressure_counts_repeated_queued_bytes_once_before_cancelling_a_pending_save() -> Result<(), Error>
+{
+    let mut replay = Replay::new(Limits::new(3, 6)?);
+    replay.start(format(1, 1)?.with_automatic()?, Policy::default())?;
+    replay.push(audio(Source::Game, 0, 0))?;
+    let id = replay.request(Save::Audio(Source::Game), at(1), ZERO)?;
+    for i in 0..3 {
+        replay.enqueue(audio(Source::App1, i, 0))?;
+    }
+    let mut other = audio(Source::App2, 0, 0);
+    other.bytes = &[2, 3];
+    replay.enqueue(other)?;
+    check(&mut replay, id, Outcome::Cancelled)?;
+    assert_eq!(replay.usage().bytes(), 3);
+    assert_eq!(replay.queued(), 4);
+    while replay.dequeue()? {}
+    replay.pause();
+    assert_eq!(replay.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
 fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Error> {
     let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
         .with_automatic()?

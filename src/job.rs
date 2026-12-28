@@ -122,8 +122,8 @@ impl Pending {
             && packet.pts() < self.cutoff
             && (slot == 0 || packet.end() <= self.cutoff)
         {
-            // Each selected packet appears once, so the shared pool's
-            // payload limit also bounds this sum.
+            // Storage needs every timestamp, even for a repeated payload.
+            // At most the pool byte cap plus 65,536 x 8 KiB of repeated AAC.
             self.selection.bytes += packet.bytes().len();
             self.selection.packets[slot].push_back(Arc::clone(packet));
         }
