@@ -43,14 +43,60 @@ fn active_process(control: &IAudioSessionControl2) -> Option<u32> {
     Some(pid)
 }
 
-fn renderers() -> Result<Vec<Process>, Error> {
+/// Only the endpoint enumerator lives across scans on the watcher MTA.
+/// Always refresh endpoints and sessions. A dormant browser can resume
+/// audio without creating a process, window or audio session.
+#[derive(Default)]
+pub(crate) struct Watch {
+    devices: Option<IMMDeviceEnumerator>,
+}
+
+impl Watch {
+    pub(crate) fn discover(
+        &mut self,
+        game: &Process,
+        bound: [Option<&Process>; 3],
+    ) -> Result<Vec<Candidate>, Error> {
+        if !unlocked() || game.exited()? {
+            return Err(Error::Identity);
+        }
+        if self.devices.is_none() {
+            // SAFETY: the watcher owns the calling MTA until Watch drops.
+            self.devices =
+                Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? });
+        }
+        let devices = self.devices.as_ref().ok_or(Error::Identity)?;
+        let active = match renderers(devices, game.pid()) {
+            Ok(list) => list,
+            Err(e) => {
+                self.devices = None;
+                return Err(e);
+            }
+        };
+        // No process snapshot or image queries for a known set. An unknown
+        // renderer requires checking the WHOLE set for parent/child overlap.
+        if already_bound(&active, bound) {
+            return Ok(Vec::new());
+        }
+        resolve(game, active)
+    }
+}
+
+fn already_bound(active: &[Process], bound: [Option<&Process>; 3]) -> bool {
+    active.iter().all(|p| {
+        bound
+            .iter()
+            .flatten()
+            .any(|b| b.matches_instance(p.pid(), p.created()).unwrap_or(false))
+    })
+}
+
+fn renderers(devices: &IMMDeviceEnumerator, game: u32) -> Result<Vec<Process>, Error> {
     let mut pinned = HashMap::new();
     let mut remaining = 512;
     // SAFETY: Every COM interface stays on the calling MTA. Child interfaces
     // go out of scope before their enumerator. Only process handles escape.
     unsafe {
-        let devices: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
         let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         let count = outputs.GetCount()?;
         if count > 64 {
@@ -80,6 +126,8 @@ fn renderers() -> Result<Vec<Process>, Error> {
                 }
                 if let Ok(control) = sessions.GetSession(i).and_then(|s| s.cast())
                     && let Some(pid) = active_process(&control)
+                    && pid != game
+                    && pid != std::process::id()
                     && let std::collections::hash_map::Entry::Vacant(slot) = pinned.entry(pid)
                     && let Ok(process) = Process::open(pid)
                     && active_process(&control) == Some(pid)
@@ -174,16 +222,9 @@ fn independent(
 
 /// Return pinned, disjoint process trees. Never match a new process to an
 /// old slot by basename. Recheck active roots before starting their clients.
-pub(crate) fn discover(game: &Process) -> Result<Vec<Candidate>, Error> {
-    if !unlocked() || game.exited()? {
-        return Err(Error::Identity);
-    }
+fn resolve(game: &Process, active: Vec<Process>) -> Result<Vec<Candidate>, Error> {
     let me = std::process::id();
     let local = session(me)?;
-    let active = renderers()?;
-    if active.is_empty() {
-        return Ok(Vec::new());
-    }
     let (parents, _) = snapshot(None)?;
     if !parents.contains_key(&game.pid()) || !parents.contains_key(&me) {
         return Err(Error::Identity);
@@ -339,8 +380,9 @@ mod tests {
         let mut app_window = Window::silent_motion()?;
         let pid = app_window.source()?.pid();
         let start = Instant::now();
+        let mut watch = Watch::default();
         let app = loop {
-            let candidates = discover(&game)?;
+            let candidates = watch.discover(&game, [None; 3])?;
             assert!(!candidates.iter().any(|c| c.process.pid() == game.pid()));
             if let Some(app) = candidates.into_iter().find(|c| c.process.pid() == pid) {
                 break app;
@@ -353,9 +395,24 @@ mod tests {
         assert!(app.name.eq_ignore_ascii_case("ffplay.exe"));
         assert!(app.path == app.process.image()?);
         Process::separate(&[&game, &app.process])?;
+        assert!(watch.devices.is_some());
+        let captured = [Some(&app.process), None, None];
+        let roots = [Process::open(pid)?];
+        assert!(already_bound(&roots, captured));
+        assert!(!already_bound(&roots, [None; 3]));
+        assert!(!already_bound(
+            &[Process::open(pid)?, Process::open(game.pid())?],
+            captured
+        ));
         app_window.stop()?;
         assert!(app.process.exited()?);
-        assert!(!discover(&game)?.iter().any(|c| c.process.pid() == pid));
+        assert!(!already_bound(&roots, captured));
+        assert!(
+            !watch
+                .discover(&game, [None; 3])?
+                .iter()
+                .any(|c| c.process.pid() == pid)
+        );
         Ok(())
     }
 }

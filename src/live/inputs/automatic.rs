@@ -7,7 +7,7 @@ use crate::{
     approvals::unlocked,
     identity::{
         Process,
-        automatic::{Candidate, discover},
+        automatic::{Candidate, Watch},
     },
     live::desktop::Bridge,
     live_audio::{Mixer, encode, ticks, validate_age},
@@ -174,7 +174,12 @@ fn choose(slots: &[Reservation; 3], candidate: &Candidate) -> Choice {
         .map_or(Choice::Full, Choice::Open)
 }
 
-fn scan(config: &Config, slots: &mut [Reservation; 3], shared: &Arc<Shared>) -> Result<(), Error> {
+fn scan(
+    watch: &mut Watch,
+    config: &Config,
+    slots: &mut [Reservation; 3],
+    shared: &Arc<Shared>,
+) -> Result<(), Error> {
     for (i, slot) in slots.iter_mut().enumerate() {
         if slot.reader.as_ref().is_some_and(Reader::finished)
             && let Some(mut reader) = slot.reader.take()
@@ -187,7 +192,10 @@ fn scan(config: &Config, slots: &mut [Reservation; 3], shared: &Arc<Shared>) -> 
             }
         }
     }
-    for app in discover(&config.game)? {
+    let bound = slots
+        .each_ref()
+        .map(|slot| slot.reader.as_ref().map(|r| r.process.as_ref()));
+    for app in watch.discover(&config.game, bound)? {
         if stop::cancelled() || shared.retired.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -440,8 +448,9 @@ impl Apps {
                 let _mta = crate::initialize()?;
                 stop::scoped(Arc::clone(&config.stop), || {
                     let mut slots = std::array::from_fn(|_| Reservation::default());
+                    let mut watch = Watch::default();
                     while !stop::cancelled() {
-                        if scan(&config, &mut slots, &output).is_err() {
+                        if scan(&mut watch, &config, &mut slots, &output).is_err() {
                             output.unavailable.store(true, Ordering::Release);
                         }
                         if !matches!(
