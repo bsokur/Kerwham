@@ -1,6 +1,7 @@
 //! On-demand local editing. Nothing in the recorder links the player or
 //! starts an editor worker. One UI thread owns the window and all controls.
 #![windows_subsystem = "windows"]
+mod audio;
 #[cfg(test)]
 mod boundaries;
 mod gallery;
@@ -11,6 +12,7 @@ mod palette;
 mod render;
 mod sdk;
 mod ui;
+mod video;
 mod work;
 
 use job::{Job, Tool};
@@ -76,7 +78,6 @@ impl std::fmt::Display for Error {
                 let reason = match tool {
                     Tool::Probe => "Cannot inspect this media. Check the codec and file.",
                     Tool::Ffmpeg => "Conversion failed. Check free space or try a Precise cut.",
-                    Tool::Play => "Preview failed. Check playback devices.",
                 };
                 // Raw diagnostics can contain file names. Keep them local.
                 write!(

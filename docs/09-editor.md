@@ -2,13 +2,19 @@
 
 Open a completed local clip read-only from the gallery. Keep one edit plan for preview and export. Offer keyboard-accessible playback, start and end handles, one optional middle removal, per-source switches and gain, progress and cancellation.
 
-For a Kerwham MP4 with a default **Playback Mix** followed by two or three labeled sources, show only the original sources. Preview, export and packet-aligned M4A copies address those original streams directly. All source switches start on, including a separately recorded Discord track. Mute any private sources before sharing a copy.
+For a Kerwham MP4 with a default **Playback Mix** followed by two to five labeled sources, show only the original sources. Preview, export and packet-aligned M4A copies address those original streams directly. All source switches start on, including a separately recorded Discord track. Mute any private sources before sharing a copy.
+
+## Side mixer
+
+After inspection, preview the original inline without reserving an output or writing a scratch movie. Display the thumbnail strip and one waveform per original. Make the playhead, selection and middle deletion draggable and keyboard accessible. Coalesce each drag into one undo step. Pause playback on minimize and release workers when leaving the editor.
+
+The default Windows render endpoint supplies the audio clock. Hold the clock during a cache miss and wait for the first selected picture before starting sound. Use elapsed time from the first picture for video alone. Apply live source levels, mute, solo and peak protection as audio is queued. Monitor mute affects playback only. Solo temporarily overrides the source switches and affects export until cleared.
 
 ## Choose the cut
 
 - **Fast.** Copy complete video samples. Snap each retained start forward to an independent frame and each end inward to a sample boundary. Display effective ranges before export. If a join cannot be copied cleanly, offer Precise.
 - **Precise.** Decode from a safe earlier point, discard unwanted frames and re-encode only the retained picture sequence. Use frame boundaries for video. Audio-only edits use sample boundaries independently of video keyframes.
-- **Mix.** Align selected tracks on the original timeline, preserve offsets with silence, trim each interval, then join retained intervals without gaps. Apply source gain, sum in floating point and limit peaks with delay compensation. Preview the same mix and boundaries. Reject empty selections.
+- **Mix.** Align selected tracks on the original timeline, preserve offsets with silence, trim each interval, then join retained intervals without gaps. Apply source gain, sum in floating point and limit stereo peaks to 0.95 by default. Use immediate attenuation during preview and compensated look-ahead on rendered mixes. With protection off, a boosted mix can clip. Preview the same mix and boundaries. Reject empty selections.
 
 ## Output contract
 

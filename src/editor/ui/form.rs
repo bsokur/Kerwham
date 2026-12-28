@@ -1,13 +1,9 @@
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use windows::Win32::{
     Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
-    UI::{
-        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT},
-        HiDpi::*,
-        Input::KeyboardAndMouse::*,
-    },
+    UI::{Controls::DRAWITEMSTRUCT, HiDpi::*, Input::KeyboardAndMouse::*},
 };
 const CLASS: windows::core::PCWSTR = w!("Kerwham.Editor.1");
 const WIDTH: i32 = 880;
@@ -15,7 +11,6 @@ const HEIGHT: i32 = 614;
 const COMMAND: u32 = WM_APP + 1;
 thread_local! {
     pub(super) static PICTURES:RefCell<[Option<Vec<u8>>;COUNT]>=const{RefCell::new([const{None};COUNT])};
-    pub(super) static BARS:Cell<[(i32,i32);2]>=const{Cell::new([(0,0);2])};
 }
 
 fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
@@ -24,42 +19,16 @@ fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
     // SAFETY: User32 lends this child and DC only within WM_DRAWITEM.
     // Window data is a scalar selection flag. Images own complete BGRA rows.
     unsafe {
-        if id != TIMELINE && !(IMAGES..IMAGES + COUNT as u16).contains(&id) {
+        if !(IMAGES..IMAGES + COUNT as u16).contains(&id) {
             let selected = GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1;
-            return button(item, selected || id == EXPORT, BASE);
+            return button(item, selected, BASE);
         }
         let r = item.rcItem;
         let dc = item.hDC;
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         tile(dc, r, FIELD, FIELD, 6);
-        if id == TIMELINE {
-            for (a, b) in BARS.try_with(Cell::get).unwrap_or_default() {
-                if b > a {
-                    let x = |p| r.left + w * p / 10000;
-                    let band = RECT {
-                        left: x(a),
-                        right: x(b).max(x(a) + 1),
-                        top: r.top + 4,
-                        bottom: r.bottom - 4,
-                    };
-                    tile(dc, band, STRIP, MINT, 6);
-                    for edge in [band.left, band.right - 4] {
-                        tile(
-                            dc,
-                            RECT {
-                                left: edge,
-                                right: edge + 4,
-                                ..r
-                            },
-                            MINT,
-                            MINT,
-                            4,
-                        );
-                    }
-                }
-            }
-        } else if GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1 {
+        if GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1 {
             // Fixed audio glyph. Never decode a sound file while browsing.
             let mid = r.top + h / 2;
             let unit = (w / 18).max(1);
@@ -126,11 +95,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = PostMessageW(Some(hwnd), COMMAND, WPARAM(id.into()), LPARAM(0));
         };
         match msg {
+            WM_CAPTURECHANGED => post(LOST),
             WM_CLOSE => post(CLOSE),
             WM_SIZE => post(VISIBILITY),
             WM_COMMAND if lp.0 != 0 => {
                 let code = (wp.0 >> 16) as u32;
-                if code == BN_CLICKED || code == EN_CHANGE {
+                if code == BN_CLICKED {
                     post(wp.0 as u16);
                 }
             }
@@ -150,8 +120,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let id = GetDlgCtrlID(HWND(lp.0 as *mut _)) as u16;
                 let dc = HDC(wp.0 as *mut _);
                 let color = match id {
-                    NOTICE | EFFECT | BUDGET => MINT,
-                    SUB | DETAILS..=44 | ENCODING | PAGE => MUTED,
+                    NOTICE | BUDGET => MINT,
+                    SUB | DETAILS..=44 | PAGE => MUTED,
                     _ => TEXT,
                 };
                 let bg = if msg == WM_CTLCOLOREDIT { FIELD } else { BASE };
@@ -195,7 +165,6 @@ impl Drop for Form {
 enum Kind {
     Label(usize),
     Button,
-    Input,
     Graphic,
 }
 
@@ -284,19 +253,10 @@ impl Form {
                 WINDOW_STYLE(SS_NOPREFIX.0 | SS_ENDELLIPSIS.0),
                 f,
             ),
-            Kind::Graphic => (
-                w!("STATIC"),
-                WINDOW_STYLE(SS_OWNERDRAW.0 | if id == TIMELINE { SS_NOTIFY.0 } else { 0 }),
-                0,
-            ),
+            Kind::Graphic => (w!("STATIC"), WINDOW_STYLE(SS_OWNERDRAW.0), 0),
             Kind::Button => (
                 w!("BUTTON"),
                 WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                0,
-            ),
-            Kind::Input => (
-                w!("EDIT"),
-                WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_AUTOHSCROLL) as u32),
                 0,
             ),
         };
@@ -319,9 +279,6 @@ impl Form {
                 None,
             )?;
             self.fonts.assign(child, font);
-            if matches!(kind, Kind::Input) {
-                SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(14)), None);
-            }
         }
         self.controls.push(id);
         Ok(())
@@ -346,59 +303,6 @@ impl Form {
         self.add(PREV, Button, "Previous", [487, 503, 108, 36])?;
         self.add(PAGE, Label(0), "", [615, 511, 124, 26])?;
         self.add(NEXT, Button, "Next", [746, 503, 108, 36])?;
-        self.add(BACK, Button, "Gallery", [724, 19, 130, 36])?;
-        self.add(160, Label(2), "Trim in seconds", [27, 92, 220, 30])?;
-        self.add(RESET, Button, "Reset trim", [721, 86, 133, 36])?;
-        self.add(
-            161,
-            Label(1),
-            "Click the bar to move the nearest handle.",
-            [258, 98, 450, 24],
-        )?;
-        self.add(TIMELINE, Graphic, "Effective selection", [27, 134, 827, 32])?;
-        for (i, label) in ["Start", "End", "Remove from", "Resume at"]
-            .into_iter()
-            .enumerate()
-        {
-            let x = 27 + i as i32 * 211;
-            self.add(162 + i as u16, Label(1), label, [x, 178, 182, 22])?;
-            self.add(FROM + i as u16, Input, "", [x, 202, 190, 30])?;
-        }
-        self.add(EFFECT, Label(0), "", [27, 246, 827, 24])?;
-        self.add(166, Label(2), "Audio mix", [27, 278, 200, 29])?;
-        self.add(167, Label(1), "Level  ·  0–200%", [307, 284, 136, 23])?;
-        for i in 0..SOURCES as u16 {
-            let y = 315 + i32::from(i) * 39;
-            self.add(TRACK + i, Label(0), "", [27, y + 5, 218, 26])?;
-            self.add(ACTIVE + i, Button, "On", [255, y, 76, 32])?;
-            self.add(GAIN + i, Input, "100", [343, y + 1, 78, 30])?;
-        }
-        self.add(
-            168,
-            Label(1),
-            "No audio tracks in this clip.",
-            [27, 350, 350, 28],
-        )?;
-        self.add(169, Label(2), "Output", [451, 278, 200, 30])?;
-        for (i, label) in ["MP4", "M4A", "WAV", "MP3"].into_iter().enumerate() {
-            self.add(
-                FORMAT + i as u16,
-                Button,
-                label,
-                [451 + i as i32 * 103, 315, 94, 36],
-            )?;
-        }
-        self.add(FAST, Button, "Fast", [451, 366, 197, 36])?;
-        self.add(PRECISE, Button, "Precise", [657, 366, 197, 36])?;
-        self.add(ENCODING, Label(1), "", [451, 422, 403, 24])?;
-        self.add(
-            170,
-            Label(1),
-            "Preview   /   Space to pause, arrows to seek, Q to close",
-            [27, 513, 412, 24],
-        )?;
-        self.add(PREVIEW, Button, "Preview", [451, 501, 197, 42])?;
-        self.add(EXPORT, Button, "Export copy", [657, 501, 197, 42])?;
         self.add(NOTICE, Label(0), "", [27, 571, 710, 28])?;
         self.add(CANCEL, Button, "Cancel", [747, 562, 107, 38])?;
         Ok(())
@@ -415,13 +319,6 @@ impl Form {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         Ok(())
-    }
-    pub(super) fn read(&self, id: u16) -> Result<String> {
-        let mut buf = [0; 32];
-        // SAFETY: all edit controls limit input to 14 units. Windows copies
-        // into our buffer, returning a count excluding the terminator.
-        let n = unsafe { GetWindowTextW(self.child(id)?, &mut buf) };
-        Ok(String::from_utf16_lossy(&buf[..n as usize]))
     }
     pub(super) fn visible(&self, id: u16, visible: bool) -> Result<()> {
         // SAFETY: only hide/show a borrowed child on its UI thread.
@@ -446,28 +343,75 @@ impl Form {
         }
         Ok(())
     }
+    pub(super) fn size(&self) -> Result<(i32, i32)> {
+        let mut r = RECT::default();
+        // SAFETY: window is live on this thread and the rectangle is writable.
+        unsafe {
+            GetClientRect(self.hwnd, &mut r)?;
+        }
+        Ok((r.right, r.bottom))
+    }
+    pub(super) fn redraw(&self) {
+        // SAFETY: request a queued paint of this window only.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
     pub(super) fn switch(&self, editing: bool) -> Result<()> {
         for &id in &self.controls {
-            let show = if id < BACK {
-                true
-            } else if id == BACK || id >= FROM {
-                editing
-            } else {
-                !editing
-            };
-            self.visible(id, show)?;
+            self.visible(id, !editing)?;
         }
-        // SAFETY: parent owns and outlives the focused child.
+        // SAFETY: this UI thread owns the live parent and its children.
+        // Adjust the client size within the work area without stealing focus.
         unsafe {
-            let _ = SetFocus(Some(self.child(if editing { FROM } else { SORT })?));
+            let mut area = RECT::default();
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            let work = info.rcWork;
+            let (width, height) = (work.right - work.left, work.bottom - work.top);
+            let dpi = GetDpiForSystem();
+            if editing {
+                let fit = (dpi as i32)
+                    .min((width - 28) * 96 / 1100)
+                    .min((height - 65) * 96 / 854);
+                area.right = scale(1100, fit).max(940).min(width - 24);
+                area.bottom = scale(854, fit).max(650).min(height - 56);
+            } else {
+                area.right = scale(WIDTH, self.dpi);
+                area.bottom = scale(HEIGHT, self.dpi);
+            }
+            let style = WINDOW_STYLE(GetWindowLongW(self.hwnd, GWL_STYLE) as u32);
+            AdjustWindowRectExForDpi(&mut area, style, false, WINDOW_EX_STYLE::default(), dpi)?;
+            let (w, h) = (area.right - area.left, area.bottom - area.top);
+            SetWindowPos(
+                self.hwnd,
+                None,
+                work.left + (width - w) / 2,
+                work.top + (height - h) / 2,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            let _ = SetFocus(Some(if editing {
+                self.hwnd
+            } else {
+                self.child(SORT)?
+            }));
         }
+        self.redraw();
         Ok(())
     }
     pub(super) fn timer(&self, enabled: bool) -> Result<()> {
         // SAFETY: window-scoped timer, no callback. Teardown kills the timer.
         unsafe {
             if enabled {
-                if SetTimer(Some(self.hwnd), 1, 75, None) == 0 {
+                if SetTimer(Some(self.hwnd), 1, 16, None) == 0 {
                     return Err(windows::core::Error::from_thread().into());
                 }
             } else {
@@ -476,7 +420,70 @@ impl Form {
         }
         Ok(())
     }
-    pub(super) fn next(&self) -> Result<u16> {
+    fn editor_event(&self, m: &MSG, view: &View) -> Result<Option<Event>> {
+        let x = i32::from(m.lParam.0 as i16);
+        let y = i32::from((m.lParam.0 >> 16) as i16);
+        // SAFETY: handle queued messages on the window's own thread. The DC
+        // belongs to this paint transaction only. No View reference is stored
+        // in native data or made available to reentrant window procedures.
+        unsafe {
+            Ok(match m.message {
+                WM_PAINT => {
+                    let (w, h) = self.size()?;
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(self.hwnd, &mut ps);
+                    if !dc.is_invalid() && w > 0 && h > 0 {
+                        canvas::draw(dc, w, h, view);
+                    }
+                    let _ = EndPaint(self.hwnd, &ps);
+                    None
+                }
+                WM_LBUTTONDOWN => {
+                    let (w, h) = self.size()?;
+                    let action = canvas::hit(w, h, x, y, view);
+                    if action.is_some_and(Action::draggable) {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                    Some(Event::Down(action))
+                }
+                WM_MOUSEMOVE if GetCapture() == self.hwnd => Some(Event::Move(x)),
+                WM_LBUTTONUP if GetCapture() == self.hwnd => {
+                    let _ = ReleaseCapture();
+                    Some(Event::Up(x))
+                }
+                WM_KEYDOWN => {
+                    let key = VIRTUAL_KEY(m.wParam.0 as u16);
+                    let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+                    let repeat = m.lParam.0 & (1 << 30) != 0;
+                    match key {
+                        VK_TAB => Some(Event::Tab(GetKeyState(i32::from(VK_SHIFT.0)) < 0)),
+                        VK_LEFT | VK_DOWN => Some(Event::Nudge(-1)),
+                        VK_RIGHT | VK_UP => Some(Event::Nudge(1)),
+                        _ if repeat => None,
+                        VK_ESCAPE => Some(Event::Activate(Action::Cancel)),
+                        VK_SPACE if !view.export => Some(Event::Activate(Action::Play)),
+                        VK_RETURN | VK_SPACE => {
+                            Some(Event::Activate(view.focus.unwrap_or(if view.export {
+                                Action::Confirm
+                            } else {
+                                Action::Play
+                            })))
+                        }
+                        VK_HOME => Some(Event::Activate(Action::First)),
+                        VK_END => Some(Event::Activate(Action::Last)),
+                        VK_I => Some(Event::Activate(Action::In)),
+                        VK_O => Some(Event::Activate(Action::Out)),
+                        VK_Z if ctrl => Some(Event::Activate(Action::Undo)),
+                        VK_Y if ctrl => Some(Event::Activate(Action::Redo)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+        }
+    }
+    pub(super) fn next(&self, view: Option<&View>) -> Result<Event> {
+        let command = |id| Ok(Event::Command(id));
         let mut m = MSG::default();
         loop {
             // SAFETY: UI thread owns this queue and its stack message. The
@@ -484,26 +491,44 @@ impl Form {
             unsafe {
                 match GetMessageW(&mut m, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
-                    0 => return Ok(CLOSE),
+                    0 => return command(CLOSE),
                     _ => {}
                 }
                 if m.hwnd == self.hwnd {
                     match m.message {
-                        COMMAND => return Ok(m.wParam.0 as u16),
-                        WM_TIMER => return Ok(TICK),
+                        COMMAND if m.wParam.0 == usize::from(LOST) => {
+                            // A new drag can have captured the pointer before the
+                            // notification for the previous release was dequeued.
+                            if GetCapture() != self.hwnd {
+                                return Ok(Event::Lost);
+                            }
+                            continue;
+                        }
+                        COMMAND => return command(m.wParam.0 as u16),
+                        WM_TIMER => return command(TICK),
+                        WM_PAINT | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_KEYDOWN
+                            if view.is_some() =>
+                        {
+                            if let Some(v) = view
+                                && let Some(e) = self.editor_event(&m, v)?
+                            {
+                                return Ok(e);
+                            }
+                            continue;
+                        }
                         _ => {}
                     }
                 }
                 if m.message == WM_KEYDOWN {
                     match VIRTUAL_KEY(m.wParam.0 as u16) {
-                        VK_ESCAPE => return Ok(CANCEL),
-                        VK_NEXT => return Ok(NEXT),
-                        VK_PRIOR => return Ok(PREV),
-                        VK_F5 => return Ok(REFRESH),
+                        VK_ESCAPE => return command(CANCEL),
+                        VK_NEXT => return command(NEXT),
+                        VK_PRIOR => return command(PREV),
+                        VK_F5 => return command(REFRESH),
                         VK_RETURN if GetParent(m.hwnd).ok() == Some(self.hwnd) => {
                             let id = GetDlgCtrlID(m.hwnd) as u16;
                             if IsWindowEnabled(m.hwnd).as_bool() {
-                                return Ok(id);
+                                return command(id);
                             }
                         }
                         _ => {}

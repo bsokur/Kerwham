@@ -1,5 +1,4 @@
 //! Stage in a unique, pinned directory. Only the verified handle is renamed.
-//! Preview gets its own scratch folder and never consumes the writer slot.
 use super::{FORMATS, Stamp, exclusive, limit, output, parent, read_only, remove, storage};
 use crate::{Error, Job, Result};
 use std::{
@@ -60,12 +59,6 @@ impl Output {
         Self::create(folder, extension, Some(destination))
     }
 
-    pub(crate) fn preview(source: &Path, extension: &str) -> Result<Self> {
-        // Reject an invalid source before staging playback away from the library.
-        output::drive(parent(source)?)?;
-        Self::create(&std::env::temp_dir(), extension, None)
-    }
-
     fn create(folder: &Path, extension: &str, destination: Option<Destination>) -> Result<Self> {
         if !FORMATS.contains(&extension) {
             return Err(Error::Destination);
@@ -102,7 +95,7 @@ impl Output {
     }
 
     /// After the encoder exits, deny all writes/deletes through the entire
-    /// validation pass (and through playback, for a preview).
+    /// validation pass.
     pub(crate) fn seal(&mut self) -> Result<()> {
         let pin = read_only(&self.path)?;
         let stamp = Stamp::read(&pin)?;
@@ -196,16 +189,11 @@ mod tests {
     use crate::gallery::{tests::scratch, usage};
 
     #[test]
-    fn preview_and_failed_renders_release_all_temporary_files() -> Result<()> {
-        let dir = scratch("preview")?;
+    fn failed_renders_release_all_temporary_files() -> Result<()> {
+        let dir = scratch("failed")?;
         let source = dir.join("original.mp4");
         fs::write(&source, b"source")?;
-        let preview = Output::preview(&source, "mp4")?;
-        let preview_dir = parent(preview.path())?.to_owned();
-        fs::write(preview.path(), b"partial")?;
         let slot = Output::reserve(&dir, "wav", 1, None)?;
-        drop(preview);
-        assert!(!preview_dir.try_exists()?);
         fs::write(slot.path(), b"partial")?;
         drop(slot);
         assert_eq!(fs::read_dir(&dir)?.count(), 1);

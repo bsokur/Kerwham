@@ -24,7 +24,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M4 adds a local [gallery and clip editor](#gallery-and-clip-editor).** Trim a replay, cut out a middle section, adjust each audio track and preview the result. Export a new MP4, M4A, WAV or MP3. The [focused M4 checks](evidence/M4.md) covered generated markers, cancellation and a live recording on a Radeon RX 6800M. Preview renders the selection before playback, so long edits take time to open.
+**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** The Side mixer plays your clip inside the editor. Drag the trim handles, cut out a section and adjust individual tracks while listening. Preview starts from the original after inspection, without rendering a temporary copy. See the [M4 checks](evidence/M4.md) for playback, export and hardware results.
 
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
@@ -119,7 +119,7 @@ cargo build --release --locked
 
 The [build script](build.rs) copies the Space Grotesk license and four runtime DLLs next to `target\release\kerwham.exe`. Keep them together. If the SDK version check fails, compare the installed libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
 
-The same command builds `target\release\kerwham-editor.exe`. Keep both executables side by side. Leave the full SDK in place after building. The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe, FFplay and their seven DLLs in the SDK's original `bin` directory. Rebuild after moving the SDK.
+The same command builds `target\release\kerwham-editor.exe`. Keep both executables side by side. Leave the full SDK in place after building. The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe and their seven DLLs in the SDK's original `bin` directory. Rebuild after moving the SDK.
 
 ## Desktop controls
 
@@ -197,11 +197,24 @@ Windows selected the mix automatically in [all six generated playback tests](evi
 
 Choose **Open gallery** in settings or the tray. The gallery lists completed files in your clips folder, newest first. Cycle the sort button through date, name, size and type. Switch direction independently. Use **Page Up**, **Page Down** or the mouse wheel to browse, **F5** to refresh, and **Tab** and **Enter** to select an action. **Delete** asks for confirmation and permanently removes the named file. Closing the editor leaves replay running.
 
-1. Choose **Edit**. Enter start and end times in seconds or click the timeline to move the nearest handle. Fill in **Remove from** and **Resume at** to cut out the middle. The **Keep** line shows the actual ranges.
-2. For MP4, **Fast** copies video and moves each start forward to an independent frame. **Precise** keeps complete frames and re-encodes H.264 on the CPU. Recording stays on the GPU. Audio-only cuts use 48 kHz sample boundaries.
-3. Toggle up to five original tracks and set each level from 0 to 200%. Application tracks show their slot and executable name. The editor starts with all original sources on and skips the playback mix to avoid doubling the sound. MP4 combines enabled sources into one stereo AAC track. Mute everything for video only. With sound enabled, choose M4A, WAV or MP3 to extract audio. M4A copies unchanged AAC when one continuous selection fits whole packets.
-4. **Preview** renders and verifies a temporary copy using the same settings as export. In the player, press **Space** to pause, **Left** or **Right** to seek and **Q** to close. Use **Cancel** or **Escape** in the editor to stop work.
-5. **Export copy** creates a new `Kerwham-edit-…` file alongside the original after verification. The recorder and editor share one writer slot per folder. Wait for a busy write to finish before saving another clip. Save changes to the folder limit in **Storage** before exporting.
+Choose **Edit** to open the Side mixer. The preview, track controls and timeline share one window. The thumbnails and colored waveforms load in the background.
+
+| To do this | In the editor |
+| --- | --- |
+| Play or pause | Click the picture or press **Space**. Click or drag along the timeline to seek. Playback skips removed sections. |
+| Choose the part to keep | Drag the mint handles or press **I** and **O** at the playhead. Use **←** and **→** to step by a frame, or 10 ms for audio. **Home** and **End** jump to the selected edges. |
+| Remove a section | Choose **Cut middle** and drag the two red handles. **Trim** restores the middle. **Reset** clears all cuts. |
+| Balance sound | Drag a track slider from 0 to 200%. Click its speaker to mute or **S** to solo. Changes affect playback and export. The speaker under the video mutes only your preview. |
+| Undo or redo | Use **Ctrl+Z** or **Ctrl+Y**. A drag counts as one edit. Use **Tab** or **Shift+Tab** to focus controls, **Enter** to activate and the arrows to adjust a focused handle or level. |
+
+**Check the mix before sharing.** Each clip opens with up to five original sources at 100%, including any recorded voices. The editor skips the file’s Playback Mix. Solo exports only that source. Keep **Peak protection** on to limit combined levels. Edits apply to this session and leave your recording settings unchanged.
+
+Choose **Export** to review the duration, included sources and format. **Precise** keeps whole frames and re-encodes H.264 on the CPU. **Fast** copies video, moving each start forward to an independent frame. Check the effective ranges in the footer. Audio-only edits use 48 kHz sample boundaries.
+
+- **MP4** includes one stereo AAC mix. Mute all sources for video only.
+- **M4A**, **WAV** and **MP3** export sound alone. M4A can copy unchanged AAC when a single source and continuous selection align to whole packets.
+
+**Export copy** verifies a new `Kerwham-edit-…` file before saving it beside the original. Use **Cancel** or **Escape** to stop an export. The recorder and editor share one writer slot per folder during saves. Preview leaves that slot free.
 
 To open a folder or clip directly from PowerShell, use one of these commands.
 
@@ -324,7 +337,7 @@ Inspect the clip from the same PowerShell session. The first command checks the 
 
 ### Development checks
 
-The [M4 reproduction guide](evidence/M4.md#reproduce-the-checks) includes the editor tests, a recorder-to-gallery hardware check and the second-launch test.
+Run `.\tools\Test-M4Editor.ps1` from the build shell with a working Windows audio output to test the editor against generated media. The [M4 reproduction guide](evidence/M4.md#reproduce-the-checks) includes the editor tests, a recorder-to-gallery hardware check and the second-launch test.
 
 Run the device-independent tests with the same SDK configuration.
 

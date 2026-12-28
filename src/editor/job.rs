@@ -1,11 +1,11 @@
-//! One child at a time, no shell or inherited stdin. Drain both pipes while
+//! One child per job, no shell or inherited stdin. Drain both pipes while
 //! polling cancellation. Join readers and reap before the output guard drops.
 use super::{Error, Result, sdk};
 use std::{
     ffi::OsString,
     io::{self, Read},
     os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -19,14 +19,12 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 pub(crate) enum Tool {
     Probe,
     Ffmpeg,
-    Play,
 }
 impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::Probe => "ffprobe.exe",
             Self::Ffmpeg => "ffmpeg.exe",
-            Self::Play => "ffplay.exe",
         }
     }
 }
@@ -59,22 +57,41 @@ impl Job {
         self.percent.load(Ordering::Relaxed)
     }
     pub(crate) fn run(&self, tool: Tool, args: &[OsString], max_stdout: usize) -> Result<Vec<u8>> {
-        self.execute(tool, args, max_stdout, None)
+        self.execute(tool, args, move |stdout| {
+            let (data, overflow) = read_pipe(stdout, max_stdout, None, &AtomicU8::new(0))?;
+            if overflow {
+                return Err(Error::Invalid("The clip exceeds the inspection limit."));
+            }
+            Ok(data)
+        })
+    }
+    /// Consume raw media incrementally, never retaining the entire decode.
+    /// Readers blocked on a bounded queue must be released by their owner
+    /// before it waits for cancellation. The child and readers are joined here.
+    pub(crate) fn stream<T: Send + 'static>(
+        &self,
+        args: &[OsString],
+        read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.execute(Tool::Ffmpeg, args, read)
     }
     pub(crate) fn progress(&self, args: &[OsString], duration_us: i64) -> Result<()> {
         let mut cmd = vec!["-progress".into(), "pipe:1".into(), "-nostats".into()];
         cmd.extend_from_slice(args);
-        self.execute(Tool::Ffmpeg, &cmd, 0, Some(duration_us))?;
+        let percent = Arc::clone(&self.percent);
+        self.stream(&cmd, move |stdout| {
+            read_pipe(stdout, 0, Some(duration_us), &percent)?;
+            Ok(())
+        })?;
         self.percent.store(100, Ordering::Relaxed);
         Ok(())
     }
-    fn execute(
+    fn execute<T: Send + 'static>(
         &self,
         tool: Tool,
         args: &[OsString],
-        cap: usize,
-        duration: Option<i64>,
-    ) -> Result<Vec<u8>> {
+        read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         self.check()?;
         sdk::check()?;
         self.check()?;
@@ -103,9 +120,7 @@ impl Job {
         let mut child = Reap(cmd.spawn()?);
         let stdout = child.0.stdout.take().ok_or(Error::Worker)?;
         let stderr = child.0.stderr.take().ok_or(Error::Worker)?;
-        let progress = Arc::clone(&self.percent);
-        let out =
-            thread::Builder::new().spawn(move || read_pipe(stdout, cap, duration, &progress))?;
+        let out = thread::Builder::new().spawn(move || read(stdout))?;
         let err = match thread::Builder::new()
             .spawn(move || read_pipe(stderr, 65536, None, &AtomicU8::new(0)))
         {
@@ -138,16 +153,12 @@ impl Job {
         let bytes = out.join();
         let diagnostics = err.join();
         let status = status?;
-        let (data, overflow) = bytes.map_err(|_| Error::Worker)??;
         let (detail, _) = diagnostics.map_err(|_| Error::Worker)??;
         self.check()?;
         if !status.success() {
             return Err(Error::Tool(tool, status.code(), detail));
         }
-        if overflow {
-            return Err(Error::Invalid("The clip exceeds the inspection limit."));
-        }
-        Ok(data)
+        bytes.map_err(|_| Error::Worker)?
     }
 }
 

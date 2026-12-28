@@ -150,6 +150,7 @@ enum Stream {
 }
 
 struct Input {
+    height: u32,
     media: Media,
     origin_us: i64,
     streams: Vec<Stream>,
@@ -177,6 +178,7 @@ fn metadata(flat: &str) -> Result<Input> {
     let mut streams = Vec::new();
     let mut audio = Vec::new();
     let mut picture = false;
+    let mut height = 0;
     let mut mix = false;
     let mut source_order = Source::ALL.into_iter();
     for n in 0..Source::ALL.len() + 2 {
@@ -211,6 +213,7 @@ fn metadata(flat: &str) -> Result<Input> {
                     avcc,
                     ticks_per_sec,
                 });
+                height = dimension("height");
                 picture = true;
             }
             (Some("audio"), Some(codec @ ("aac" | "mp3" | "pcm_s16le")))
@@ -278,6 +281,7 @@ fn metadata(flat: &str) -> Result<Input> {
         return Err(UNSUPPORTED);
     }
     Ok(Input {
+        height,
         origin_us,
         media: Media {
             duration_us,
@@ -366,7 +370,12 @@ fn audio_bounds(
 /// Source and containing directory remain pinned by the caller while the two
 /// bounded probes and this sequential access-unit check run.
 pub(super) fn inspect(path: &Path, job: &Job) -> Result<Media> {
+    details(path, job).map(|(media, _)| media)
+}
+
+pub(super) fn details(path: &Path, job: &Job) -> Result<(Media, u32)> {
     let Input {
+        height,
         mut media,
         origin_us,
         streams,
@@ -380,7 +389,7 @@ pub(super) fn inspect(path: &Path, job: &Job) -> Result<Media> {
             }
         )
     }) {
-        return Ok(media);
+        return Ok((media, height));
     }
     let packets = probe(path, job, true)?;
     let mut source = File::open(path)?;
@@ -435,7 +444,7 @@ pub(super) fn inspect(path: &Path, job: &Job) -> Result<Media> {
         let end = media.video.last().ok_or(PICTURE)?.end_us;
         media.duration_us = media.duration_us.max(end);
     }
-    Ok(media)
+    Ok((media, height))
 }
 
 /// Drop unselected packets before moving the survivors onto a continuous

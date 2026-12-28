@@ -124,7 +124,7 @@ impl Fixture {
     fn export(&self, media: &Media, request: &Request, file: &str, job: &Job) -> Result<PathBuf> {
         let plan = resolve(media, request)?;
         let path = self.0.join(file);
-        render(&self.input(), media, &plan, &path, job)?;
+        render(&self.input(), media, &plan, true, &path, job)?;
         verify(&path, &plan, job)?;
         assert!(
             !fs::read(&path)?
@@ -539,7 +539,17 @@ fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
             &["-map", "0:a:0", "-c:a", "copy", "-f", "streamhash"]
         )?
     );
-    assert!(render(&source, &media, &resolve(&media, &only)?, &source, &job).is_err());
+    assert!(
+        render(
+            &source,
+            &media,
+            &resolve(&media, &only)?,
+            true,
+            &source,
+            &job
+        )
+        .is_err()
+    );
     assert_eq!(before, fs::read(source)?);
     Ok(())
 }
@@ -586,7 +596,7 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
             gains: vec![200],
         },
     )?;
-    render(&source, &media, &plan, &output, &job)?;
+    render(&source, &media, &plan, true, &output, &job)?;
     verify(&output, &plan, &job)?;
     let samples = decode(
         &job,
@@ -602,6 +612,21 @@ fn audio_only_impulses_keep_exact_samples_and_limiter_latency() -> Result<()> {
             assert_eq!(level, 0.0, "unexpected impulse at {index}");
         }
     }
+    let raw = fixture.0.join("unprotected.wav");
+    render(&source, &media, &plan, false, &raw, &job)?;
+    verify(&raw, &plan, &job)?;
+    let samples = decode(
+        &job,
+        &raw,
+        &["-map", "0:a:0", "-af", "pan=mono|c0=c0", "-f", "s16le"],
+    )?;
+    let peaks = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|word| i16::from_le_bytes(**word) == i16::MAX)
+        .count();
+    assert_eq!(peaks, 4);
     assert_eq!(before, fs::read(source)?);
     Ok(())
 }

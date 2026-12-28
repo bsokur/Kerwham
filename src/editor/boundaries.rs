@@ -164,7 +164,7 @@ fn muted_vfr_cuts_preserve_every_retained_picture_and_timestamp() -> Result<()> 
             .collect();
         assert_eq!(times, [(start, 1_400_000), (resume, 3_850_000)]);
         let output = files.0.join(name);
-        render::render(&input, &media, &plan, &output, &job)?;
+        render::render(&input, &media, &plan, true, &output, &job)?;
         render::verify(&output, &plan, &job)?;
         let copy = inspect::inspect(&output, &job)?;
         assert!(copy.audio.is_empty());

@@ -1,4 +1,4 @@
-//! One render path for the preview and the copy. Paths are separate OS arguments.
+//! Render the editor's resolved selection to a new copy. Paths are separate OS arguments.
 //! Only checked stream ordinals and numbers from a resolved plan enter filter syntax.
 
 use std::ffi::OsString;
@@ -19,7 +19,7 @@ fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
 
-fn demuxer(input: &Path) -> Result<&'static str> {
+pub(super) fn demuxer(input: &Path) -> Result<&'static str> {
     match input
         .extension()
         .and_then(|x| x.to_str())
@@ -33,7 +33,7 @@ fn demuxer(input: &Path) -> Result<&'static str> {
     }
 }
 
-fn input_args(container: &str, path: &Path) -> Vec<OsString> {
+pub(super) fn input_args(container: &str, path: &Path) -> Vec<OsString> {
     let mut input = args(&[
         "-max_alloc",
         "67108864",
@@ -155,6 +155,7 @@ fn audio_trim(range: &Interval) -> String {
 fn mixed_audio(
     plan: &Plan,
     selected: &[(usize, u16)],
+    protect: bool,
     filters: &mut Vec<String>,
     options: &mut Vec<OsString>,
 ) -> Result<()> {
@@ -191,9 +192,12 @@ fn mixed_audio(
         }
         _ => return Err(Error::Invalid(BAD_PLAN)),
     };
-    filters.push(format!(
-        "{joined},alimiter=limit=0.95:level=0:latency=1[mix]"
-    ));
+    let limiter = if protect {
+        ",alimiter=limit=0.95:level=0:latency=1"
+    } else {
+        ""
+    };
+    filters.push(format!("{joined}{limiter}[mix]"));
     options.extend(args(&["-map", "[mix]", "-ar", "48000", "-ac", "2", "-c:a"]));
     options.extend(match plan.format {
         Format::Mp4 | Format::M4a => args(&["aac", "-b:a", "160k"]),
@@ -205,6 +209,7 @@ fn mixed_audio(
 
 fn audio(
     media: &Media,
+    protect: bool,
     plan: &Plan,
     filters: &mut Vec<String>,
     options: &mut Vec<OsString>,
@@ -238,7 +243,7 @@ fn audio(
             ),
         ]));
     } else if !selected.is_empty() {
-        mixed_audio(plan, &selected, filters, options)?;
+        mixed_audio(plan, &selected, protect, filters, options)?;
     } else if plan.format != Format::Mp4 {
         return Err(Error::Invalid("Select a sound track first."));
     }
@@ -246,7 +251,14 @@ fn audio(
 }
 
 /// Render only to the caller's fresh private temporary destination.
-pub fn render(input: &Path, media: &Media, plan: &Plan, output: &Path, job: &Job) -> Result<()> {
+pub fn render(
+    input: &Path,
+    media: &Media,
+    plan: &Plan,
+    protect: bool,
+    output: &Path,
+    job: &Job,
+) -> Result<()> {
     let mut command = args(&[
         "-hide_banner",
         "-loglevel",
@@ -279,7 +291,7 @@ pub fn render(input: &Path, media: &Media, plan: &Plan, output: &Path, job: &Job
             Mode::Precise => precise_video(media, plan, &mut filters, &mut options)?,
         }
     }
-    audio(media, plan, &mut filters, &mut options)?;
+    audio(media, protect, plan, &mut filters, &mut options)?;
     if !filters.is_empty() {
         command.extend(args(&["-filter_complex", &filters.join(";")]));
     }

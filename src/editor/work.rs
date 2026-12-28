@@ -8,7 +8,7 @@ use super::{
 use kerwham::edit::{Format, Media, Plan};
 use std::{
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
 };
@@ -16,19 +16,21 @@ use std::{
 pub(super) struct Clip {
     pub entry: Entry,
     pub media: Media,
+    pub height: u32,
     _pin: Opened,
 }
 impl Clip {
-    fn open(entry: Entry, job: &Job) -> Result<Self> {
+    pub(super) fn open(entry: Entry, job: &Job) -> Result<Self> {
         let pin = entry.open()?;
-        let media = inspect::inspect(&entry.path, job)?;
+        let (media, height) = inspect::details(&entry.path, job)?;
         Ok(Self {
             entry,
             media,
+            height,
             _pin: pin,
         })
     }
-    fn save(&self, plan: &Plan, preview: bool, job: &Job) -> Result<Reply> {
+    fn save(&self, plan: &Plan, protect: bool, job: &Job) -> Result<Reply> {
         job.check()?;
         let path = &self.entry.path;
         let ext = match plan.format {
@@ -69,50 +71,14 @@ impl Clip {
             Format::Mp3 => encoded(24_000),
         };
         let estimate = estimate.saturating_add(estimate / 100).saturating_add(4096);
-        let mut temp = if preview {
-            Output::preview(path, ext)?
-        } else {
-            Output::new(path, ext, estimate)?
-        };
-        render::render(path, &self.media, plan, temp.path(), job)?;
+        let mut temp = Output::new(path, ext, estimate)?;
+        render::render(path, &self.media, plan, protect, temp.path(), job)?;
         job.check()?;
         temp.seal()?;
         render::verify(temp.path(), plan, job)?;
         job.check()?;
-        if !preview {
-            return temp.publish(job).map(Reply::Published);
-        }
-        playback(temp.path(), plan.format, job)?;
-        Ok(Reply::Played)
+        temp.publish(job).map(Reply::Published)
     }
-}
-
-fn playback(path: &Path, format: Format, job: &Job) -> Result<()> {
-    let mut args: Vec<OsString> = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-autoexit",
-        "-window_title",
-        "Kerwham preview   /   Space to pause   /   Arrows to seek   /   Q to close",
-        "-x",
-        "800",
-        "-y",
-        "450",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    if format != Format::Mp4 {
-        args.extend(["-showmode".into(), "waves".into()]);
-    }
-    args.push(path.into());
-    // FFplay may write a final newline on normal close, including at
-    // log level error. Discard its bounded status output.
-    job.run(Tool::Play, &args, 65536)?;
-    Ok(())
 }
 
 pub(super) const THUMB_W: i32 = 160;
@@ -187,7 +153,6 @@ pub(super) enum Reply {
     Image(usize, Option<Vec<u8>>),
     Opened(Arc<Clip>),
     Published(PathBuf),
-    Played,
     Deleted,
 }
 impl Task {
@@ -210,7 +175,7 @@ impl Task {
                 Ok(Reply::Image(index, result.ok()))
             }
             Self::Open(entry) => Clip::open(entry, job).map(Arc::new).map(Reply::Opened),
-            Self::Save(clip, plan, preview) => clip.save(&plan, preview, job),
+            Self::Save(clip, plan, protect) => clip.save(&plan, protect, job),
             Self::Delete(entry) => {
                 entry.delete()?;
                 Ok(Reply::Deleted)

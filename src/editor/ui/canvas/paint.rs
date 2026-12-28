@@ -1,0 +1,255 @@
+//! Paint the complete frame into a private memory DC before presenting it.
+//! No drawing object survives a repaint or crosses the UI thread boundary.
+use super::layout::{Area, Layout, area};
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, POINT, RECT},
+        Graphics::Gdi::*,
+    },
+    core::w,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Font {
+    Small,
+    Label,
+    Strong,
+    Title,
+    Brand,
+    Icon,
+}
+
+pub(super) struct Paint {
+    dc: HDC,
+    bitmap: HBITMAP,
+    fonts: [HFONT; 6],
+    footer: i32,
+}
+
+impl Drop for Paint {
+    fn drop(&mut self) {
+        // SAFETY: the memory DC is the sole user of these private objects.
+        // Destroy it first to release selected objects even on early return.
+        unsafe {
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap.into());
+            for font in &self.fonts {
+                if !font.is_invalid() {
+                    let _ = DeleteObject((*font).into());
+                }
+            }
+        }
+    }
+}
+
+fn rectangle(r: Area) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.w,
+        bottom: r.y + r.h,
+    }
+}
+
+impl Paint {
+    pub fn new(target: HDC, width: i32, height: i32, l: &Layout) -> Option<Self> {
+        // SAFETY: the form lends its paint DC for this synchronous call.
+        // Select only a private compatible bitmap or stock GDI objects.
+        unsafe {
+            let dc = CreateCompatibleDC(Some(target));
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut p = Self {
+                dc,
+                bitmap: CreateCompatibleBitmap(target, width, height),
+                fonts: [HFONT::default(); 6],
+                footer: l.h - 6,
+            };
+            if p.bitmap.is_invalid() || SelectObject(dc, p.bitmap.into()).is_invalid() {
+                return None;
+            }
+            SetMapMode(dc, MM_ANISOTROPIC);
+            let _ = SetWindowExtEx(dc, l.w, l.h, None);
+            let _ = SetViewportExtEx(dc, width, height, None);
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            SetBkMode(dc, TRANSPARENT);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(DC_PEN));
+            for (i, (size, weight)) in [
+                (12, 400),
+                (13, 400),
+                (13, 700),
+                (15, 700),
+                (19, 700),
+                (15, 400),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = if i == Font::Icon as usize {
+                    w!("Segoe MDL2 Assets")
+                } else {
+                    w!("Space Grotesk")
+                };
+                p.fonts[i] = CreateFontW(
+                    -size,
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    name,
+                );
+                if p.fonts[i].is_invalid() {
+                    return None;
+                }
+            }
+            Some(p)
+        }
+    }
+
+    pub fn present(&self, target: HDC, width: i32, height: i32) {
+        // SAFETY: source and borrowed destination are distinct live DCs.
+        // Blit one client-sized bitmap using device pixel coordinates.
+        unsafe {
+            SetMapMode(self.dc, MM_TEXT);
+            let _ = BitBlt(target, 0, 0, width, height, Some(self.dc), 0, 0, SRCCOPY);
+        }
+    }
+
+    pub fn fill(&self, r: Area, color: COLORREF) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        // SAFETY: this DC owns the current color. Its stock brush is borrowed.
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            FillRect(self.dc, &rectangle(r), HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
+    }
+
+    pub fn rounded(&self, r: Area, color: COLORREF, radius: i32) {
+        // SAFETY: the stock pen and brush stay selected on the private DC.
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            SetDCPenColor(self.dc, color);
+            let _ = RoundRect(self.dc, r.x, r.y, r.x + r.w, r.y + r.h, radius, radius);
+        }
+    }
+
+    pub fn outline(&self, r: Area, color: COLORREF) {
+        // SAFETY: the frame uses a borrowed stock brush and a stack rectangle.
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            FrameRect(self.dc, &rectangle(r), HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
+    }
+
+    pub fn triangle(&self, points: [(i32, i32); 3], color: COLORREF) {
+        // SAFETY: GDI consumes the three stack points synchronously.
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            SetDCPenColor(self.dc, color);
+            let _ = Polygon(self.dc, &points.map(|(x, y)| POINT { x, y }));
+        }
+    }
+
+    pub fn label(&self, r: Area, s: &str, font: Font, color: COLORREF, align: DRAW_TEXT_FORMAT) {
+        let mut buf = [0u16; 512];
+        let mut n = 0;
+        for unit in s.encode_utf16().take(buf.len()) {
+            buf[n] = unit;
+            n += 1;
+        }
+        // SAFETY: selected fonts belong to this paint frame. The counted
+        // UTF-16 buffer and stack rectangle outlive DrawTextW.
+        unsafe {
+            SelectObject(self.dc, self.fonts[font as usize].into());
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                &mut buf[..n],
+                &mut rectangle(r),
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
+            );
+        }
+    }
+
+    pub fn icon(&self, r: Area, glyph: &str, color: COLORREF) {
+        self.label(r, glyph, Font::Icon, color, DT_CENTER);
+    }
+
+    pub fn image(&self, r: Area, width: i32, height: i32, data: &[u8]) {
+        if data.len() != (width * height * 4) as usize {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: fixed positive dimensions are checked against a complete
+        // top-down BGRA image. GDI copies the borrowed pixels synchronously.
+        unsafe {
+            StretchDIBits(
+                self.dc,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                0,
+                0,
+                width,
+                height,
+                Some(data.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+
+    pub fn shade(&self, r: Area, color: COLORREF, alpha: u8) {
+        if r.y + r.h >= self.footer || r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        // Use a spare corner of the footer as a solid source pixel.
+        self.fill(area(0, self.footer, 4, 4), color);
+        // SAFETY: the source and destination are disjoint rectangles on the
+        // same private bitmap. No per-pixel alpha data is required.
+        unsafe {
+            let _ = AlphaBlend(
+                self.dc,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                self.dc,
+                0,
+                self.footer,
+                3,
+                3,
+                BLENDFUNCTION {
+                    SourceConstantAlpha: alpha,
+                    ..Default::default()
+                },
+            );
+        }
+        self.fill(area(0, self.footer, 4, 4), super::PANEL);
+    }
+}
