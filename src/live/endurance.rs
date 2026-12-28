@@ -11,9 +11,9 @@ use windows::Win32::System::{
     Threading::{GetCurrentProcess, GetProcessHandleCount},
 };
 
-pub(super) struct Awake(EXECUTION_STATE);
+pub(crate) struct Awake(EXECUTION_STATE);
 impl Awake {
-    pub(super) fn request() -> Result<Self, Error> {
+    pub(crate) fn request() -> Result<Self, Error> {
         // SAFETY: owner-thread request only, no persistent settings. The
         // previous state belongs to this thread and is restored on every exit.
         let old = unsafe {
@@ -34,7 +34,7 @@ impl Drop for Awake {
     }
 }
 
-fn sample() -> Result<[usize; 4], Error> {
+pub(crate) fn process_memory() -> Result<[usize; 3], Error> {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
@@ -51,11 +51,20 @@ fn sample() -> Result<[usize; 4], Error> {
         counters.PrivateUsage,
         counters.WorkingSetSize,
         handles as usize,
+    ])
+}
+
+fn sample() -> Result<[usize; 4], Error> {
+    let [private, resident, handles] = process_memory()?;
+    Ok([
+        private,
+        resident,
+        handles,
         live_video::LEASES.get() as usize,
     ])
 }
 
-fn medians(rows: &[[usize; 4]]) -> [usize; 4] {
+pub(crate) fn medians<const N: usize>(rows: &[[usize; N]]) -> [usize; N] {
     std::array::from_fn(|i| {
         let mut column: Vec<_> = rows.iter().map(|row| row[i]).collect();
         column.sort_unstable();
@@ -157,7 +166,7 @@ fn resource_trace(samples: usize, window: usize) -> Result<(), Error> {
 fn reset_trace() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
-    let mut rows = [[0; 4]; 10];
+    let mut rows = [[0; 3]; 10];
     for (index, row) in rows.iter_mut().enumerate() {
         {
             let child = Window::silent_motion()?;
@@ -188,7 +197,7 @@ fn reset_trace() -> Result<(), Error> {
             assert_eq!(session.replay.usage().bytes(), 0);
         }
         thread::sleep(Duration::from_millis(300));
-        *row = sample()?;
+        *row = process_memory()?;
         println!("After reset {} {:?}", index + 1, &row[..3]);
     }
     // Compare after all session owners have dropped. Medians reject an

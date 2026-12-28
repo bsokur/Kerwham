@@ -2,6 +2,7 @@
 //! No actual game, keyboard input, microphone, Discord or user preferences.
 mod detected;
 mod editor;
+mod endurance;
 mod layout;
 
 use super::*;

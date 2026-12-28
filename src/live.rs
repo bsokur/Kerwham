@@ -931,7 +931,7 @@ fn seconds(ticks: i64) -> f64 {
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
-mod endurance;
+pub(crate) mod endurance;
 #[cfg(test)]
 mod keyboard;
 #[cfg(test)]
