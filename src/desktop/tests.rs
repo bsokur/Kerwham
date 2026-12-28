@@ -11,13 +11,18 @@ use std::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
-fn fixture() -> Result<(Sta, PathBuf, App), Error> {
+pub(super) fn fixture() -> Result<(Sta, PathBuf, App), Error> {
     // SAFETY: each test thread owns its STA until all form resources drop.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
     let sta = Sta;
-    let root = std::env::temp_dir().join(format!("kerwham-settings-{}", std::process::id()));
+    // Windows can reuse the PID of a previous, interrupted fixture.
+    let root = std::env::temp_dir().join(format!(
+        "kerwham-settings-{}-{}",
+        std::process::id(),
+        crate::qpc()?
+    ));
     fs::create_dir(&root)?;
     let app = App::create(root.join("settings.v1"), root.clone())?;
     app.form.show();
@@ -240,7 +245,7 @@ fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error
     Ok(())
 }
 
-fn click(app: &mut App, id: u16) -> Result<(), Error> {
+pub(super) fn click(app: &mut App, id: u16) -> Result<(), Error> {
     assert!(enabled(&app.form, id)?);
     let c = app.form.control(id)?;
     // SAFETY: send a normal button click only to our private test control.

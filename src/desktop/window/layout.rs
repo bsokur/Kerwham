@@ -16,9 +16,11 @@ impl Form {
                 Kind::Number,
             )
         };
-        button(VIDEO, "Save clip", 352, 18, 160, 39)?;
-        button(AUDIO, "Save sound", 522, 18, 174, 39)?;
-        button(START, "Choose window", 706, 18, 188, 39)?;
+        button(VIDEO, "Save clip", 248, 18, 160, 39)?;
+        button(AUDIO, "Save sound", 418, 18, 174, 39)?;
+        button(START, "Choose window", 602, 18, 188, 39)?;
+        button(MINIMIZE_SETTINGS, "Minimize to tray", 818, 18, 36, 39)?;
+        button(CLOSE_SETTINGS, "Close settings", 858, 18, 36, 39)?;
         self.child(STATUS, "Capture off", [46, 82, 392, 25], 2, Kind::Graphic)?;
         label(SOURCE, "", 454, 85, 420, 23, 0)?;
         self.child(INPUTS, "", [46, 109, 828, 23], 1, Kind::Graphic)?;

@@ -93,6 +93,8 @@ const LEVEL_TWO: u16 = 202;
 const AUDIO_MODE: u16 = 210;
 const SYSTEM_SCOPE: u16 = 219;
 const SYSTEM_MIX: u16 = 220;
+const MINIMIZE_SETTINGS: u16 = 221;
+const CLOSE_SETTINGS: u16 = 222;
 const ROWS: [u16; 16] = [
     171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186,
 ];
@@ -397,6 +399,19 @@ fn video_choices(id: u16, current: Quality) -> (Vec<String>, Vec<Quality>) {
             .unzip(),
         _ => (Vec::new(), Vec::new()),
     }
+}
+
+fn current_video_choice(id: u16, quality: Quality, choices: &[Quality]) -> Option<usize> {
+    // The size, rate and bitrate rows produce Custom choices even when a
+    // preset supplies the current value. The preset row must distinguish
+    // Custom from Standard and Economy even when their values match.
+    choices.iter().position(|&choice| match id {
+        PRESET => choice == quality,
+        HEIGHT_CHOICE => choice.resolution() == quality.resolution(),
+        FPS => choice.fps() == quality.fps(),
+        BITRATE => choice.bitrate() == quality.bitrate(),
+        _ => false,
+    })
 }
 
 fn on(value: bool) -> &'static str {
@@ -979,6 +994,10 @@ impl App {
             _ => id,
         };
         match id {
+            MINIMIZE_SETTINGS | CLOSE_SETTINGS => {
+                self.form.caption_command(id == MINIMIZE_SETTINGS);
+                Ok(())
+            }
             START => self.start_or_stop(None),
             SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME | EXCLUDE | EXCLUSIONS => {
                 self.game_control(id)
@@ -1076,7 +1095,8 @@ impl App {
             }
             PRESET | HEIGHT_CHOICE | FPS | BITRATE => {
                 let (labels, choices) = video_choices(id, self.draft.quality);
-                let Some(choice) = self.pick(id, &labels)? else {
+                let current = current_video_choice(id, self.draft.quality, &choices);
+                let Some(choice) = self.pick(id, &labels, current)? else {
                     return Ok(());
                 };
                 self.draft.quality = choices[choice];
@@ -1084,7 +1104,12 @@ impl App {
             ADAPTIVE => self.draft.adaptive = !self.draft.adaptive,
             VKEY | AKEY => {
                 let names: Vec<_> = (1..=11).map(|i| format!("F{i}")).collect();
-                let Some(n) = self.pick(id, &names)? else {
+                let current = if id == VKEY {
+                    self.draft.video_key
+                } else {
+                    self.draft.audio_key
+                };
+                let Some(n) = self.pick(id, &names, usize::from(current).checked_sub(1))? else {
                     return Ok(());
                 };
                 let key = (n + 1) as u8;
@@ -1120,7 +1145,7 @@ impl App {
                         .map(|(_, name)| format!("Record including automatic starts · {name}")),
                 );
                 let anchor = if self.page == MIXER { APP_MIC } else { MIC };
-                let Some(n) = self.pick(anchor, &labels)? else {
+                let Some(n) = self.pick(anchor, &labels, Some(0))? else {
                     return Ok(());
                 };
                 let Some(index) = n.checked_sub(1) else {
@@ -1152,29 +1177,6 @@ impl App {
                 "Changes apply to your next recording. Save settings to keep them."
             },
         )
-    }
-
-    fn pick(&self, id: u16, labels: &[String]) -> Result<Option<usize>, Error> {
-        let child = self.form.control(id)?;
-        let menu = Popup::new(labels)?;
-        // SAFETY: the STA holds the child, owner and menu through synchronous
-        // tracking. No command is posted to a window after the menu drops.
-        unsafe {
-            let mut r = RECT::default();
-            GetWindowRect(child, &mut r)?;
-            let cmd = TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY,
-                r.left,
-                r.bottom,
-                None,
-                self.form.hwnd,
-                None,
-            );
-            Ok((cmd.0 as usize)
-                .checked_sub(1)
-                .filter(|&n| n < labels.len()))
-        }
     }
 
     fn run(mut self, sign_in: bool) -> Result<(), Error> {
@@ -1223,34 +1225,6 @@ impl App {
             if self.quitting && self.worker.is_none() {
                 return Ok(());
             }
-        }
-    }
-}
-struct Popup(HMENU);
-impl Popup {
-    fn new(labels: &[String]) -> Result<Self, Error> {
-        // SAFETY: the menu copies each NUL-terminated label. This owner
-        // destroys the unshared menu on the same STA, including on errors.
-        unsafe {
-            let menu = Self(CreatePopupMenu()?);
-            for (n, label) in labels.iter().enumerate() {
-                AppendMenuW(
-                    menu.0,
-                    MF_STRING,
-                    n + 1,
-                    &HSTRING::from(label.replace('&', "&&")),
-                )?;
-            }
-            Ok(menu)
-        }
-    }
-}
-
-impl Drop for Popup {
-    fn drop(&mut self) {
-        // SAFETY: one unshared popup with no active modal tracking.
-        unsafe {
-            let _ = DestroyMenu(self.0);
         }
     }
 }

@@ -401,7 +401,8 @@ impl App {
             }
             AUTO => {
                 let labels = MODES.map(|(_, label)| label.to_owned());
-                if let Some(i) = self.pick(AUTO, &labels)? {
+                let current = MODES.iter().position(|&(mode, _)| mode == self.draft.mode);
+                if let Some(i) = self.pick(AUTO, &labels, current)? {
                     self.set_mode(MODES[i].0, Self::confirm)?;
                 }
                 Ok(())
@@ -443,7 +444,7 @@ impl App {
                     .iter()
                     .map(|r| r.encode().to_owned())
                     .collect::<Vec<_>>();
-                let Some(i) = self.pick(EXCLUSIONS, &labels)? else {
+                let Some(i) = self.pick(EXCLUSIONS, &labels, None)? else {
                     return Ok(());
                 };
                 let message = format!(
@@ -503,7 +504,7 @@ impl App {
                     .iter()
                     .map(|game| format!("{} · {audio}", game.description()))
                     .collect::<Vec<_>>();
-                let Some(i) = self.pick(REVIEW, &labels)? else {
+                let Some(i) = self.pick(REVIEW, &labels, None)? else {
                     return Ok(());
                 };
                 if self.confirm(

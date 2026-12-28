@@ -16,7 +16,17 @@ fn page_shortcuts_cycle_in_display_order() {
 
 fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
     let mut controls = TABS.to_vec();
-    controls.extend([START, VIDEO, AUDIO, BROWSE, OPEN, GALLERY, APPLY]);
+    controls.extend([
+        START,
+        VIDEO,
+        AUDIO,
+        MINIMIZE_SETTINGS,
+        CLOSE_SETTINGS,
+        BROWSE,
+        OPEN,
+        GALLERY,
+        APPLY,
+    ]);
     let mut buttons = Vec::<(u16, RECT)>::new();
     let mut origin = POINT::default();
     let mut client = RECT::default();
@@ -91,6 +101,57 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
 }
 
 #[test]
+#[ignore = "native integrated header, private Settings profile and temporary tray icon"]
+fn integrated_header_drags_only_on_background_and_restores_from_tray() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let hwnd = app.form.hwnd;
+    let hit = |x: i32, y: i32| {
+        let screen = LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
+        // SAFETY: a synchronous hit test carries packed coordinates only.
+        unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(screen)).0 as u32 }
+    };
+    for action in [CLOSE_SETTINGS, MINIMIZE_SETTINGS] {
+        // SAFETY: query only the live fixture and its own child windows.
+        unsafe {
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            GetWindowRect(hwnd, &mut outer)?;
+            GetClientRect(hwnd, &mut client)?;
+            assert!(ClientToScreen(hwnd, &mut origin).as_bool());
+            assert_eq!((origin.x, origin.y), (outer.left, outer.top));
+            assert_eq!(outer.bottom - outer.top, client.bottom);
+            assert_eq!(outer.right - outer.left, client.right);
+            assert!(!GetSystemMenu(hwnd, false).is_invalid());
+            let dpi = (client.right * 96 + WIDTH / 2) / WIDTH;
+            let at = |x, y| hit(origin.x + scale(x, dpi), origin.y + scale(y, dpi));
+            assert_eq!(at(100, 35), HTCAPTION);
+            assert_eq!(at(730, 7), HTCAPTION);
+            assert_eq!(at(100, 90), HTCLIENT);
+            for id in [VIDEO, AUDIO, START, MINIMIZE_SETTINGS, CLOSE_SETTINGS] {
+                let mut r = RECT::default();
+                GetWindowRect(app.form.control(id)?, &mut r)?;
+                assert_eq!(
+                    hit((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+                    HTCLIENT
+                );
+            }
+        }
+        click(&mut app, action)?;
+        // SAFETY: both commands must leave this STA's form alive and hidden.
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(matches!(app.form.next()?, Action::Hide));
+        assert!(!app.quitting && app.worker.is_none());
+        app.form.show();
+        // SAFETY: the parent is still owned by the fixture.
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native Settings pages and keyboard traversal in a disposable profile"]
 fn all_pages_keep_their_controls_and_unsaved_values() -> Result<(), Error> {
     let (_sta, root, app) = fixture()?;
@@ -139,6 +200,22 @@ fn caption(form: &Form, id: u16) -> Result<String, Error> {
     // SAFETY: read a live child on the test STA into a bounded stack buffer.
     let n = unsafe { GetWindowTextW(form.control(id)?, &mut label) };
     Ok(String::from_utf16_lossy(&label[..n as usize]))
+}
+
+#[test]
+fn video_dropdown_marks_the_effective_value_and_preserves_preset_identity() {
+    let selected = |id, quality| current_video_choice(id, quality, &video_choices(id, quality).1);
+    for (preset, indices) in [
+        (Quality::Standard, [0, 2, 1, 0]),
+        (Quality::Economy, [1, 1, 0, 0]),
+    ] {
+        let fields = [PRESET, HEIGHT_CHOICE, FPS, BITRATE];
+        assert_eq!(fields.map(|id| selected(id, preset)), indices.map(Some));
+        let custom = video_choices(PRESET, preset).1[2];
+        assert_eq!(selected(PRESET, custom), Some(2));
+    }
+    let manual = video_choices(BITRATE, Quality::Standard).1[21];
+    assert_eq!(selected(BITRATE, manual), Some(21));
 }
 
 #[test]

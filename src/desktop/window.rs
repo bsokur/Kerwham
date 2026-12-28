@@ -1,13 +1,19 @@
 //! Owner-thread controls. Native buttons keep their names, focus and tab
 //! behavior. The callback never borrows App, including during modal menus.
+mod dropdown;
 mod layout;
 use super::*;
 pub(super) use layout::{fields, number_box};
 use windows::Win32::{
-    Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+    Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    },
     System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, WM_MOUSELEAVE},
+        Controls::{
+            DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT, ODT_LISTBOX, WM_MOUSELEAVE,
+        },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
     },
@@ -16,6 +22,8 @@ use windows::Win32::{
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 const HEIGHT: i32 = 670;
+pub(super) const HEADER_HEIGHT: i32 = 74;
+const DROPDOWN: u16 = 223;
 const TABS: [(u16, &str); 6] = [
     (RECORDING, "Recording"),
     (MIXER, "Audio mixer"),
@@ -33,6 +41,15 @@ pub(super) fn adjacent_page(page: u16, reverse: bool) -> u16 {
 fn number_field(id: u16) -> bool {
     matches!(id, HISTORY | GRACE | LIMIT | LEVEL_GAME..=LEVEL_TWO)
 }
+
+// Focus moves between the button and the popup while a key can still be
+// held. Bit 30 distinguishes auto-repeat from the first key press.
+fn repeated_activation(msg: &MSG) -> bool {
+    msg.message == WM_KEYDOWN
+        && msg.lParam.0 & (1 << 30) != 0
+        && matches!(VIRTUAL_KEY(msg.wParam.0 as u16), VK_RETURN | VK_SPACE)
+}
+
 pub(super) fn visible_in_mode(id: u16, system: bool) -> bool {
     match id {
         SYSTEM_SCOPE | SYSTEM_MIX => system,
@@ -57,30 +74,72 @@ thread_local! {
     static INSPECTION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
-fn field_rect(hwnd: HWND, id: u16) -> RECT {
+fn layout_dpi(hwnd: HWND) -> i32 {
     let mut bounds = RECT::default();
     // SAFETY: the layout and frame use the same fixed client size.
     unsafe {
         let _ = GetClientRect(hwnd, &mut bounds);
     }
-    theme::rect(number_box(id), (bounds.right * 96 + WIDTH / 2) / WIDTH)
+    (bounds.right * 96 + WIDTH / 2) / WIDTH
+}
+
+fn field_rect(hwnd: HWND, id: u16) -> RECT {
+    theme::rect(number_box(id), layout_dpi(hwnd))
+}
+
+fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    // Screen coordinates are signed on monitors left of or above the primary.
+    let mut point = POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
+    };
+    // SAFETY: the parent is live for WM_NCHITTEST. Both queries use a
+    // stack point. The child handle is compared only, never retained.
+    unsafe {
+        if ScreenToClient(hwnd, &mut point).as_bool()
+            && (0..scale(HEADER_HEIGHT, layout_dpi(hwnd))).contains(&point.y)
+            && ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE) == hwnd
+        {
+            // The title and gaps drag. Even disabled save buttons remain
+            // client areas, so clicking them can never move the window.
+            return LRESULT(HTCAPTION as isize);
+        }
+    }
+    LRESULT(HTCLIENT as isize)
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: all supplied handles and DRAWITEMSTRUCT are borrowed for this
-    // synchronous window message only. No pointers cross posted messages.
+    // SAFETY: the supplied handles, DRAWITEMSTRUCT and MEASUREITEMSTRUCT
+    // are borrowed only during the matching synchronous control messages.
+    // No pointers cross posted messages.
     // There is no shared App reference or fallible Rust user callback here.
     unsafe {
         let post = |message, cmd| {
             let _ = PostMessageW(Some(hwnd), message, WPARAM(cmd), LPARAM(0));
         };
         match msg {
+            // Keep WS_CAPTION and the real title for shell integration and
+            // Alt+Space. Leave the entire proposed rectangle to the client.
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCHITTEST => return hit_test(hwnd, lp),
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, LPARAM(-1)),
             WM_PAINT => return theme::paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
-            WM_DRAWITEM if lp.0 != 0 && wp.0 != 0 => {
-                return theme::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+            WM_MEASUREITEM if wp.0 == usize::from(DROPDOWN) && lp.0 != 0 => {
+                let item = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+                if item.CtlType == ODT_LISTBOX {
+                    item.itemHeight = scale(dropdown::ROW, layout_dpi(hwnd)) as u32;
+                    return LRESULT(1);
+                }
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            WM_DRAWITEM if lp.0 != 0 && wp.0 != 0 => {
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_LISTBOX && wp.0 == usize::from(DROPDOWN) {
+                    return theme::choice(item);
+                }
+                return theme::draw(item);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 return theme::colors(
                     HDC(wp.0 as *mut _),
                     HWND(lp.0 as *mut _),
@@ -123,6 +182,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_COMMAND => {
                 let id = wp.0 as u16;
                 let code = (wp.0 >> 16) as u32;
+                if id == DROPDOWN {
+                    if code == LBN_KILLFOCUS {
+                        post(WM_NULL, 0);
+                    }
+                    return LRESULT(0);
+                }
                 if number_field(id) && matches!(code, EN_SETFOCUS | EN_KILLFOCUS) {
                     let _ = InvalidateRect(Some(hwnd), Some(&field_rect(hwnd, id)), false);
                 }
@@ -233,22 +298,13 @@ impl Form {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )?;
             let (width, height) = (work.right - work.left, work.bottom - work.top);
-            let mut frame = RECT::default();
-            AdjustWindowRectExForDpi(
-                &mut frame,
-                STYLE,
-                false,
-                WINDOW_EX_STYLE::default(),
-                GetDpiForSystem(),
-            )?;
-            let chrome = (frame.right - frame.left, frame.bottom - frame.top);
             let dpi = (GetDpiForSystem() as i32)
-                .min((width - chrome.0 - 8) * 96 / WIDTH)
-                .min((height - chrome.1 - 8) * 96 / HEIGHT)
+                .min((width - 8) * 96 / WIDTH)
+                .min((height - 8) * 96 / HEIGHT)
                 .clamp(72, 384);
             let fonts = palette::Fonts::new(dpi)?;
             let icons = theme::Icons::new(dpi, &fonts)?;
-            let (w, h) = (scale(WIDTH, dpi) + chrome.0, scale(HEIGHT, dpi) + chrome.1);
+            let (w, h) = (scale(WIDTH, dpi), scale(HEIGHT, dpi));
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
@@ -276,6 +332,13 @@ impl Form {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark).cast(),
                 4,
+            );
+            let corners = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corners).cast(),
+                size_of_val(&corners) as u32,
             );
             form.controls()?;
             use windows::Win32::System::RemoteDesktop::*;
@@ -324,7 +387,7 @@ impl Form {
                 WINDOW_EX_STYLE::default(),
                 class,
                 &HSTRING::from(text),
-                style | WS_CHILD,
+                style | WS_CHILD | WS_CLIPSIBLINGS,
                 x,
                 y,
                 w,
@@ -447,6 +510,19 @@ impl Form {
                 })
             })
     }
+    pub(super) fn caption_command(&self, minimize: bool) {
+        let command = if minimize { SC_MINIMIZE } else { SC_CLOSE };
+        // SAFETY: scalar-only system command to this STA's own live form.
+        // WM_SIZE and WM_CLOSE still hide it and request the tray check.
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_SYSCOMMAND,
+                Some(WPARAM(command as usize)),
+                None,
+            );
+        }
+    }
     pub(super) fn show(&self) {
         // SAFETY: Only ever restore and foreground our own form.
         unsafe {
@@ -553,6 +629,9 @@ impl Form {
                             });
                         }
                     }
+                }
+                if repeated_activation(&msg) {
+                    continue;
                 }
                 if msg.message == WM_KEYDOWN {
                     if msg.wParam.0 == usize::from(VK_TAB.0)

@@ -338,7 +338,7 @@ impl App {
 
     fn choose_app(&mut self, id: u16) -> Result<(), Error> {
         let i = usize::from(id - APP_ONE);
-        if let Some(app) = &self.draft.audio.slots[i] {
+        if let Some(app) = self.draft.audio.slots[i].clone() {
             let action = if app.enabled() {
                 "Turn recording off"
             } else {
@@ -351,6 +351,7 @@ impl App {
                     "Review application…".into(),
                     "Remove application".into(),
                 ],
+                None,
             )? {
                 Some(0) if app.enabled() => return self.disable_app(i, false),
                 Some(0) => {
@@ -386,7 +387,7 @@ impl App {
                 .iter()
                 .map(|a| a.name().to_owned())
                 .collect::<Vec<_>>();
-            let Some(index) = self.pick(id, &labels)? else {
+            let Some(index) = self.pick(id, &labels, None)? else {
                 return Ok(());
             };
             let app = choices.into_iter().nth(index).ok_or(Error::Identity)?;

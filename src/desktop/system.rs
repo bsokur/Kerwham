@@ -51,6 +51,13 @@ impl App {
     }
 
     pub(super) fn choose_audio_mode(&mut self) -> Result<(), Error> {
+        let current = if self.draft.automatic {
+            2
+        } else if self.draft.system.is_some() {
+            1
+        } else {
+            0
+        };
         match self.pick(
             AUDIO_MODE,
             &[
@@ -58,6 +65,7 @@ impl App {
                 "All system audio…".into(),
                 "Automatic tracks…".into(),
             ],
+            Some(current),
         )? {
             Some(0) if !self.draft.individual() => self.set_output(None, Self::confirm),
             Some(1) => self.choose_output(AUDIO_MODE),
@@ -75,7 +83,10 @@ impl App {
             .iter()
             .map(|(_, name)| name.clone())
             .collect::<Vec<_>>();
-        let Some(n) = self.pick(anchor, &labels)? else {
+        let current = devices
+            .iter()
+            .position(|(id, _)| Some(id) == self.draft.system.as_ref());
+        let Some(n) = self.pick(anchor, &labels, current)? else {
             return Ok(());
         };
         let selected = devices.into_iter().nth(n).ok_or(MISSING)?;

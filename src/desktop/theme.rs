@@ -102,7 +102,7 @@ pub(super) fn paint(hwnd: HWND) -> LRESULT {
                 SetDCBrushColor(dc, BASE);
                 FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(DC_BRUSH).0));
                 let icon = rect([26, 20, 35, 35], d);
-                let title = rect([80, 17, 239, 41], d);
+                let title = rect([78, 17, 154, 41], d);
                 if RectVisible(dc, &icon).as_bool() || RectVisible(dc, &title).as_bool() {
                     SetBkMode(dc, TRANSPARENT);
                     SelectObject(dc, skin.title);
@@ -122,8 +122,11 @@ pub(super) fn paint(hwnd: HWND) -> LRESULT {
                     }
                     ink.text(title, &mut name, TEXT, DT_LEFT);
                 }
+                let divider = rect([804, 25, 1, 25], d);
+                SetDCBrushColor(dc, LINE);
+                FillRect(dc, &divider, HBRUSH(GetStockObject(DC_BRUSH).0));
                 for area in [
-                    [26, 74, 868, 68],
+                    [26, window::HEADER_HEIGHT, 868, 68],
                     [26, 210, 426, 296],
                     [468, 210, 426, 296],
                     [26, 522, 868, 70],
@@ -369,7 +372,7 @@ impl Ink {
             DT_RIGHT,
         );
     }
-    fn content(&self, id: u16, label: &mut [u16], fg: COLORREF) {
+    fn content(&self, id: u16, label: &mut [u16], fg: COLORREF, expanded: bool) {
         let r = self.r;
         let icon = match id {
             RECORDING => 0xe714,
@@ -407,7 +410,11 @@ impl Ink {
                 fg,
                 DT_LEFT,
             );
-            self.glyph(self.span(r.right - self.px(31), 20, 24), 0xe76c, MUTED);
+            self.glyph(
+                self.span(r.right - self.px(31), 20, 24),
+                if expanded { 0xe70e } else { 0xe70d },
+                MUTED,
+            );
             return;
         }
         // The complete accessible name (label, spaces, value) stays on
@@ -461,7 +468,13 @@ impl Ink {
         if dropdown {
             self.glyph(
                 self.span(r.right - self.px(30), 20, 22),
-                if remove { 0xe711 } else { 0xe70d },
+                if remove {
+                    0xe711
+                } else if expanded {
+                    0xe70e
+                } else {
+                    0xe70d
+                },
                 if remove { CORAL } else { MUTED },
             );
             bounds.right -= self.px(24);
@@ -490,12 +503,129 @@ fn equals(value: &[u16], s: &str) -> bool {
     value.iter().copied().eq(s.encode_utf16())
 }
 
+// Includes the terminator. Allow long executable paths plus audio details.
+pub(super) const CHOICE_CAPACITY: usize = 8192;
+
+pub(super) fn choice_thumb(
+    panel: RECT,
+    dpi: i32,
+    visible: i32,
+    count: i32,
+    top: i32,
+) -> Option<RECT> {
+    if count <= visible || visible <= 0 {
+        return None;
+    }
+    let px = |v| scale(v, dpi);
+    let track = panel.bottom - px(9) * 2;
+    let length = (track * visible / count).max(px(22));
+    let y = px(9) + (track - length) * top / (count - visible);
+    Some(RECT {
+        left: panel.right - px(7),
+        right: panel.right - px(4),
+        top: y,
+        bottom: y + length,
+    })
+}
+
+pub(super) fn choice(item: &DRAWITEMSTRUCT) -> LRESULT {
+    let Some(skin) = assets() else {
+        return LRESULT(0);
+    };
+    let list = item.hwndItem;
+    let dc = item.hDC;
+    let r = item.rcItem;
+    let index = WPARAM(item.itemID as usize);
+    let mut text = [0u16; CHOICE_CAPACITY];
+    // SAFETY: this STA populates the private LBS_HASSTRINGS control once,
+    // before showing it. Labels are immutable throughout drawing. Check the
+    // UTF-16 length including space for the terminator before LB_GETTEXT.
+    // Clip the common outline and scroll marker to this row, then restore
+    // the borrowed DC before returning to the Windows listbox.
+    unsafe {
+        let n = SendMessageW(list, LB_GETTEXTLEN, Some(index), None).0 as usize;
+        if n >= text.len() {
+            return LRESULT(0);
+        }
+        let copied = SendMessageW(
+            list,
+            LB_GETTEXT,
+            Some(index),
+            Some(LPARAM(text.as_mut_ptr() as isize)),
+        )
+        .0;
+        let mut panel = RECT::default();
+        if copied != n as isize || GetClientRect(list, &mut panel).is_err() {
+            return LRESULT(0);
+        }
+        let count = SendMessageW(list, LB_GETCOUNT, None, None).0 as i32;
+        let top = SendMessageW(list, LB_GETTOPINDEX, None, None).0 as i32;
+        let checked = GetWindowLongPtrW(list, GWLP_USERDATA) == index.0 as isize + 1;
+        let hot = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return LRESULT(0);
+        }
+        let ink = Ink {
+            dc,
+            font: skin.regular,
+            icons: skin.icons,
+            r,
+            dpi: skin.dpi,
+            disabled: false,
+        };
+        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SelectObject(dc, ink.font);
+        SetBkMode(dc, TRANSPARENT);
+        ink.block(panel, rgb(0x191c23), rgb(0x464d5b), 19);
+        let visible = panel.bottom / (r.bottom - r.top).max(1);
+        let thumb = choice_thumb(panel, skin.dpi, visible, count, top);
+        let mut inset = r;
+        let _ = InflateRect(&mut inset, -ink.px(5), -ink.px(3));
+        if thumb.is_some() {
+            inset.right -= ink.px(5);
+        }
+        if hot || checked {
+            let fill = if checked { ACCENT } else { HOVER };
+            ink.block(inset, fill, fill, 12);
+        }
+        let mut bounds = r;
+        bounds.left += ink.px(15);
+        bounds.right = inset.right - ink.px(34);
+        ink.text(
+            bounds,
+            &mut text[..n],
+            if checked { MINT } else { TEXT },
+            DT_LEFT | DT_PATH_ELLIPSIS,
+        );
+        if checked {
+            ink.glyph(
+                RECT {
+                    left: bounds.right,
+                    right: inset.right,
+                    ..r
+                },
+                0xe73e,
+                MINT,
+            );
+        }
+        if let Some(thumb) = thumb {
+            ink.block(thumb, FAINT, FAINT, 3);
+        }
+        let _ = RestoreDC(dc, saved);
+    }
+    LRESULT(1)
+}
+
 pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
     let id = item.CtlID as u16;
 
     let r = item.rcItem;
     let tab = matches!(id, RECORDING..=MIXER);
-    let back = if tab || matches!(id, VIDEO | AUDIO | START | APPLY) {
+    let caption = matches!(id, MINIMIZE_SETTINGS | CLOSE_SETTINGS);
+    let back = if tab || caption || matches!(id, VIDEO | AUDIO | START | APPLY) {
         BASE
     } else {
         CARD
@@ -563,7 +693,9 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
             let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
             let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
             let hover = flags & 2 != 0;
-            let (mut fill, mut edge, fg) = if disabled {
+            let (mut fill, mut edge, fg) = if caption {
+                (BASE, BASE, if hover || pressed { TEXT } else { MUTED })
+            } else if disabled {
                 (CARD, LINE, FAINT)
             } else if id == START && !equals(label, "Choose window") {
                 (rgb(0x402b2e), rgb(0x64383d), CORAL)
@@ -592,7 +724,13 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
                 (CONTROL, CONTROL, TEXT)
             };
             if (hover || pressed) && !disabled {
-                fill = if fg == BASE {
+                fill = if id == CLOSE_SETTINGS {
+                    if pressed {
+                        rgb(0x982a36)
+                    } else {
+                        rgb(0xc42b3b)
+                    }
+                } else if fg == BASE {
                     if pressed {
                         rgb(0x41be91)
                     } else {
@@ -607,13 +745,19 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
                 };
                 edge = fill;
             }
-            if focus {
+            let expanded = flags & 4 != 0;
+            if focus || expanded {
                 edge = if fg == BASE { TEXT } else { MINT };
             }
             if fill != back || edge != back {
                 ink.block(r, fill, edge, 16);
             }
-            ink.content(id, label, fg);
+            if caption {
+                let glyph = if id == CLOSE_SETTINGS { 0xe8bb } else { 0xe921 };
+                ink.glyph(r, glyph, fg);
+            } else {
+                ink.content(id, label, fg, expanded);
+            }
         }
         let _ = RestoreDC(dc, previous);
     }
