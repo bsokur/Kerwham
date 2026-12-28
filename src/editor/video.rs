@@ -1,8 +1,9 @@
 //! The source packet table supplies the clock for a passthrough raw-video pipe.
-//! At most one decode and one timeline job own read leases on the open clip.
+//! One playback decoder, one scrub cache and one overview job share the pinned clip.
 //! Seeking closes the old bounded pipe first and replaces one pending request.
 
 mod overview;
+pub(super) mod scrub;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +69,9 @@ struct Request {
 pub(super) struct Preview {
     clip: Arc<Clip>,
     overview: Option<Decode<Overview>>,
+    cache: Arc<scrub::Cache>,
+    painted: (bool, usize),
+    warming: Option<Decode<()>>,
     decode: Option<Decode<()>>,
     pending: Option<Request>,
     frames: Option<Receiver<Timed>>,
@@ -77,15 +81,50 @@ pub(super) struct Preview {
 impl Preview {
     pub fn new(clip: Arc<Clip>) -> Result<Self> {
         let source = Arc::clone(&clip);
-        let overview = Decode::start(move |job| overview::build(&source, job))?;
-        Ok(Self {
+        let cache = Arc::new(scrub::Cache::new(&clip.media.video));
+        let mut preview = Self {
             clip,
-            overview: Some(overview),
+            overview: None,
+            cache,
+            painted: (false, 0),
+            warming: None,
             decode: None,
             pending: None,
             frames: None,
             next: None,
-        })
+        };
+        let tiles = Arc::clone(&preview.cache);
+        preview.overview = Some(Decode::start(move |job| {
+            overview::build(&source, job, &tiles)
+        })?);
+        if !preview.clip.media.video.is_empty() {
+            let source = Arc::clone(&preview.clip);
+            let slots = Arc::clone(&preview.cache);
+            preview.warming = Some(Decode::start(move |job| slots.build(&source, job))?);
+        }
+        Ok(preview)
+    }
+
+    /// The timeline can share the provisional images even during playback.
+    pub fn cache(&self) -> Arc<scrub::Cache> {
+        Arc::clone(&self.cache)
+    }
+
+    /// Stop exact playback once on pointer capture. A drag reads the cache
+    /// synchronously without starting a new decoder on each mouse move.
+    pub fn scrub(&mut self) -> Arc<scrub::Cache> {
+        self.retire();
+        self.pending = None;
+        self.cache()
+    }
+
+    /// Coalesce new images into at most one repaint per UI tick. In particular,
+    /// holding still on a trim handle should improve the displayed image as soon
+    /// as its slot arrives, without waiting for the rest of a long clip.
+    pub fn warmed(&mut self) -> Result<bool> {
+        Decode::poll(&mut self.warming)?;
+        let ready = self.cache.progress();
+        Ok(std::mem::replace(&mut self.painted, ready) != ready)
     }
 
     /// Returns once when the timeline is ready, independently of playback.
@@ -144,10 +183,16 @@ impl Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.retire();
+        if let Some(warming) = &self.warming {
+            warming.job.cancel();
+        }
         if let Some(overview) = &self.overview {
             overview.job.cancel();
         }
         if let Some(worker) = self.decode.take() {
+            let _ = worker.handle.join();
+        }
+        if let Some(worker) = self.warming.take() {
             let _ = worker.handle.join();
         }
         if let Some(worker) = self.overview.take() {
@@ -182,7 +227,7 @@ fn input(clip: &Clip, extra: &[OsString]) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
-fn video_output(args: &mut Vec<OsString>, filter: &str) {
+fn video_output(args: &mut Vec<OsString>, filter: &str, pixels: &str) {
     args.extend(
         [
             "-map",
@@ -197,7 +242,7 @@ fn video_output(args: &mut Vec<OsString>, filter: &str) {
             "-threads:v",
             "1",
             "-pix_fmt",
-            "bgra",
+            pixels,
             "-f",
             "rawvideo",
             "pipe:1",
@@ -227,6 +272,7 @@ fn stream(clip: &Clip, request: Request, tx: SyncSender<Timed>, job: &Job) -> Re
     video_output(
         &mut args,
         "scale=640:360:force_original_aspect_ratio=decrease:reset_sar=1:flags=fast_bilinear,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+        "bgra",
     );
     job.stream(&args, move |mut stdout| {
         for index in first..end {

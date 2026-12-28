@@ -1,9 +1,16 @@
 use super::*;
-use std::cell::RefCell;
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
-    UI::{Controls::DRAWITEMSTRUCT, HiDpi::*, Input::KeyboardAndMouse::*},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+    },
 };
 const CLASS: windows::core::PCWSTR = w!("Kerwham.Editor.1");
 const WIDTH: i32 = 880;
@@ -151,6 +158,8 @@ pub(super) struct Form {
     fonts: palette::Fonts,
     dpi: i32,
     controls: Vec<u16>,
+    last_paint: Cell<Option<Instant>>,
+    wheel_remainder: Cell<i32>,
 }
 impl Drop for Form {
     fn drop(&mut self) {
@@ -234,6 +243,8 @@ impl Form {
                 fonts,
                 dpi,
                 controls: Vec::new(),
+                last_paint: Cell::new(None),
+                wheel_remainder: Cell::new(0),
             };
             let dark = 1i32;
             let _ = DwmSetWindowAttribute(
@@ -358,6 +369,7 @@ impl Form {
         }
     }
     pub(super) fn switch(&self, editing: bool) -> Result<()> {
+        self.wheel_remainder.set(0);
         for &id in &self.controls {
             self.visible(id, !editing)?;
         }
@@ -420,6 +432,22 @@ impl Form {
         }
         Ok(())
     }
+    pub(super) fn paint(&self, view: &View) -> Result<()> {
+        let (w, h) = self.size()?;
+        let mut ps = PAINTSTRUCT::default();
+        self.last_paint.set(Some(Instant::now()));
+        // SAFETY: this thread owns the window. The DC and stack paint data
+        // are confined to the paired calls. Reentry has no access to View.
+        unsafe {
+            let dc = BeginPaint(self.hwnd, &mut ps);
+            if !dc.is_invalid() && w > 0 && h > 0 {
+                canvas::draw(dc, w, h, view);
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+        Ok(())
+    }
+
     fn editor_event(&self, m: &MSG, view: &View) -> Result<Option<Event>> {
         let x = i32::from(m.lParam.0 as i16);
         let y = i32::from((m.lParam.0 >> 16) as i16);
@@ -429,13 +457,7 @@ impl Form {
         unsafe {
             Ok(match m.message {
                 WM_PAINT => {
-                    let (w, h) = self.size()?;
-                    let mut ps = PAINTSTRUCT::default();
-                    let dc = BeginPaint(self.hwnd, &mut ps);
-                    if !dc.is_invalid() && w > 0 && h > 0 {
-                        canvas::draw(dc, w, h, view);
-                    }
-                    let _ = EndPaint(self.hwnd, &ps);
+                    self.paint(view)?;
                     None
                 }
                 WM_LBUTTONDOWN => {
@@ -447,6 +469,47 @@ impl Form {
                     Some(Event::Down(action))
                 }
                 WM_MOUSEMOVE if GetCapture() == self.hwnd => Some(Event::Move(x)),
+                WM_MOUSEMOVE => {
+                    let (w, h) = self.size()?;
+                    let hover = canvas::hit(w, h, x, y, view).filter(|a| a.handle());
+                    if hover.is_some() && view.hover.is_none() {
+                        // User32 copies this request. It retains no Rust pointer.
+                        let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        });
+                    }
+                    if hover.is_some()
+                        && let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE)
+                    {
+                        SetCursor(Some(cursor));
+                    }
+                    (hover != view.hover).then_some(Event::Hover(hover))
+                }
+                WM_MOUSELEAVE => view.hover.map(|_| Event::Hover(None)),
+                WM_MOUSEWHEEL => {
+                    let (w, h) = self.size()?;
+                    let mut pos = POINT { x, y };
+                    let delta = (m.wParam.0 >> 16) as i16;
+                    if delta != 0 && ScreenToClient(self.hwnd, &mut pos).as_bool() {
+                        canvas::wheel(w, h, pos.x, pos.y, view).and_then(|anchor| {
+                            // Precision wheels may send several fractions of one detent.
+                            let units = self.wheel_remainder.get() + i32::from(delta);
+                            let steps = units / WHEEL_DELTA as i32;
+                            self.wheel_remainder.set(units % WHEEL_DELTA as i32);
+                            (steps != 0).then_some(Event::Wheel {
+                                anchor,
+                                direction: steps
+                                    .clamp(-i32::from(Viewport::MAX), i32::from(Viewport::MAX))
+                                    as i8,
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                }
                 WM_LBUTTONUP if GetCapture() == self.hwnd => {
                     let _ = ReleaseCapture();
                     Some(Event::Up(x))
@@ -460,7 +523,16 @@ impl Form {
                         VK_LEFT | VK_DOWN => Some(Event::Nudge(-1)),
                         VK_RIGHT | VK_UP => Some(Event::Nudge(1)),
                         _ if repeat => None,
-                        VK_ESCAPE => Some(Event::Activate(Action::Cancel)),
+                        VK_ESCAPE => {
+                            if GetCapture() == self.hwnd {
+                                let _ = ReleaseCapture();
+                            }
+                            Some(Event::Activate(Action::Cancel))
+                        }
+                        VK_DELETE if view.selecting => Some(Event::Activate(Action::Remove)),
+                        VK_ADD | VK_OEM_PLUS => Some(Event::Activate(Action::ZoomIn)),
+                        VK_SUBTRACT | VK_OEM_MINUS => Some(Event::Activate(Action::ZoomOut)),
+                        VK_0 => Some(Event::Activate(Action::Fit)),
                         VK_SPACE if !view.export => Some(Event::Activate(Action::Play)),
                         VK_RETURN | VK_SPACE => {
                             Some(Event::Activate(view.focus.unwrap_or(if view.export {
@@ -489,6 +561,20 @@ impl Form {
             // SAFETY: UI thread owns this queue and its stack message. The
             // procedure cannot access the mutable application state.
             unsafe {
+                // Mouse messages outrank WM_PAINT. During a sustained drag,
+                // present the latest position at frame intervals without
+                // skipping button-up or capture-loss events in the queue.
+                if let Some(v) = view
+                    && v.scrub.is_some()
+                    && GetCapture() == self.hwnd
+                    && self
+                        .last_paint
+                        .get()
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(16))
+                    && GetUpdateRect(self.hwnd, None, false).as_bool()
+                {
+                    self.paint(v)?;
+                }
                 match GetMessageW(&mut m, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
                     0 => return command(CLOSE),
@@ -507,6 +593,7 @@ impl Form {
                         COMMAND => return command(m.wParam.0 as u16),
                         WM_TIMER => return command(TICK),
                         WM_PAINT | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_KEYDOWN
+                        | WM_MOUSEWHEEL | WM_MOUSELEAVE
                             if view.is_some() =>
                         {
                             if let Some(v) = view

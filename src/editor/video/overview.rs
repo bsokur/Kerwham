@@ -4,23 +4,29 @@
 
 use super::{Clip, Error, Job, Result, input, video_output};
 use crate::Tool;
-use std::{ffi::OsString, io::Read};
+use std::{ffi::OsString, io::Read, sync::Arc};
 
 const STRIP_BYTES: usize = 1152 * 54 * 4;
 const BINS: usize = 2048;
 
 pub(crate) struct Overview {
     /// Twelve 96 × 54 BGRA thumbnails, left to right in a single bitmap.
-    pub strip: Vec<u8>,
+    pub strip: Arc<[u8]>,
     /// Linear peak over both channels. The bins share the full clip timeline.
     pub waves: Vec<Vec<u8>>,
 }
 
-pub(super) fn build(clip: &Clip, job: &Job) -> Result<Overview> {
+pub(super) fn build(clip: &Clip, job: &Job, cache: &super::scrub::Cache) -> Result<Overview> {
     let strip = if clip.media.video.is_empty() {
-        Vec::new()
+        Arc::default()
     } else {
-        thumbnails(clip, job)?
+        // Make the whole timeline available before processing the audio tracks.
+        let images: Arc<[u8]> = thumbnails(clip, job)?.into();
+        cache
+            .strip
+            .set(Arc::clone(&images))
+            .map_err(|_| Error::Worker)?;
+        images
     };
     let mut waves = Vec::new();
     for track in &clip.media.audio {
@@ -59,9 +65,18 @@ pub(super) fn build(clip: &Clip, job: &Job) -> Result<Overview> {
 
 fn thumbnails(clip: &Clip, job: &Job) -> Result<Vec<u8>> {
     let duration = clip.media.duration_us;
-    // Long recordings have a wide interval between tiles. Sample keyframes
-    // there to avoid a second full-resolution decode competing with playback.
-    let mut args = if duration > 24_000_000 {
+    // Prefer keyframes for early coverage of the full timeline. For short
+    // clips with too few independent pictures retain all source samples.
+    let mut args = if duration > 24_000_000
+        || clip
+            .media
+            .video
+            .iter()
+            .filter(|f| f.independent)
+            .take(4)
+            .count()
+            == 4
+    {
         input(clip, &["-skip_frame".into(), "nokey".into()])?
     } else {
         input(clip, &[])?
@@ -74,6 +89,7 @@ fn thumbnails(clip: &Clip, job: &Job) -> Result<Vec<u8>> {
              scale=96:54:force_original_aspect_ratio=decrease:reset_sar=1:flags=fast_bilinear,\
              pad=96:54:(ow-iw)/2:(oh-ih)/2,tpad=stop_mode=clone:stop=12,tile=12x1"
         ),
+        "bgra",
     );
     let strip = job.run(Tool::Ffmpeg, &args, STRIP_BYTES)?;
     if strip.len() != STRIP_BYTES {

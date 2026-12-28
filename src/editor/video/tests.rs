@@ -1,5 +1,5 @@
 use super::*;
-use crate::gallery::Entry;
+use crate::{Tool, gallery::Entry};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -56,6 +56,7 @@ fn stream_seek_overview_and_cancel_with_backpressure() -> Result<()> {
     let mut preview = Preview::new(Arc::clone(&clip))?;
     let start = Instant::now();
     preview.seek(0, true);
+    let timeline = preview.cache();
     let first = wait(|| preview.poll(0))?;
     eprintln!("First frame after inspection: {:?}", start.elapsed());
     assert_eq!(first.pixels.len(), BYTES);
@@ -87,11 +88,105 @@ fn stream_seek_overview_and_cancel_with_backpressure() -> Result<()> {
         eprintln!("Seek to {us} µs: {:?}", started.elapsed());
         assert!(actual.pixels == expected.pixels, "wrong picture at {us} µs");
     }
+    // Entering a drag must discard both queued frames and any exact request
+    // that has not yet reached the decoder. Timeline reads alone must not.
+    preview.seek(0, true);
+    let _ = wait(|| preview.poll(0))?;
+    thread::sleep(Duration::from_millis(100));
+    let drag = preview.scrub();
+    assert!(Arc::ptr_eq(&timeline, &drag));
+    assert!(preview.poll(clip.media.duration_us)?.is_none());
+    preview.seek(0, false);
+    let _ = preview.scrub();
+    assert!(preview.pending.is_none());
+    assert!(preview.poll(clip.media.duration_us)?.is_none());
     preview.seek(0, true);
     let _ = wait(|| preview.poll(0))?;
     thread::sleep(Duration::from_millis(150));
     // Closing while no longer polling must release a full queue and reap.
     drop(preview);
+    assert_eq!(Arc::strong_count(&clip), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "generated long clip, pinned SDK and writable temporary folder"]
+fn sampled_scrub_matches_selected_pictures_in_a_longer_clip() -> Result<()> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("long.mp4"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("Kerwham scrub {}", std::process::id()));
+    std::fs::create_dir(&folder)?;
+    let scratch = Scratch(folder);
+    let source = scratch.0.join("long.mp4");
+    let job = Job::default();
+    let mut args = Vec::from(
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:r=60:d=20",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            "60",
+            "-preset",
+            "veryfast",
+        ]
+        .map(OsString::from),
+    );
+    args.push(source.clone().into());
+    job.run(Tool::Ffmpeg, &args, 0)?;
+    let clip = Arc::new(Clip::open(Entry::load(&source)?, &job)?);
+    let table = &clip.media.video;
+    assert_eq!(table.len(), 1200);
+    let mut preview = Preview::new(Arc::clone(&clip))?;
+    let cache = preview.scrub();
+    wait(|| {
+        preview.warmed()?;
+        Ok(preview.warming.is_none().then_some(()))
+    })?;
+    let _ = wait(|| preview.overview())?;
+    let _ = preview.warmed()?;
+    assert!(!preview.warmed()?);
+    let mut args = input(&clip, &[])?;
+    video_output(
+        &mut args,
+        "select='eq(n,0)+eq(n,2)+eq(n,600)+eq(n,1196)+eq(n,1199)',scale=256:144:flags=fast_bilinear",
+        "bgr24",
+    );
+    const SIZE: usize = 256 * 144 * 3;
+    let references = job.run(Tool::Ffmpeg, &args, SIZE * 5)?;
+    assert_eq!(references.len(), SIZE * 5);
+    for (i, reference) in [0, 2, 600, 1196, 1199]
+        .into_iter()
+        .zip(references.as_chunks::<SIZE>().0)
+    {
+        assert!(
+            cache.at(table[i].start_us) == Some(reference),
+            "bad cache sample {i}"
+        );
+    }
+    assert!(cache.at(table[1].start_us) == cache.at(0));
+    assert!(cache.at(table[1199].start_us - 1) == cache.at(table[1196].start_us));
+    assert!(cache.at(clip.media.duration_us) == cache.at(table[1199].start_us));
+    drop(preview);
+    assert_eq!(Arc::strong_count(&clip), 1);
+    // Closing a freshly opened clip also joins the independent cache job.
+    let fresh = Preview::new(Arc::clone(&clip))?;
+    let shared = fresh.cache();
+    drop(fresh);
+    assert_eq!(Arc::strong_count(&shared), 1);
     assert_eq!(Arc::strong_count(&clip), 1);
     Ok(())
 }

@@ -54,7 +54,7 @@ pub(super) fn hit(width: i32, height: i32, x: i32, y: i32, v: &View) -> Option<A
         }
     }
     // Prefer the nearest handle when a short interval makes targets overlap.
-    controls(v)
+    let control = controls(v)
         .into_iter()
         .filter(|&a| l.bounds(a, v).contains(x, y))
         .min_by_key(|&a| {
@@ -65,7 +65,27 @@ pub(super) fn hit(width: i32, height: i32, x: i32, y: i32, v: &View) -> Option<A
                 (r.x + r.w / 2 - x).abs()
             }
         })
-        .map(|a| l.drag(x, a, v))
+        .map(|a| l.drag(x, a, v));
+    if control.is_none()
+        && v.selecting
+        && !v.busy
+        && !v.export
+        && l.bounds(Action::Range(0), v).contains(x, y)
+    {
+        return Some(Action::Range(l.us(x)));
+    }
+    control
+}
+
+pub(super) fn wheel(width: i32, height: i32, x: i32, y: i32, v: &View) -> Option<i64> {
+    let l = Layout::new(width, height, v);
+    let x = map(x, width, l.w);
+    let y = map(y, height, l.h);
+    (!v.export
+        && !v.busy
+        && (l.strip.x..=l.strip.x + l.strip.w).contains(&x)
+        && (l.ruler..l.h - FOOTER).contains(&y))
+    .then(|| l.us(x))
 }
 
 pub(super) fn drag(width: i32, height: i32, x: i32, a: Action, v: &View) -> Action {
@@ -76,12 +96,15 @@ pub(super) fn drag(width: i32, height: i32, x: i32, a: Action, v: &View) -> Acti
 #[cfg(test)]
 pub(super) fn center(width: i32, height: i32, v: &View, a: Action) -> Option<(i32, i32)> {
     let l = Layout::new(width, height, v);
-    if !controls(v).into_iter().any(|b| same(a, b)) {
+    if !(controls(v).into_iter().any(|b| same(a, b))
+        || v.selecting && matches!(a, Action::Range(_)))
+    {
         return None;
     }
     let r = l.bounds(a, v);
     let (x, y) = match a {
         Action::Seek(t) => (l.x(t), l.ruler + 12),
+        Action::Range(t) => (l.x(t), l.strip.mid()),
         Action::Gain(_, g) => (r.x + 7 + ((r.w - 14) * i32::from(g) + 100) / 200, r.mid()),
         _ => (r.x + r.w / 2, r.mid()),
     };
@@ -152,6 +175,7 @@ fn header(p: &Paint, l: &Layout, v: &View) {
 
 fn viewer(p: &Paint, l: &Layout, v: &View) {
     let screen = area(0, l.head, l.split, l.transport - l.head);
+    let at = v.preview.map_or(v.cursor, |(_, t)| t);
     p.fill(screen, rgb(0x08090c));
     if !v.video {
         p.label(
@@ -163,22 +187,45 @@ fn viewer(p: &Paint, l: &Layout, v: &View) {
         );
         p.label(
             area(0, screen.mid() + 3, screen.w, 24),
-            &stamp(v.cursor),
+            &stamp(at),
             Title,
             MINT,
             DT_CENTER,
         );
-    } else if let Some(f) = &v.frame {
+    } else {
         let w = screen.w.min(screen.h * 16 / 9);
         let h = w * 9 / 16;
-        p.image(
-            area((screen.w - w) / 2, screen.mid() - h / 2, w, h),
-            640,
-            360,
-            &f.pixels,
+        let target = area((screen.w - w) / 2, screen.mid() - h / 2, w, h);
+        if let Some(pixels) = v.scrub.as_ref().and_then(|cache| cache.at(at)) {
+            p.scrub(target, pixels);
+        } else if let Some(strip) = v.scrub.as_ref().and_then(|cache| cache.strip()) {
+            // A coarse strip covers positions beyond the progressive cache.
+            let index = (at * 12 / v.duration.max(1)).clamp(0, 11) as i32;
+            p.tile_image(target, index, strip);
+        } else if let Some(f) = &v.frame {
+            p.image(target, 640, 360, &f.pixels);
+        } else {
+            p.label(screen, "Loading preview…", Title, MUTED, DT_CENTER);
+        }
+    }
+    if let Some((action, t)) = v.preview {
+        let label = match action {
+            Action::Start(_) if v.video => "First frame",
+            Action::End(_) if v.video => "Last frame",
+            Action::Start(_) => "Trim start",
+            Action::End(_) => "Trim end",
+            _ => "Range edge",
+        };
+        let r = area((screen.w - 210) / 2, l.transport - 47, 210, 32);
+        p.rounded(r, INK, 12);
+        p.label(r.inset(16, 0), label, Strong, TEXT, DT_LEFT);
+        p.label(
+            r.inset(16, 0),
+            &stamp(t),
+            Strong,
+            if v.selecting { CORAL } else { MINT },
+            DT_RIGHT,
         );
-    } else {
-        p.label(screen, "Loading preview…", Title, MUTED, DT_CENTER);
     }
     p.fill(area(0, l.transport, l.w, 1), RULE);
     let bounds = |a| l.bounds(a, v);
@@ -231,56 +278,132 @@ fn speaker(muted: bool) -> &'static str {
     if muted { "\u{e74f}" } else { "\u{e995}" }
 }
 
+const CORAL: COLORREF = rgb(0xff967f);
+
 fn tools(p: &Paint, l: &Layout, v: &View) {
+    use Action::*;
     p.fill(area(0, l.tools, l.w, l.ruler - l.tools), rgb(0x1b1e23));
     p.fill(area(0, l.tools, l.w, 1), RULE);
     p.fill(area(0, l.ruler - 1, l.w, 1), RULE);
-    for (a, label, icon, selected) in [
-        (Action::Trim, "Trim", "\u{e78a}", v.edit.cut.is_none()),
-        (Action::Cut, "Cut middle", "\u{e8c6}", v.edit.cut.is_some()),
-        (Action::In, "Set in", "", false),
-        (Action::Out, "Set out", "", false),
-        (Action::Reset, "Reset", "", false),
+    let mid = (l.tools + l.ruler) / 2;
+    let bounds = |a| l.bounds(a, v);
+    let second = if v.edit.cut.is_some() {
+        Restore
+    } else {
+        SelectRange
+    };
+    for (a, label, icon) in [
+        (Trim, "Trim", "\u{e78a}"),
+        (
+            second,
+            if second == Restore {
+                "Restore"
+            } else {
+                "Select range"
+            },
+            "\u{e7a7}",
+        ),
     ] {
-        let r = l.bounds(a, v);
-        let fg = if selected { MINT } else { TEXT };
-        if selected {
-            p.rounded(r, STRIP, 10)
-        }
-        if icon.is_empty() {
-            p.label(r, label, Label, fg, DT_CENTER);
+        let r = bounds(a);
+        let color = if a == Trim && !v.selecting {
+            p.rounded(r, STRIP, 10);
+            MINT
+        } else if a == SelectRange && v.selecting {
+            p.rounded(r, rgb(0x432b2a), 10);
+            CORAL
         } else {
-            p.icon(area(r.x + 6, r.y, 25, r.h), icon, fg);
+            TEXT
+        };
+        if a == SelectRange {
+            let x = r.x + 9;
+            for j in 0..3 {
+                for side in [0, 12] {
+                    p.fill(area(x + side, mid - 6 + 5 * j, 1, 3), color);
+                    p.fill(area(x + 5 * j, mid - 6 + side, 3, 1), color);
+                }
+            }
+        } else {
+            p.icon(area(r.x + 4, r.y, 24, r.h), icon, color);
+        }
+        p.label(
+            area(r.x + 31, r.y, r.w - 31, r.h),
+            label,
+            Strong,
+            color,
+            DT_LEFT,
+        );
+    }
+    p.fill(area(219, mid - 10, 1, 20), RULE);
+    if v.selecting {
+        if let Some((a, b)) = v.selection.filter(|(a, b)| a < b) {
+            let r = bounds(Remove);
+            p.rounded(r, CORAL, 10);
+            p.icon(area(r.x + 6, r.y, 25, r.h), "\u{e8c6}", INK);
             p.label(
-                area(r.x + 33, r.y, r.w - 33, r.h),
-                label,
+                area(r.x + 35, r.y, 112, r.h),
+                "Remove section",
                 Strong,
-                fg,
+                INK,
+                DT_LEFT,
+            );
+            p.label(
+                area(r.x + r.w + 9, r.y, 96, r.h),
+                &duration(b - a),
+                Strong,
+                CORAL,
+                DT_LEFT,
+            );
+        } else {
+            p.label(
+                area(236, mid - 15, 270, 30),
+                "Drag across the tracks or use I / O",
+                Label,
+                MUTED,
                 DT_LEFT,
             );
         }
+    } else {
+        for (action, label) in [(In, "Set in"), (Out, "Set out"), (Reset, "Reset")] {
+            p.label(bounds(action), label, Label, TEXT, DT_CENTER);
+        }
     }
-    let mid = (l.tools + l.ruler) / 2;
-    p.fill(area(206, mid - 10, 1, 20), RULE);
-    let edge = if v.video { l.w - 160 } else { l.w - 18 };
     p.label(
-        area(edge - 181, mid - 15, 180, 30),
-        &format!("{}  selected", duration(v.selected)),
+        area(l.w - 397, mid - 15, 142, 30),
+        &format!("{}  kept", duration(v.selected)),
         Strong,
         TEXT,
         DT_RIGHT,
     );
-    if v.video {
-        p.rounded(area(l.w - 137, mid - 16, 122, 32), INK, 12);
-        for (mode, label) in [(Mode::Fast, "Fast"), (Mode::Precise, "Precise")] {
-            let r = l.bounds(Action::Mode(mode), v);
-            let on = v.edit.mode == mode;
-            if on {
-                p.rounded(r, FIELD, 8)
-            }
-            p.label(r, label, Strong, if on { TEXT } else { MUTED }, DT_CENTER);
-        }
+    p.fill(area(l.w - 243, mid - 10, 1, 20), RULE);
+    let level = v.viewport.level;
+    let r = bounds(Zoom(level)).inset(7, 0);
+    let offset = r.w * i32::from(level) / i32::from(super::Viewport::MAX);
+    p.fill(area(r.x, mid - 2, r.w, 4), FIELD);
+    if offset > 0 {
+        p.fill(area(r.x, mid - 2, offset, 4), MUTED);
     }
+    p.rounded(area(r.x + offset - 6, mid - 6, 12, 12), TEXT, 12);
+    p.icon(
+        bounds(ZoomOut),
+        "\u{e738}",
+        if level == 0 { DIM } else { TEXT },
+    );
+    p.icon(
+        bounds(ZoomIn),
+        "\u{e710}",
+        if level == super::Viewport::MAX {
+            DIM
+        } else {
+            TEXT
+        },
+    );
+    p.label(
+        bounds(Fit),
+        "Fit",
+        Strong,
+        if level == 0 { MUTED } else { MINT },
+        DT_CENTER,
+    );
 }
 
 fn export(p: &Paint, l: &Layout, v: &View) {
@@ -349,7 +472,16 @@ fn export(p: &Paint, l: &Layout, v: &View) {
         Format::Wav => "WAV • Uncompressed PCM audio only",
         Format::Mp3 => "MP3 • Compressed audio only",
     };
-    p.label(line(115, 24), details, Title, TEXT, DT_LEFT);
+    if v.video && v.edit.format == Format::Mp4 {
+        p.label(line(114, 29), "Cut mode", Strong, TEXT, DT_LEFT);
+        for (mode, name) in [(Mode::Fast, "Fast"), (Mode::Precise, "Precise")] {
+            let r = l.bounds(Action::Mode(mode), v);
+            let active = mode == v.edit.mode;
+            p.rounded(r, if active { STRIP } else { CARD }, 9);
+            p.label(r, name, Strong, if active { MINT } else { TEXT }, DT_CENTER);
+        }
+    }
+    p.label(line(151, 24), details, Title, TEXT, DT_LEFT);
     let tracks = (0..v.tracks.len())
         .filter(|&i| tracks::audible(v, i))
         .count();
@@ -359,9 +491,9 @@ fn export(p: &Paint, l: &Layout, v: &View) {
         1 => "One audio source selected".to_owned(),
         _ => format!("{tracks} sources mixed to one stereo track"),
     };
-    p.label(line(140, 26), &note, Label, MUTED, DT_LEFT);
+    p.label(line(178, 26), &note, Label, MUTED, DT_LEFT);
     p.label(
-        line(165, 25),
+        line(205, 25),
         "Saves a new file beside the original.",
         Label,
         MUTED,

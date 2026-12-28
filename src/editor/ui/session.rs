@@ -3,14 +3,10 @@
 //! the undo queue. Live gain changes do not reset the playback clock.
 use super::*;
 use kerwham::edit::{Interval, Media};
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Instant};
 
 const HISTORY: usize = 64;
-const HINT: &str =
-    "Space  Play / pause     ← →  Step     I / O  Set trim     Ctrl+Z / Y  Undo / redo";
+const HINT: &str = "Space  Play / pause     ← →  Step     I / O  Set trim     Wheel  Zoom     Ctrl+Z / Y  Undo / redo";
 
 impl Edit {
     fn new(media: &Media) -> Self {
@@ -64,26 +60,7 @@ impl Edit {
             Action::End(t) => self.end = t.clamp(right + 1, duration),
             Action::In => self.start = cursor.min(left - 1),
             Action::Out => self.end = cursor.max(right + 1),
-            Action::CutStart(t) if self.cut.is_some() => {
-                self.cut = Some((t.clamp(self.start + 1, right - 1), right))
-            }
-            Action::CutEnd(t) if self.cut.is_some() => {
-                self.cut = Some((left, t.clamp(left + 1, self.end - 1)))
-            }
-            Action::Cut if self.cut.is_none() && self.end - self.start >= 3 => {
-                let d = ((self.end - self.start) / 8).max(1);
-                // A new cut must keep both sides, even when the playhead
-                // touches a handle or the remaining selection is tiny.
-                let mid = (self.start + self.end) / 2;
-                let center = if cursor <= self.start + d || cursor >= self.end - d {
-                    mid
-                } else {
-                    cursor
-                };
-                let first = (center - d).clamp(self.start + 1, self.end - 2);
-                self.cut = Some((first, (center + d).clamp(first + 1, self.end - 1)));
-            }
-            Action::Trim => self.cut = None,
+            Action::Restore => self.cut = None,
             Action::Reset => {
                 self.start = 0;
                 self.end = duration;
@@ -132,8 +109,87 @@ fn range_at(intervals: &[Interval], t: i64) -> Option<Interval> {
 struct Drag {
     target: Action,
     original: Edit,
-    last_seek: Option<Instant>,
     resume: bool,
+    cursor: i64,
+    viewport: Viewport,
+    selection: Option<(i64, i64)>,
+    settle: Option<Instant>,
+}
+
+impl Drag {
+    fn position(&self, pointer: Action) -> Action {
+        use Action::*;
+        match (self.target, pointer) {
+            (Start(at), Start(t)) => Start(self.original.start + t - at),
+            (End(at), End(t)) => End(self.original.end + t - at),
+            (CutStart(at), CutStart(t)) => CutStart(self.selection.unwrap_or_default().0 + t - at),
+            (CutEnd(at), CutEnd(t)) => CutEnd(self.selection.unwrap_or_default().1 + t - at),
+            (Pan(at), Pan(t)) => Pan(self.viewport.start + t - at),
+            _ => pointer,
+        }
+    }
+}
+
+// Map the exclusive out point to the last *kept* frame, even for variable
+// frame durations. Trim previews follow the same inward rounding as export.
+fn edge(media: &Media, edit: &Edit, action: Action) -> i64 {
+    match action {
+        Action::Start(_) => {
+            let index = media.video.partition_point(|f| f.start_us < edit.start);
+            media.video.get(index).map_or(edit.start, |f| f.start_us)
+        }
+        _ => {
+            let after = media.video.partition_point(|f| f.end_us <= edit.end);
+            media
+                .video
+                .get(after.saturating_sub(1))
+                .map_or(edit.end, |f| f.start_us)
+        }
+    }
+}
+
+impl View {
+    fn selection_mode(&mut self, enabled: bool) {
+        self.selection = None;
+        self.selecting = enabled && self.edit.cut.is_none() && self.edit.end - self.edit.start >= 3;
+        self.focus = None;
+        self.hover = None;
+    }
+
+    fn draft(&mut self, action: Action, anchor: Option<i64>) -> Option<i64> {
+        if !self.selecting {
+            return None;
+        }
+        let low = self.edit.start + 1;
+        let high = self.edit.end - 1;
+        let (a, b) = self.selection.unwrap_or((self.cursor, self.cursor));
+        let (start, end, t) = match action {
+            Action::Range(t) => {
+                let t = t.clamp(low, high);
+                let from = anchor?.clamp(low, high);
+                (from.min(t), from.max(t), t)
+            }
+            Action::CutStart(t) if a < b => {
+                let t = t.clamp(low, b - 1);
+                (t, b, t)
+            }
+            Action::CutEnd(t) if a < b => {
+                let t = t.clamp(a + 1, high);
+                (a, t, t)
+            }
+            Action::In => {
+                let t = self.cursor.clamp(low, high);
+                (t, t.max(b.clamp(low, high)), t)
+            }
+            Action::Out => {
+                let t = self.cursor.clamp(low, high);
+                (a.clamp(low, high).min(t), t, t)
+            }
+            _ => return None,
+        };
+        self.selection = Some((start, end));
+        Some(t)
+    }
 }
 
 struct Transport {
@@ -176,16 +232,24 @@ impl Session {
         } else {
             "Audio".to_owned()
         };
+        let mut preview = video::Preview::new(Arc::clone(&clip))?;
         let view = View {
             title: title.trim_start_matches("Kerwham - ").to_owned(),
             meta,
             video,
             duration: media.duration_us,
             cursor: 0,
+            viewport: Viewport::default(),
+            selection: None,
+            selecting: false,
+            preview: None,
+            hover: None,
             selected: 0,
             playing: false,
             monitor_muted: false,
             frame: None,
+            scrub: None,
+            cache: video.then(|| preview.cache()),
             overview: None,
             tracks,
             export: false,
@@ -196,7 +260,6 @@ impl Session {
             edit,
             focus: None,
         };
-        let mut preview = video::Preview::new(Arc::clone(&clip))?;
         preview.seek(0, false);
         let audio = if !media.audio.is_empty() {
             Some(audio::Player::new(Arc::clone(&clip))?)
@@ -219,6 +282,18 @@ impl Session {
 
     pub fn plan(&self) -> Result<Plan> {
         self.view.edit.plan(&self.clip.media)
+    }
+
+    pub fn close_export(&mut self) {
+        self.view.export = false;
+        self.view.edit.mode = Mode::Precise;
+        self.view.edit.format = if self.view.video {
+            Format::Mp4
+        } else {
+            Format::M4a
+        };
+        self.view.focus = None;
+        self.refresh();
     }
 
     pub fn save(&self) -> Result<Task> {
@@ -268,12 +343,15 @@ impl Session {
                 };
                 if !self.view.edit.protect && !p.copy_audio && p.gains.iter().any(|&g| g > 0) {
                     format!("{ranges}   ·   {label}   ·   Peaks can clip")
-                } else if self.view.export
-                    || self.view.edit.start != 0
+                } else if self.view.export {
+                    format!("{ranges}   ·   {label}")
+                } else if self.view.selecting {
+                    "Select a range across the tracks     Delete  Remove section     Esc  Cancel selection".to_owned()
+                } else if self.view.edit.start != 0
                     || self.view.edit.end != self.view.duration
                     || self.view.edit.cut.is_some()
                 {
-                    format!("{ranges}   ·   {label}")
+                    format!("Keeping {ranges}     ·     Wheel  Zoom     Ctrl+Z / Y  Undo / redo")
                 } else {
                     HINT.to_owned()
                 }
@@ -284,6 +362,7 @@ impl Session {
     fn begin(&mut self, range: Interval, t: i64) {
         let start = t.max(range.start_us);
         self.view.cursor = start;
+        self.view.viewport.reveal(start, self.view.duration);
         self.view.playing = true;
         self.preview.seek(start, true);
         if let Some(player) = &mut self.audio {
@@ -352,6 +431,9 @@ impl Session {
         } else {
             self.view.cursor = now;
         }
+        self.view
+            .viewport
+            .reveal(self.view.cursor, self.view.duration);
         Ok(true)
     }
 
@@ -363,8 +445,20 @@ impl Session {
                 return Err(e);
             }
         };
-        match self.preview.poll(self.view.cursor) {
+        let target = self.view.preview.map_or(self.view.cursor, |(_, t)| t);
+        // On sparse clips the immediate sample can precede the requested
+        // picture. Refine a stationary edge once, never once per mouse move.
+        if let Some(drag) = &mut self.drag
+            && drag
+                .settle
+                .is_some_and(|since| since.elapsed().as_millis() >= 120)
+        {
+            drag.settle = None;
+            self.preview.seek(target, false);
+        }
+        match self.preview.poll(target) {
             Ok(Some(frame)) => {
+                self.view.scrub = None;
                 self.view.frame = Some(frame);
                 if let Some(t) = &mut self.transport
                     && t.started.is_none()
@@ -384,6 +478,9 @@ impl Session {
                 return Err(e);
             }
         }
+        if self.preview.warmed()? {
+            dirty = true;
+        }
         if let Some(overview) = self.preview.overview()? {
             self.view.overview = Some(overview);
             dirty = true;
@@ -394,16 +491,18 @@ impl Session {
     fn seek(&mut self, t: i64) {
         self.pause();
         self.view.cursor = t.clamp(0, self.view.duration);
-        if let Some(drag) = &mut self.drag {
-            if drag
-                .last_seek
-                .is_some_and(|a| a.elapsed() < Duration::from_millis(240))
-            {
-                return;
-            }
-            drag.last_seek = Some(Instant::now());
+        // Paint directly from the cache during the gesture. A single exact
+        // decode on release replaces the provisional image. Keyboard steps
+        // and clicks also get the provisional image until their decode lands.
+        if self.view.video && self.view.scrub.is_none() {
+            self.view.scrub = Some(self.preview.scrub());
         }
-        self.preview.seek(self.view.cursor, false);
+        if self.drag.is_none() {
+            self.view
+                .viewport
+                .reveal(self.view.cursor, self.view.duration);
+            self.preview.seek(self.view.cursor, false);
+        }
     }
 
     fn record(&mut self, before: Edit) {
@@ -419,16 +518,36 @@ impl Session {
         self.view.redo = false;
     }
 
-    fn finish_drag(&mut self, resume: bool) -> Option<Action> {
+    fn finish_drag(&mut self, commit: bool) -> Option<Action> {
         let drag = self.drag.take()?;
-        self.record(drag.original);
-        if !matches!(drag.target, Action::Gain(..)) {
-            self.preview.seek(self.view.cursor, false);
-            if resume && drag.resume {
-                return Some(Action::Play);
-            }
+        if self.view.preview.take().is_some() && self.view.video {
+            self.view.scrub = Some(self.preview.scrub());
         }
-        None
+        if commit {
+            self.record(drag.original);
+        } else {
+            self.view.edit = drag.original;
+            self.view.selection = drag.selection;
+            self.view.viewport = drag.viewport;
+            if matches!(drag.target, Action::Seek(_)) {
+                self.view.cursor = drag.cursor;
+            }
+            self.refresh();
+        }
+        if matches!(
+            drag.target,
+            Action::Gain(..) | Action::Zoom(_) | Action::Pan(_)
+        ) {
+            return None;
+        }
+        // Restore the stationary playhead after an edge preview. The pending
+        // request is replaced by playback if a running scrub resumes.
+        self.preview.seek(self.view.cursor, false);
+        if commit && drag.resume {
+            Some(Action::Play)
+        } else {
+            None
+        }
     }
 
     fn nudge(&self, delta: i64) -> Action {
@@ -440,12 +559,19 @@ impl Session {
             }
             Some(Action::Start(_)) => Action::Start(by_frame(edit.start)),
             Some(Action::End(_)) => Action::End(by_frame(edit.end)),
-            Some(Action::CutStart(_)) if edit.cut.is_some() => {
-                Action::CutStart(by_frame(edit.cut.unwrap_or_default().0))
+            Some(Action::CutStart(_)) if let Some((t, _)) = self.view.selection => {
+                Action::CutStart(by_frame(t))
             }
-            Some(Action::CutEnd(_)) if edit.cut.is_some() => {
-                Action::CutEnd(by_frame(edit.cut.unwrap_or_default().1))
+            Some(Action::CutEnd(_)) if let Some((_, t)) = self.view.selection => {
+                Action::CutEnd(by_frame(t))
             }
+            Some(Action::Zoom(_)) => {
+                Action::Zoom(self.view.viewport.level.saturating_add_signed(delta as i8))
+            }
+            Some(Action::Pan(_)) => Action::Pan(
+                self.view.viewport.start
+                    + delta * (self.view.viewport.span(self.view.duration) / 5).max(1),
+            ),
             _ if delta < 0 => Action::Prev,
             _ => Action::Next,
         }
@@ -453,62 +579,127 @@ impl Session {
 
     pub fn input(&mut self, event: Event, w: i32, h: i32) -> Option<Action> {
         match event {
-            Event::Tab(reverse) => {
+            Event::Tab(reverse) if self.drag.is_none() => {
                 self.view.focus = canvas::tab(&self.view, reverse);
+                None
+            }
+            Event::Hover(hover) => {
+                self.view.hover = hover;
+                None
+            }
+            Event::Wheel { anchor, direction }
+                if self.drag.is_none() && !self.view.export && !self.view.busy =>
+            {
+                let level = self.view.viewport.level.saturating_add_signed(direction);
+                self.view.viewport.zoom(level, anchor, self.view.duration);
+                self.view.hover = None;
                 None
             }
             Event::Nudge(delta) if self.drag.is_none() => Some(self.nudge(delta)),
             Event::Activate(a) if self.drag.is_none() => Some(a),
-            Event::Down(a) => {
+            Event::Activate(Action::Cancel) | Event::Lost => self.finish_drag(false),
+            Event::Down(a) if self.drag.is_none() => {
                 self.view.focus = None;
+                self.view.hover = None;
                 let a = a?;
                 if a.draggable() && !self.view.busy && !self.view.export {
                     self.drag = Some(Drag {
                         target: a,
                         original: self.view.edit.clone(),
-                        last_seek: None,
                         resume: self.view.playing && matches!(a, Action::Seek(_)),
+                        viewport: self.view.viewport,
+                        selection: self.view.selection,
+                        cursor: self.view.cursor,
+                        settle: None,
                     });
-                    if a.handle() {
-                        self.pause();
+                    if matches!(a, Action::Pan(_)) {
                         return None;
+                    }
+                    if a.handle() || matches!(a, Action::Seek(_) | Action::Range(_)) {
+                        self.pause();
+                        if self.view.video {
+                            self.view.scrub = Some(self.preview.scrub());
+                        }
+                    }
+                    if a.handle() {
+                        return self.drag.as_ref().map(|drag| drag.position(a));
                     }
                 }
                 Some(a)
             }
             Event::Move(x) | Event::Up(x) => {
-                let target = self.drag.as_ref()?.target;
-                let a = canvas::drag(w, h, x, target, &self.view);
-                if target.handle()
-                    && a == target
-                    && self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|d| d.original == self.view.edit)
-                {
-                    if matches!(event, Event::Up(_)) {
-                        self.drag = None;
-                    }
-                    return None;
-                }
+                let drag = self.drag.as_ref()?;
+                let a = drag.position(canvas::drag(w, h, x, drag.target, &self.view));
                 if matches!(event, Event::Up(_)) {
-                    // Final pointer position is authoritative even when the OS
-                    // coalesced the last WM_MOUSEMOVE with the button release.
+                    // The OS may coalesce the last move with the button release.
                     self.adjust(a);
                     self.finish_drag(true)
                 } else {
                     Some(a)
                 }
             }
-            Event::Lost => self.finish_drag(false),
             _ => None,
         }
     }
 
+    fn preview_edge(&mut self, action: Action, t: i64) {
+        if let Some(drag) = &mut self.drag {
+            if self.view.video && self.view.preview.is_none_or(|(_, old)| old != t) {
+                if drag.settle.is_none() && self.view.preview.is_some() {
+                    // Retire a refinement even if its result is already queued.
+                    self.view.scrub = Some(self.preview.scrub());
+                }
+                drag.settle = Some(Instant::now());
+            }
+            self.view.preview = Some((action, t));
+        } else {
+            self.view.viewport.reveal(t, self.view.duration);
+        }
+    }
+
     fn adjust(&mut self, a: Action) {
-        if let Action::Seek(t) = a {
-            self.seek(t);
-            return;
+        use Action::*;
+        let v = &mut self.view;
+        match a {
+            Seek(t) => return self.seek(t),
+            Pan(t) => {
+                v.viewport.pan(t, v.duration);
+                if v.focus.is_some() {
+                    v.focus = Some(Pan(v.viewport.start))
+                }
+                return;
+            }
+            Zoom(level) => {
+                let span = v.viewport.span(v.duration);
+                let anchor = if (v.viewport.start..=v.viewport.start + span).contains(&v.cursor) {
+                    v.cursor
+                } else {
+                    v.viewport.start + span / 2
+                };
+                v.viewport.zoom(level, anchor, v.duration);
+                v.hover = None;
+                if matches!(v.focus, Some(Zoom(_))) {
+                    v.focus = Some(Zoom(v.viewport.level))
+                }
+                return;
+            }
+            Range(_) | CutStart(_) | CutEnd(_) | In | Out if v.selecting => {
+                let anchor = self.drag.as_ref().and_then(|d| {
+                    if let Range(t) = d.target {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(t) = v.draft(a, anchor) {
+                    if v.focus.is_some() && a.handle() {
+                        v.focus = Some(a);
+                    }
+                    self.preview_edge(a, t)
+                }
+                return;
+            }
+            _ => {}
         }
         let prev = self.drag.is_none().then(|| self.view.edit.clone());
         self.view
@@ -517,45 +708,69 @@ impl Session {
         if let Some(prev) = prev {
             self.record(prev);
         }
-        if !matches!(
-            a,
-            Action::Gain(..) | Action::Mute(_) | Action::Solo(_) | Action::Protect
-        ) {
+        if !matches!(a, Gain(..) | Mute(_) | Solo(_) | Protect) {
             self.pause();
         }
-        match a {
-            Action::Start(_) | Action::Reset => self.seek(self.view.edit.start),
-            Action::End(_) => self.seek(self.view.edit.end),
-            Action::CutStart(_) | Action::CutEnd(_) => {
-                if let Some((l, r)) = self.view.edit.cut {
-                    self.seek(if matches!(a, Action::CutStart(_)) {
-                        l
-                    } else {
-                        r
-                    });
-                }
-            }
-            _ => {}
+        if matches!(a, Start(_) | End(_)) {
+            let t = edge(&self.clip.media, &self.view.edit, a);
+            self.preview_edge(a, t)
         }
         if self.view.focus.is_some() && a.draggable() {
-            self.view.focus = Some(a);
+            self.view.focus = Some(a)
         }
         self.refresh();
     }
 
+    fn remove_section(&mut self) -> Result<()> {
+        if let Some(pair) = self.view.selection.filter(|(a, b)| a < b) {
+            let mut after = self.view.edit.clone();
+            after.cut = Some(pair);
+            // Confirm only when both surviving sides can be played. A failed
+            // selection remains adjustable and leaves undo and export intact.
+            after.plan(&self.clip.media)?;
+            self.pause();
+            let before = std::mem::replace(&mut self.view.edit, after);
+            self.record(before);
+            self.view.selection_mode(false);
+            self.refresh();
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, a: Action) -> Result<()> {
-        if self.view.export && !matches!(a, Action::Format(_) | Action::Cancel) {
+        if self.view.export && !matches!(a, Action::Format(_) | Action::Mode(_) | Action::Cancel) {
             return Ok(());
         }
         match a {
             Action::Play if self.view.playing => self.pause(),
             Action::Play => self.play()?,
-            Action::Cancel | Action::Export => {
+            Action::Format(_) | Action::Mode(_) => {
+                if self.view.export {
+                    self.view
+                        .edit
+                        .change(a, self.view.duration, self.view.cursor);
+                    self.refresh();
+                }
+            }
+            Action::Cancel if self.view.export => self.close_export(),
+            Action::Cancel | Action::Trim | Action::SelectRange => {
                 self.pause();
-                self.view.focus = None;
-                self.view.export = a == Action::Export;
+                self.view
+                    .selection_mode(a == Action::SelectRange && !self.view.selecting);
                 self.refresh();
             }
+            Action::Export => {
+                self.pause();
+                self.view.selection_mode(false);
+                self.view.export = true;
+                self.refresh();
+            }
+            Action::Remove => self.remove_section()?,
+            Action::ZoomIn => self.adjust(Action::Zoom(self.view.viewport.level + 1)),
+            Action::ZoomOut => {
+                self.adjust(Action::Zoom(self.view.viewport.level.saturating_sub(1)))
+            }
+            Action::Fit => self.adjust(Action::Zoom(0)),
             Action::Monitor => {
                 self.view.monitor_muted = !self.view.monitor_muted;
                 self.mix();
@@ -570,7 +785,13 @@ impl Session {
                 self.plan()
                     .ok()
                     .and_then(|p| p.intervals.last().copied())
-                    .map_or(self.view.duration, |r| r.end_us),
+                    .map_or(self.view.duration, |r| {
+                        self.clip
+                            .media
+                            .video
+                            .get(r.last.saturating_sub(1))
+                            .map_or(r.end_us, |frame| frame.start_us)
+                    }),
             ),
             Action::Prev | Action::Next => self.seek(step(
                 &self.clip.media,
@@ -585,7 +806,7 @@ impl Session {
                 };
                 if let Some(edit) = change {
                     self.pause();
-                    self.view.focus = None;
+                    self.view.selection_mode(false);
                     let old = std::mem::replace(&mut self.view.edit, edit);
                     if a == Action::Undo {
                         self.redo.push(old);
@@ -645,20 +866,34 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn live_edges_follow_retained_vfr_frames_and_respect_exclusive_end() -> Result<()> {
+        let mut media = media();
+        media.video[1].end_us = 239_000;
+        media.video[2].start_us = 239_000;
+        let mut edit = Edit::new(&media);
+        for (start, end) in [(0, 239_000), (101_000, 395_000), (101_000, 1_000_000)] {
+            edit.start = start;
+            edit.end = end;
+            let p = edit.plan(&media)?;
+            let range = p.intervals[0];
+            assert_eq!(edge(&media, &edit, Action::Start(start)), range.start_us);
+            assert_eq!(
+                edge(&media, &edit, Action::End(end)),
+                media.video[range.last - 1].start_us
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn frame_steps_and_cut_navigation_use_half_open_intervals() -> Result<()> {
         let m = media();
         let mut e = Edit::new(&m);
         assert_eq!(step(&m, 0, -1), 0);
         assert_eq!(step(&m, 199_999, 1), 200_000);
         assert_eq!(step(&m, 200_000, -1), 100_000);
-        for a in [
-            Action::Cut,
-            Action::CutStart(400_000),
-            Action::CutEnd(501_000),
-            Action::Mode(Mode::Fast),
-        ] {
-            e.change(a, m.duration_us, 0);
-        }
+        e.cut = Some((400_000, 501_000));
+        e.change(Action::Mode(Mode::Fast), m.duration_us, 0);
         let p = e.plan(&m)?;
         assert_eq!(range_at(&p.intervals, 399_999), Some(p.intervals[0]));
         assert_eq!(
@@ -666,12 +901,7 @@ mod tests {
             Some(600_000)
         );
         assert!(range_at(&p.intervals, m.duration_us).is_none());
-        for a in [
-            Action::Start(800_000),
-            Action::End(0),
-            Action::CutEnd(0),
-            Action::CutStart(999_999),
-        ] {
+        for a in [Action::Start(800_000), Action::End(0)] {
             e.change(a, m.duration_us, 0);
             let (a, b) = e.cut.ok_or(Error::Worker)?;
             assert!(e.start < a && a < b && b < e.end);

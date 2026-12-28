@@ -38,6 +38,9 @@ pub(super) struct Layout {
     pub row: i32,
     pub panel: Area,
     pub duration: i64,
+    pub start: i64,
+    pub span: i64,
+    bottom: i32,
 }
 
 pub(super) const FOOTER: i32 = 26;
@@ -56,9 +59,12 @@ impl Layout {
         let split = w - (w / 4 + 36).clamp(284, 338);
         let row = (h / 21).clamp(30, 44);
         let bar = (h / 16).clamp(41, 52);
-        let high = if v.video { (h / 15).clamp(43, 59) } else { 34 };
-        let y = h - FOOTER - 6 - row * v.tracks.len() as i32 - high;
-        let ruler = y - 31;
+        let high = if v.video { (h / 12).clamp(48, 72) } else { 39 };
+        // Keep the preview, zoom controls and ruler fixed under the pointer
+        // when the scrollbar appears or disappears.
+        let bottom = h - FOOTER - 23;
+        let y = bottom - row * v.tracks.len() as i32 - high;
+        let ruler = y - 55;
         let tools = ruler - bar + 2;
         let transport = tools - bar;
         Self {
@@ -71,19 +77,35 @@ impl Layout {
             ruler,
             strip: area(LEFT, y, w - LEFT - 20, high),
             row,
-            panel: area((w - 482) / 2, (h - 270) / 2, 482, 270),
+            panel: area((w - 482) / 2, (h - 310) / 2, 482, 310),
             duration: v.duration.max(1),
+            start: v.viewport.start,
+            span: v.viewport.span(v.duration),
+            bottom,
         }
     }
 
     pub fn x(&self, us: i64) -> i32 {
         self.strip.x
-            + ((us.clamp(0, self.duration) * i64::from(self.strip.w) + self.duration / 2)
-                / self.duration) as i32
+            + (((us - self.start).clamp(0, self.span) * i64::from(self.strip.w) + self.span / 2)
+                / self.span) as i32
     }
     pub fn us(&self, x: i32) -> i64 {
-        let s = self.strip;
-        (i64::from((x - s.x).clamp(0, s.w)) * self.duration + i64::from(s.w) / 2) / i64::from(s.w)
+        self.time(x, self.span)
+            .clamp(self.start, self.start + self.span)
+    }
+    // Unclamped for grabs outside the strip. The delta, not the center of
+    // the handle, determines how far the user moved the edit.
+    fn time(&self, x: i32, span: i64) -> i64 {
+        self.start
+            + (i64::from(x - self.strip.x) * span + i64::from(self.strip.w / 2))
+                .div_euclid(i64::from(self.strip.w))
+    }
+    pub fn visible(&self, t: i64) -> bool {
+        (self.start..=self.start + self.span).contains(&t)
+    }
+    pub fn overview(&self) -> Area {
+        area(self.strip.x, self.h - FOOTER - 18, self.strip.w, 12)
     }
     pub fn mixer(&self, i: usize, n: usize) -> Area {
         let top = self.head + self.tools - self.transport;
@@ -110,7 +132,17 @@ impl Layout {
         let play = (self.tools + self.transport) / 2;
         let tool = (self.ruler + self.tools) / 2 - 15;
         let p = self.panel;
-        let marker = |t| area(self.x(t) - 8, self.strip.y, 17, self.strip.h);
+        let marker = |t, left: bool, draft: bool| {
+            let width = if draft { 17 } else { 24 };
+            let pad = if draft { 7 } else { 0 };
+            let x = self.x(t) - if left { width } else { 0 };
+            area(
+                x.clamp(LEFT - 9, w - width - 5),
+                self.strip.y + pad,
+                width,
+                self.strip.h - 2 * pad,
+            )
+        };
         match a {
             Gallery => area(11, head, 86, 34),
             Undo => area(w - 204, head, 35, 34),
@@ -135,22 +167,47 @@ impl Layout {
             }
             Protect => area(m + 12, play - 15, w - m - 25, 30),
             Trim => area(16, tool, 68, 30),
-            Cut => area(90, tool, 107, 30),
-            In => area(218, tool, 61, 30),
-            Out => area(283, tool, 71, 30),
-            Reset => area(362, tool, 56, 30),
-            Mode(super::Mode::Fast) => area(w - 134, tool + 2, 49, 26),
-            Mode(super::Mode::Precise) => area(w - 84, tool + 2, 66, 26),
+            SelectRange | Restore => area(90, tool, 123, 30),
+            In => area(228, tool, 61, 30),
+            Out => area(293, tool, 71, 30),
+            Reset => area(372, tool, 56, 30),
+            Remove => area(230, tool, 150, 30),
+            ZoomOut => area(w - 233, tool, 30, 30),
+            Zoom(_) => area(w - 202, tool, 106, 30),
+            ZoomIn => area(w - 95, tool, 30, 30),
+            Fit => area(w - 60, tool, 44, 30),
+            Pan(_) => {
+                let r = self.overview();
+                let pos = |t| ((t * i64::from(r.w) + self.duration / 2) / self.duration) as i32;
+                area(
+                    r.x + pos(self.start),
+                    r.y,
+                    pos(self.start + self.span) - pos(self.start),
+                    r.h,
+                )
+            }
+            Mode(super::Mode::Fast) => area(p.x + 309, p.y + 114, 65, 29),
+            Mode(super::Mode::Precise) => area(p.x + 376, p.y + 114, 83, 29),
             Seek(_) => area(
                 LEFT - 6,
                 self.ruler,
                 self.strip.w + 12,
-                self.h - self.ruler - FOOTER,
+                if v.selecting {
+                    55
+                } else {
+                    self.bottom - self.ruler
+                },
             ),
-            Start(_) => marker(v.edit.start),
-            End(_) => marker(v.edit.end),
-            CutStart(_) => marker(v.edit.cut.unwrap_or_default().0),
-            CutEnd(_) => marker(v.edit.cut.unwrap_or_default().1),
+            Range(_) => area(
+                LEFT,
+                self.strip.y,
+                self.strip.w + 1,
+                self.bottom - self.strip.y,
+            ),
+            Start(_) => marker(v.edit.start, true, false),
+            End(_) => marker(v.edit.end, false, false),
+            CutStart(_) => marker(v.selection.unwrap_or_default().0, true, true),
+            CutEnd(_) => marker(v.selection.unwrap_or_default().1, false, true),
             Format(f) => area(p.x + 21 + 111 * (f as i32), p.y + 63, 105, 38),
             Confirm => area(p.x + p.w - 178, p.y + p.h - 58, 156, 36),
             Cancel => area(
@@ -173,10 +230,19 @@ impl Layout {
                 Gain(i, (((x - r.x).clamp(0, r.w) * 200 + r.w / 2) / r.w) as u16)
             }
             Seek(_) => Seek(self.us(x)),
-            Start(_) => Start(self.us(x)),
-            End(_) => End(self.us(x)),
-            CutStart(_) => CutStart(self.us(x)),
-            CutEnd(_) => CutEnd(self.us(x)),
+            Range(_) => Range(self.us(x)),
+            Start(_) => Start(self.time(x, self.span)),
+            End(_) => End(self.time(x, self.span)),
+            CutStart(_) => CutStart(self.time(x, self.span)),
+            CutEnd(_) => CutEnd(self.time(x, self.span)),
+            Pan(_) => Pan(self.time(x, self.duration) - self.start),
+            Zoom(_) => {
+                let r = self.bounds(a, v).inset(7, 0);
+                Zoom(
+                    (((x - r.x).clamp(0, r.w) * i32::from(super::super::Viewport::MAX) + r.w / 2)
+                        / r.w) as u8,
+                )
+            }
             _ => a,
         }
     }
@@ -186,6 +252,9 @@ pub(super) fn same(a: Action, b: Action) -> bool {
     match (a, b) {
         (Gain(i, _), Gain(j, _)) => i == j,
         (Seek(_), Seek(_))
+        | (Range(_), Range(_))
+        | (Zoom(_), Zoom(_))
+        | (Pan(_), Pan(_))
         | (Start(_), Start(_))
         | (End(_), End(_))
         | (CutStart(_), CutStart(_))
@@ -222,6 +291,9 @@ pub(super) fn controls(v: &View) -> Vec<Action> {
                 Format(super::Format::Mp3),
             ]);
         }
+        if v.video && v.edit.format == super::Format::Mp4 {
+            list.extend([Mode(super::Mode::Fast), Mode(super::Mode::Precise)]);
+        }
         list.push(Cancel);
         if can_confirm(v) {
             list.push(Confirm)
@@ -243,14 +315,39 @@ pub(super) fn controls(v: &View) -> Vec<Action> {
         }
         list.push(Protect);
     }
-    list.extend([Trim, Cut, In, Out, Reset]);
-    if v.video {
-        list.extend([Mode(super::Mode::Fast), Mode(super::Mode::Precise)])
+    list.push(Trim);
+    list.push(if v.edit.cut.is_some() {
+        Restore
+    } else {
+        SelectRange
+    });
+    if v.selecting {
+        if v.selection.is_some_and(|(a, b)| a < b) {
+            list.push(Remove);
+        }
+    } else {
+        list.extend([In, Out, Reset]);
     }
-    list.push(Start(v.edit.start));
-    if let Some((a, b)) = v.edit.cut {
-        list.extend([CutStart(a), CutEnd(b)])
+    list.extend([ZoomOut, Zoom(v.viewport.level), ZoomIn, Fit]);
+    let visible =
+        |t| (v.viewport.start..=v.viewport.start + v.viewport.span(v.duration)).contains(&t);
+    if visible(v.edit.start) && !v.selecting {
+        list.push(Start(v.edit.start))
     }
-    list.extend([End(v.edit.end), Seek(v.cursor)]);
+    if let Some((a, b)) = v.selection.filter(|(a, b)| a < b) {
+        if visible(a) {
+            list.push(CutStart(a))
+        }
+        if visible(b) {
+            list.push(CutEnd(b))
+        }
+    }
+    if visible(v.edit.end) && !v.selecting {
+        list.push(End(v.edit.end))
+    }
+    list.push(Seek(v.cursor));
+    if v.viewport.level > 0 {
+        list.push(Pan(v.viewport.start))
+    }
     list
 }

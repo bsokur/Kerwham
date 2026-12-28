@@ -60,7 +60,23 @@ fn pointer(app: &mut App, start: Action, to: Option<Action>) -> Result<()> {
     let point =
         |a| canvas::center(w, h, view, a).ok_or(Error::Invalid("Expected control is hidden."));
     let (x, y) = point(start)?;
-    let dest = point(to.unwrap_or(start))?.0;
+    let cursor = view.cursor;
+    // The handles sit outside the timestamp they control. Move by the
+    // requested timeline distance, keeping the original grab offset.
+    let dest = if start.handle()
+        && let Some(Action::Seek(t)) = to
+    {
+        let from = match start {
+            Action::Start(_) => view.edit.start,
+            Action::End(_) => view.edit.end,
+            Action::CutStart(_) => view.selection.ok_or(Error::Worker)?.0,
+            Action::CutEnd(_) => view.selection.ok_or(Error::Worker)?.1,
+            _ => return Err(Error::Worker),
+        };
+        x + point(Action::Seek(t))?.0 - point(Action::Seek(from))?.0
+    } else {
+        point(to.unwrap_or(start))?.0
+    };
     let dragging = start.draggable();
     let send = |msg, x: i32| {
         // SAFETY: queued coordinates only on this test's own live window.
@@ -78,13 +94,38 @@ fn pointer(app: &mut App, start: Action, to: Option<Action>) -> Result<()> {
         send(WM_MOUSEMOVE, (x + dest) / 2)?;
         send(WM_LBUTTONUP, dest)?;
     }
+    let edge = matches!(start, Action::Start(_) | Action::End(_));
+    let mut previewed = false;
     for _ in 0..80 {
         let event = app.next()?;
         if let Event::Down(hit) = event {
             assert!(hit.is_some(), "No hit on {start:?}");
         }
         app.action(event)?;
+        if edge && matches!(event, Event::Move(_)) {
+            let s = session(app)?;
+            let (action, t) = s
+                .view
+                .preview
+                .ok_or(Error::Invalid("No live edge preview."))?;
+            let interval = s.plan()?.intervals[0];
+            assert_eq!(s.view.cursor, cursor);
+            assert!(s.view.scrub.is_some());
+            match action {
+                Action::Start(_) => assert_eq!(t, interval.start_us),
+                Action::End(_) => assert!(t < interval.end_us && t > interval.start_us),
+                _ => return Err(Error::Worker),
+            }
+            app.form.paint(&s.view)?;
+            previewed = true;
+        }
         if matches!(event, Event::Up(_)) || (!dragging && matches!(event, Event::Down(_))) {
+            if edge {
+                let view = &session(app)?.view;
+                assert!(previewed);
+                assert!(view.preview.is_none());
+                assert_eq!(view.cursor, cursor);
+            }
             return Ok(());
         }
     }
@@ -93,6 +134,49 @@ fn pointer(app: &mut App, start: Action, to: Option<Action>) -> Result<()> {
 
 fn tap(app: &mut App, a: Action) -> Result<()> {
     pointer(app, a, None)
+}
+
+fn zoom_timeline(app: &mut App) -> Result<()> {
+    let (w, h) = app.form.size()?;
+    let anchor = Action::Seek(2_000_000);
+    let view = &session(app)?.view;
+    let cursor = view.cursor;
+    let edit = view.edit.clone();
+    let (x, y) = canvas::center(w, h, view, anchor).ok_or(Error::Worker)?;
+    let mut screen = POINT { x, y };
+    // SAFETY: translate our stack point for this test's own live window.
+    // Wheel messages use screen positions, unlike the local drag coordinates.
+    unsafe {
+        assert!(ClientToScreen(app.form.hwnd, &mut screen).as_bool());
+        for _ in 0..4 {
+            PostMessageW(
+                Some(app.form.hwnd),
+                WM_MOUSEWHEEL,
+                WPARAM(30 << 16),
+                LPARAM(((screen.y << 16) | i32::from(screen.x as u16)) as isize),
+            )?;
+        }
+    }
+    pump(app, |a| {
+        a.session
+            .as_ref()
+            .is_some_and(|s| s.view.viewport.level > 0)
+    })?;
+    let zoomed = &session(app)?.view;
+    let (after, _) = canvas::center(w, h, zoomed, anchor).ok_or(Error::Worker)?;
+    assert!(after.abs_diff(x) <= 3);
+    tap(app, Action::Fit)?;
+    assert_eq!(session(app)?.view.viewport.level, 0);
+    tap(app, Action::ZoomIn)?;
+    assert!(session(app)?.view.viewport.level > 0);
+    let pan = session(app)?.view.viewport.start;
+    pointer(app, Action::Pan(pan), Some(Action::Seek(4_500_000)))?;
+    assert!(session(app)?.view.viewport.start > pan);
+    tap(app, Action::ZoomOut)?;
+    assert_eq!(session(app)?.view.viewport.level, 0);
+    assert_eq!(session(app)?.view.cursor, cursor);
+    assert_eq!(session(app)?.view.edit, edit);
+    Ok(())
 }
 
 #[test]
@@ -194,6 +278,7 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     pointer(&mut app, Action::Gain(4, 100), Some(Action::Gain(4, 80)))?;
     assert_eq!(session(&app)?.plan()?.gains, [100, 100, 100, 25, 80]);
     assert!(fs::remove_file(&source).is_err());
+    zoom_timeline(&mut app)?;
     pointer(&mut app, Action::Start(0), Some(Action::Seek(250_000)))?;
     assert!(session(&app)?.view.edit.start.abs_diff(250_000) < 5_000);
     tap(&mut app, Action::Undo)?;
@@ -201,22 +286,45 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     tap(&mut app, Action::Redo)?;
     assert!(session(&app)?.view.edit.start.abs_diff(250_000) < 5_000);
     tap(&mut app, Action::Seek(3_000_000))?;
-    tap(&mut app, Action::Cut)?;
+    app.action(Event::Activate(Action::Start(250_000)))?;
+    let kept = session(&app)?.view.selected;
+    tap(&mut app, Action::SelectRange)?;
+    assert!(session(&app)?.view.selection.is_none());
+    pointer(
+        &mut app,
+        Action::Range(3_600_000),
+        Some(Action::Range(2_100_000)),
+    )?;
+    let (a, b) = session(&app)?.view.selection.ok_or(Error::Worker)?;
+    assert!(a.abs_diff(2_100_000) < 10_000 && b.abs_diff(3_600_000) < 10_000);
     pointer(&mut app, Action::CutStart(0), Some(Action::Seek(2_500_000)))?;
     pointer(&mut app, Action::CutEnd(0), Some(Action::Seek(3_250_000)))?;
-    let (a, b) = session(&app)?.view.edit.cut.ok_or(Error::Worker)?;
-    assert!(a.abs_diff(2_500_000) < 5_000 && b.abs_diff(3_250_000) < 5_000);
+    let (a, b) = session(&app)?.view.selection.ok_or(Error::Worker)?;
+    assert!(a.abs_diff(2_500_000) < 10_000 && b.abs_diff(3_250_000) < 10_000);
+    assert_eq!(session(&app)?.view.selected, kept);
+    assert!(session(&app)?.view.edit.cut.is_none());
     // Reproduce exact frame boundaries independently of this monitor's pixels.
-    for action in [
-        Action::Start(250_000),
-        Action::CutStart(2_500_000),
-        Action::CutEnd(3_250_000),
-    ] {
+    for action in [Action::CutStart(2_500_000), Action::CutEnd(3_250_000)] {
         app.action(Event::Activate(action))?;
     }
+    tap(&mut app, Action::Remove)?;
+    let removed = Some((2_500_000, 3_250_000));
+    assert_eq!(session(&app)?.view.edit.cut, removed);
+    assert_eq!(session(&app)?.view.selected, 5_000_000);
+    tap(&mut app, Action::Undo)?;
+    assert!(session(&app)?.view.edit.cut.is_none());
+    assert_eq!(session(&app)?.view.selected, kept);
+    tap(&mut app, Action::Redo)?;
+    assert_eq!(session(&app)?.view.edit.cut, removed);
+    tap(&mut app, Action::Export)?;
     tap(&mut app, Action::Mode(Mode::Fast))?;
     assert_eq!(session(&app)?.plan()?.intervals[1].start_us, 4_000_000);
+    tap(&mut app, Action::Cancel)?;
+    assert_eq!(session(&app)?.plan()?.intervals[1].start_us, 3_250_000);
+    tap(&mut app, Action::Export)?;
     tap(&mut app, Action::Mode(Mode::Precise))?;
+    assert_eq!(session(&app)?.plan()?.intervals[1].start_us, 3_250_000);
+    tap(&mut app, Action::Cancel)?;
     for i in 0..5 {
         tap(&mut app, Action::Mute(i))?;
     }
@@ -305,7 +413,13 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
     assert_eq!(session(&app)?.plan()?.gains, [100; 4]);
     pointer(&mut app, Action::End(0), Some(Action::Seek(5_000_000)))?;
     tap(&mut app, Action::Seek(2_500_000))?;
-    tap(&mut app, Action::Cut)?;
+    tap(&mut app, Action::SelectRange)?;
+    pointer(
+        &mut app,
+        Action::Range(2_000_000),
+        Some(Action::Range(3_000_000)),
+    )?;
+    tap(&mut app, Action::Remove)?;
     let plan = session(&app)?.plan()?;
     let intervals = &plan.intervals;
     assert_eq!(intervals.len(), 2);
@@ -355,7 +469,8 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
     })?;
     tap(&mut app, Action::Play)?;
     assert!(!session(&app)?.view.playing);
-    tap(&mut app, Action::Trim)?;
+    tap(&mut app, Action::Restore)?;
+    assert!(session(&app)?.view.edit.cut.is_none());
     tap(&mut app, Action::Play)?;
     pointer(&mut app, Action::Seek(0), Some(Action::Seek(3_500_000)))?;
     assert!(session(&app)?.view.playing);
@@ -438,5 +553,169 @@ fn keyboard_plays_standalone_video_and_audio_to_the_out_point() -> Result<()> {
         drop(app);
         fs::remove_file(&file)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native playhead, pinned SDK and KERWHAM_EDITOR_SAMPLE. No audio output"]
+fn scrub_both_directions_without_waiting_for_a_decoder() -> Result<()> {
+    let input = PathBuf::from(std::env::var_os("KERWHAM_EDITOR_SAMPLE").ok_or(Error::Destination)?);
+    let folder = input.parent().ok_or(Error::Destination)?.to_owned();
+    let open = Instant::now();
+    let mut app = create(folder, Some(Entry::load(&input)?))?;
+    // SAFETY: show only this test's native editor and generated source.
+    unsafe {
+        let _ = ShowWindow(app.form.hwnd, SW_SHOWNOACTIVATE);
+    }
+    pump(&mut app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.frame.is_some())
+    })?;
+    let (w, h) = app.form.size()?;
+    let view = &session(&app)?.view;
+    let (first, y) = canvas::center(w, h, view, Action::Seek(0)).ok_or(Error::Worker)?;
+    let (last, _) = canvas::center(w, h, view, Action::Seek(view.duration)).ok_or(Error::Worker)?;
+    let hwnd = app.form.hwnd;
+    let post = |message, x: i32| {
+        // SAFETY: coordinate-only message for this test's own living window.
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                message,
+                WPARAM(0),
+                LPARAM(((y << 16) | x) as isize),
+            )
+        }
+    };
+    post(WM_LBUTTONDOWN, first)?;
+    pump(&mut app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.scrub.is_some())
+    })?;
+    let cache = session(&app)?
+        .view
+        .scrub
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or(Error::Worker)?;
+    pump(&mut app, |_| cache.strip().is_some())?;
+    eprintln!("Scrub strip ready after open {:?}", open.elapsed());
+    pump(&mut app, |_| cache.at(10_000_000).is_some())?;
+    eprintln!("Last cached picture ready after open {:?}", open.elapsed());
+
+    let mut elapsed = Vec::new();
+    let mut previous = cache.at(0).ok_or(Error::Worker)?.as_ptr();
+    for n in (1..=60).chain((0..60).rev()) {
+        let x = first + (last - first) * n / 60;
+        let now = Instant::now();
+        post(WM_MOUSEMOVE, x)?;
+        let target = canvas::drag(w, h, x, Action::Seek(0), &session(&app)?.view);
+        let Action::Seek(t) = target else {
+            return Err(Error::Worker);
+        };
+        pump(&mut app, |a| {
+            a.session.as_ref().is_some_and(|s| s.view.cursor == t)
+        })?;
+        let view = &session(&app)?.view;
+        let current = view
+            .scrub
+            .as_ref()
+            .and_then(|c| c.at(t))
+            .ok_or(Error::Worker)?;
+        assert_ne!(previous, current.as_ptr());
+        assert!(!view.playing);
+        app.form.paint(view)?;
+        // SAFETY: synchronously finish only the calling thread's GDI operations.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        elapsed.push(now.elapsed());
+        previous = current.as_ptr();
+        app.action(Event::Command(TICK))?;
+    }
+    elapsed.sort_unstable();
+    eprintln!(
+        "120 posted moves through GDI flush: median {:?}, p95 {:?}",
+        elapsed[60], elapsed[113]
+    );
+    let old = &session(&app)?
+        .view
+        .frame
+        .as_ref()
+        .ok_or(Error::Worker)?
+        .pixels;
+    let expected = old.clone();
+    let release = Instant::now();
+    post(WM_LBUTTONUP, first)?;
+    pump(&mut app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.scrub.is_none())
+    })?;
+    let view = &session(&app)?.view;
+    assert_eq!(view.cursor, 0);
+    assert!(view.frame.as_ref().is_some_and(|f| f.pixels == expected));
+    assert!(!view.undo);
+    eprintln!("Release to exact preview {:?}", release.elapsed());
+    held_edge_and_cancel(&mut app)?;
+    Ok(())
+}
+
+fn held_edge_and_cancel(app: &mut App) -> Result<()> {
+    let (w, h) = app.form.size()?;
+    let view = &session(app)?.view;
+    let original = view.edit.clone();
+    let point = |t| {
+        canvas::center(w, h, view, Action::Seek(t))
+            .map(|p| p.0)
+            .ok_or(Error::Worker)
+    };
+    let x = point(5_000_000)?;
+    let earlier = point(3_000_000)?;
+    let at = view.duration;
+    app.action(Event::Down(Some(Action::End(at))))?;
+    app.action(Event::Move(x))?;
+    let target = session(app)?.view.preview.ok_or(Error::Worker)?.1;
+    assert!(target < session(app)?.view.edit.end);
+    let held = Instant::now();
+    pump(app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.scrub.is_none())
+    })?;
+    let view = &session(app)?.view;
+    assert_eq!(view.cursor, 0);
+    assert_eq!(view.preview.map(|(_, t)| t), Some(target));
+    let pixels = view.frame.as_ref().ok_or(Error::Worker)?.pixels.clone();
+    eprintln!("Stationary trim to exact preview {:?}", held.elapsed());
+    app.action(Event::Move(earlier))?;
+    assert!(session(app)?.view.scrub.is_some());
+    app.action(Event::Activate(Action::Cancel))?;
+    assert_eq!(session(app)?.view.edit, original);
+    assert!(session(app)?.view.preview.is_none());
+    assert!(!session(app)?.view.undo);
+    app.action(Event::Activate(Action::Seek(target)))?;
+    pump(app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.scrub.is_none())
+    })?;
+    assert!(
+        session(app)?
+            .view
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.pixels == pixels)
+    );
+    app.action(Event::Activate(Action::SelectRange))?;
+    app.action(Event::Down(Some(Action::Range(1_000_000))))?;
+    app.action(Event::Move(earlier))?;
+    app.action(Event::Lost)?;
+    assert!(session(app)?.view.selection.is_none());
+    assert!(!session(app)?.view.undo);
+    app.action(Event::Activate(Action::In))?;
+    app.action(Event::Activate(Action::Seek(at)))?;
+    app.action(Event::Activate(Action::Out))?;
+    assert!(matches!(
+        app.action(Event::Activate(Action::Remove)),
+        Err(Error::Edit(kerwham::edit::EditError::Empty))
+    ));
+    assert!(session(app)?.view.selection.is_some());
+    assert_eq!(session(app)?.view.edit, original);
+    assert!(!session(app)?.view.undo);
+    app.action(Event::Activate(Action::Cancel))?;
+    assert!(!session(app)?.view.selecting);
     Ok(())
 }

@@ -137,6 +137,67 @@ impl Paint {
         }
     }
 
+    /// Batch the waveform strokes so moving the playhead doesn't issue
+    /// thousands of individual GDI calls to redraw the same tracks.
+    pub fn waveform(&self, r: Area, color: COLORREF, heights: impl Iterator<Item = i32>) {
+        self.strokes(
+            color,
+            heights.enumerate().map(|(i, height)| {
+                let x = r.x + 2 * i as i32;
+                [
+                    POINT {
+                        x,
+                        y: r.mid() - height,
+                    },
+                    POINT {
+                        x,
+                        y: r.mid() + height + 1,
+                    },
+                ]
+            }),
+        );
+    }
+
+    /// Clip the diagonal lines to the discarded portion, including partial
+    /// stripes at either edge. No GDI clipping state survives this operation.
+    pub fn hatch(&self, r: Area, color: COLORREF) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        self.strokes(
+            color,
+            (5..r.w + r.h - 1).step_by(11).map(|d| {
+                // Each stripe has local x + y == d.
+                let point = |y| POINT {
+                    x: r.x + d - y,
+                    y: r.y + y,
+                };
+                [point((d - r.w + 1).max(0)), point(d.min(r.h - 1))]
+            }),
+        );
+    }
+
+    fn strokes(&self, color: COLORREF, mut segments: impl Iterator<Item = [POINT; 2]>) {
+        const LINES: [u32; 512] = [2; 512];
+        let mut points = [[POINT::default(); 2]; LINES.len()];
+        loop {
+            let mut n = 0;
+            for (dst, segment) in points.iter_mut().zip(&mut segments) {
+                *dst = segment;
+                n += 1;
+            }
+            if n == 0 {
+                break;
+            }
+            // SAFETY: each of the n strokes names exactly two initialized
+            // stack points. Both slices and the DC live through the draw.
+            unsafe {
+                SetDCPenColor(self.dc, color);
+                let _ = PolyPolyline(self.dc, points.as_flattened().as_ptr(), &LINES[..n]);
+            }
+        }
+    }
+
     pub fn rounded(&self, r: Area, color: COLORREF, radius: i32) {
         // SAFETY: the stock pen and brush stay selected on the private DC.
         unsafe {
@@ -189,7 +250,32 @@ impl Paint {
     }
 
     pub fn image(&self, r: Area, width: i32, height: i32, data: &[u8]) {
-        if data.len() != (width * height * 4) as usize {
+        self.blit(r, width, height, 0..width, 32, data);
+    }
+
+    pub fn scrub(&self, r: Area, data: &[u8]) {
+        use crate::video::scrub::{HEIGHT, WIDTH};
+        self.blit(r, WIDTH, HEIGHT, 0..WIDTH, 24, data);
+    }
+
+    pub fn tile_image(&self, r: Area, index: i32, data: &[u8]) {
+        self.blit(r, 1152, 54, 96 * index..96 * (index + 1), 32, data);
+    }
+
+    fn blit(
+        &self,
+        r: Area,
+        width: i32,
+        height: i32,
+        span: std::ops::Range<i32>,
+        bits: u16,
+        data: &[u8],
+    ) {
+        if span.start < 0 || span.end > width || span.is_empty() || height <= 0 {
+            return;
+        }
+        let pitch = width as usize * usize::from(bits / 8);
+        if !pitch.is_multiple_of(4) || data.len() != pitch * height as usize {
             return;
         }
         let info = BITMAPINFO {
@@ -198,29 +284,41 @@ impl Paint {
                 biWidth: width,
                 biHeight: -height,
                 biPlanes: 1,
-                biBitCount: 32,
+                biBitCount: bits,
                 ..Default::default()
             },
             ..Default::default()
         };
         // SAFETY: fixed positive dimensions are checked against a complete
-        // top-down BGRA image. GDI copies the borrowed pixels synchronously.
+        // top-down BGR/BGRA image, including DWORD-aligned rows. The source
+        // span is inside it. GDI copies the borrowed pixels synchronously.
         unsafe {
+            // Drag feedback may be repainted at pointer frequency. Use the
+            // faster stretch for these small pictures and restore the smooth
+            // filter for the final picture and timeline.
+            let quick = bits == 24 || span.start != 0 || span.end != width;
+            if quick {
+                SetStretchBltMode(self.dc, COLORONCOLOR);
+            }
             StretchDIBits(
                 self.dc,
                 r.x,
                 r.y,
                 r.w,
                 r.h,
+                span.start,
                 0,
-                0,
-                width,
+                span.end - span.start,
                 height,
                 Some(data.as_ptr().cast()),
                 &info,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+            if quick {
+                SetStretchBltMode(self.dc, HALFTONE);
+                let _ = SetBrushOrgEx(self.dc, 0, 0, None);
+            }
         }
     }
 

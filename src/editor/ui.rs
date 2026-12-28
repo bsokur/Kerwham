@@ -37,8 +37,10 @@ const SORTS: [(Sort, &str); 4] = [
 mod canvas;
 mod form;
 mod session;
+mod timeline;
 use form::{Form, PICTURES};
 use session::Session;
+use timeline::Viewport;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -65,7 +67,15 @@ enum Action {
     CutStart(i64),
     CutEnd(i64),
     Trim,
-    Cut,
+    SelectRange,
+    Range(i64),
+    Remove,
+    Restore,
+    ZoomIn,
+    ZoomOut,
+    Zoom(u8),
+    Pan(i64),
+    Fit,
     In,
     Out,
     Mode(Mode),
@@ -80,7 +90,11 @@ impl Action {
         )
     }
     fn draggable(self) -> bool {
-        self.handle() || matches!(self, Self::Seek(_) | Self::Gain(..))
+        self.handle()
+            || matches!(
+                self,
+                Self::Seek(_) | Self::Gain(..) | Self::Range(_) | Self::Pan(_) | Self::Zoom(_)
+            )
     }
 }
 
@@ -102,10 +116,17 @@ struct View {
     video: bool,
     duration: i64,
     cursor: i64,
+    viewport: Viewport,
+    selecting: bool,
+    selection: Option<(i64, i64)>,
+    preview: Option<(Action, i64)>,
+    hover: Option<Action>,
     selected: i64,
     playing: bool,
     monitor_muted: bool,
     frame: Option<video::Frame>,
+    scrub: Option<Arc<video::scrub::Cache>>,
+    cache: Option<Arc<video::scrub::Cache>>,
     overview: Option<video::Overview>,
     tracks: Vec<String>,
     export: bool,
@@ -125,6 +146,8 @@ enum Event {
     Move(i32),
     Up(i32),
     Lost,
+    Hover(Option<Action>),
+    Wheel { anchor: i64, direction: i8 },
     Tab(bool),
     Nudge(i64),
 }
@@ -289,7 +312,7 @@ impl App {
         if let Some(session) = &mut self.session {
             if was_saving && !self.worker.busy() {
                 session.view.busy = false;
-                session.view.export = false;
+                session.close_export();
                 session.view.focus = None;
                 self.form.redraw();
             } else if !was_saving && !self.minimized && session.tick()? {

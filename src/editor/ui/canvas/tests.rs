@@ -8,10 +8,17 @@ fn fixture() -> View {
         video: true,
         duration: 10_000_000,
         cursor: 5_900_000,
+        viewport: Default::default(),
+        selecting: false,
+        selection: None,
+        preview: None,
+        hover: None,
         selected: 8_750_000,
         playing: false,
         monitor_muted: false,
         frame: None,
+        scrub: None,
+        cache: None,
         overview: None,
         tracks: [
             "Game",
@@ -74,9 +81,40 @@ fn captured_drag_keeps_its_target_outside_the_tracks() {
     let at = |x, a| drag(900, 650, x, a, &v);
     assert_eq!(at(-40, Action::Gain(4, 88)), Action::Gain(4, 0));
     assert_eq!(at(980, Action::Gain(2, 52)), Action::Gain(2, 200));
-    assert_eq!(at(-40, Action::Start(0)), Action::Start(0));
-    assert_eq!(at(980, Action::CutEnd(0)), Action::CutEnd(v.duration));
+    assert!(matches!(at(-40, Action::Start(0)), Action::Start(t) if t<0));
+    assert!(matches!(at(980, Action::CutEnd(0)), Action::CutEnd(t) if t>v.duration));
     assert_eq!(at(980, Action::Seek(0)), Action::Seek(v.duration));
+}
+
+#[test]
+fn selecting_uses_lanes_but_leaves_the_ruler_for_scrubbing() {
+    let mut v = fixture();
+    v.edit.cut = None;
+    v.selecting = true;
+    for (w, h) in [(900, 650), (1100, 854), (1920, 1080)] {
+        let initial = Layout::new(w, h, &v);
+        for level in 0..=super::super::Viewport::MAX {
+            v.viewport.zoom(level, 5_000_000, v.duration);
+            let l = Layout::new(w, h, &v);
+            assert_eq!(
+                (l.transport, l.tools, l.strip.y),
+                (initial.transport, initial.tools, initial.strip.y)
+            );
+            let x = map(l.x(5_000_000), l.w, w);
+            let at = |y| hit(w, h, x, map(y, l.h, h), &v);
+            assert!(matches!(at(l.strip.mid()), Some(Action::Range(_))));
+            assert!(matches!(at(l.wave(4).mid()), Some(Action::Range(_))));
+            assert!(matches!(at(l.ruler + 12), Some(Action::Seek(_))));
+            assert!(!controls(&v).contains(&Action::Remove));
+            if level > 0 {
+                let pan = l.bounds(Action::Pan(0), &v);
+                assert!(
+                    pan.w >= 10 && pan.x >= l.strip.x && pan.x + pan.w <= l.strip.x + l.strip.w
+                );
+                assert!(matches!(at(pan.mid()), Some(Action::Pan(_))));
+            }
+        }
+    }
 }
 
 #[test]
@@ -95,7 +133,13 @@ fn an_export_panel_blocks_timeline_input_and_hides_invalid_formats() {
     v.edit.format = Format::Mp4;
     assert_eq!(
         controls(&v),
-        [Action::Format(Format::Mp4), Action::Cancel, Action::Confirm]
+        [
+            Action::Format(Format::Mp4),
+            Action::Mode(Mode::Fast),
+            Action::Mode(Mode::Precise),
+            Action::Cancel,
+            Action::Confirm
+        ]
     );
     v.selected = 0;
     assert!(!controls(&v).contains(&Action::Confirm));

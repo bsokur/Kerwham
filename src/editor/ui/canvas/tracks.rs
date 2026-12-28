@@ -1,7 +1,7 @@
 //! Source colors and names are shared between the mixer and waveform rows.
-use super::{layout::LEFT, *};
+use super::*;
 
-const CUT: COLORREF = rgb(0xff787d);
+const CUT: COLORREF = rgb(0xff967f);
 const GAME: COLORREF = rgb(0x5accff);
 const MIC: COLORREF = rgb(0xffb86b);
 const VOICE: COLORREF = rgb(0xb59aff);
@@ -131,40 +131,95 @@ pub(super) fn mixer(p: &Paint, l: &Layout, v: &View) {
     );
 }
 
-fn ruler(p: &Paint, l: &Layout) {
-    p.label(area(18, l.ruler, 120, 28), "TRACKS", Small, MUTED, DT_LEFT);
+fn ruler(p: &Paint, l: &Layout, v: &View) {
     let s = l.strip;
+    p.label(area(18, s.y - 28, 120, 24), "TRACKS", Small, MUTED, DT_LEFT);
+    let slots = i64::from(s.w / 65);
     let step = [
         10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000, 2_000_000, 5_000_000,
         10_000_000, 15_000_000, 30_000_000, 60_000_000,
     ]
     .into_iter()
-    .find(|&step| l.duration <= step * 12)
+    .find(|&step| l.span <= step * slots)
     .unwrap_or(60_000_000);
-    for k in 0..=l.duration / step {
-        let t = k * step;
+    let minor = step / 4;
+    let mut next = s.x;
+    for k in l.start / minor..=(l.start + l.span) / minor {
+        let t = k * minor;
+        if !l.visible(t) {
+            continue;
+        }
         let x = l.x(t);
+        if k % 4 != 0 {
+            p.fill(area(x, s.y - 6, 1, 3), RULE);
+            continue;
+        }
+        p.fill(area(x, s.y - 9, 1, 6), DIM);
+        let width = if step < 1_000_000 { 56 } else { 33 };
+        let left = (x - width / 2).clamp(s.x, s.x + s.w - width);
+        // Keep numbers clear of the needle and of labels pushed in from
+        // either edge when the viewport starts between major ticks.
+        if left < next
+            || l.visible(v.cursor) && (left - 3..left + width + 3).contains(&l.x(v.cursor))
+        {
+            continue;
+        }
+        next = left + width + 4;
         let label = if step < 1_000_000 {
             stamp(t)
         } else {
             format!("{}:{:02}", t / 60_000_000, t / 1_000_000 % 60)
         };
-        let r = area((x - 28).clamp(LEFT - 4, l.w - 70), l.ruler, 56, 23);
         p.label(
-            r,
+            area(left, s.y - 28, width, 18),
             &label,
             Small,
             MUTED,
-            if k == 0 { DT_LEFT } else { DT_CENTER },
+            DT_CENTER,
         );
-        p.fill(area(x, s.y - 9, 1, 6), FIELD);
-        for j in 1..4 {
-            let tick = t + j * step / 4;
-            if tick < l.duration {
-                p.fill(area(l.x(tick), s.y - 6, 1, 3), RULE)
-            }
+    }
+}
+
+// Sample the same source clock as the ruler, even before every scrub image
+// has arrived. Stretching one fraction of the original strip would crop the
+// individual pictures and distort their aspect ratios at higher zoom.
+fn film(p: &Paint, l: &Layout, v: &View) {
+    let s = l.strip;
+    p.fill(s, STRIP);
+    if !v.video {
+        return;
+    }
+    let cache = v.cache.as_deref();
+    let strip = cache
+        .and_then(|c| c.strip())
+        .or_else(|| v.overview.as_ref().map(|o| o.strip.as_ref()));
+    let count = ((s.w * 9 + s.h * 8) / (s.h * 16)).clamp(1, 64);
+    for i in 0..count {
+        let left = s.x + s.w * i / count;
+        let right = s.x + s.w * (i + 1) / count;
+        let tile = area(left, s.y, right - left, s.h);
+        let t = l.us((left + right) / 2);
+        if let Some(frame) = cache.and_then(|c| c.at(t)) {
+            p.scrub(tile, frame)
+        } else if let Some(images) = strip {
+            p.tile_image(tile, (t * 12 / l.duration).clamp(0, 11) as i32, images);
         }
     }
+}
+
+// A bar covers all intersecting source bins. Do the rescaling before
+// rounding so an arbitrarily narrow or offset viewport retains transients.
+fn peaks(data: &[u8], start: i64, span: i64, duration: i64, bars: i64) -> impl Iterator<Item = u8> {
+    let bins = data.len() as i64;
+    let origin = start * bins * bars;
+    let width = span * bins;
+    let scale = duration * bars;
+    (0..bars).map(move |j| {
+        let left = origin + j * width;
+        let first = (left / scale) as usize;
+        let end = ((left + width + scale - 1) / scale) as usize;
+        data[first..end].iter().copied().max().unwrap_or(0)
+    })
 }
 
 fn waveforms(p: &Paint, l: &Layout, v: &View) {
@@ -182,7 +237,15 @@ fn waveforms(p: &Paint, l: &Layout, v: &View) {
             DT_LEFT,
         );
         p.icon(l.audio_mute(i), speaker(!v.edit.included(i)), MUTED);
-        p.rounded(r.inset(0, 2), rgb(0x161a21), 9);
+        let background = match tint {
+            GAME => rgb(0x1d2c39),
+            MIC => rgb(0x30261f),
+            VOICE => rgb(0x28243a),
+            APP => rgb(0x32212d),
+            MINT => rgb(0x1b322f),
+            _ => rgb(0x161a21),
+        };
+        p.rounded(r.inset(0, 2), background, 9);
         let Some(data) = v
             .overview
             .as_ref()
@@ -191,28 +254,135 @@ fn waveforms(p: &Paint, l: &Layout, v: &View) {
         else {
             continue;
         };
-        let bars = (r.w / 2) as usize;
-        for j in 0..bars {
-            // Retain a transient even when several envelope bins share a bar.
-            let first = j * data.len() / bars;
-            let end = ((j + 1) * data.len() / bars).max(first + 1);
-            let level = i32::from(data[first..end].iter().copied().max().unwrap_or(0));
-            // A square-root scale keeps quieter sources and fades visible.
-            let height = ((level as f32 / 255.).sqrt() * (r.h / 2 - 4) as f32).round() as i32;
-            p.fill(
-                area(r.x + 2 * j as i32, r.mid() - height, 1, 2 * height + 1),
-                tint,
-            );
+        let levels = peaks(data, l.start, l.span, l.duration, i64::from(r.w / 2));
+        // A square-root scale keeps quieter sources and fades visible.
+        p.waveform(
+            r,
+            tint,
+            levels.map(|level| {
+                ((f32::from(level) / 255.).sqrt() * (r.h / 2 - 4) as f32).round() as i32
+            }),
+        );
+    }
+}
+
+fn shading(p: &Paint, l: &Layout, v: &View, end: i32) {
+    let s = l.strip;
+    let left = l.x(v.edit.start);
+    let right = l.x(v.edit.end);
+    for r in [
+        area(s.x, s.y, left - s.x, end - s.y),
+        area(right, s.y, s.x + s.w - right, end - s.y),
+    ] {
+        p.shade(r, INK, 183);
+        p.hatch(r, rgb(0x22252d));
+    }
+    for y in [s.y, s.y + s.h - 2] {
+        p.fill(area(left, y, right - left, 2), MINT)
+    }
+    if let Some((a, b)) = v.selection.or(v.edit.cut) {
+        let r = area(l.x(a), s.y, l.x(b) - l.x(a), end - s.y);
+        if r.w <= 0 {
+            // A pointer-down or a subpixel interval has no area to tint.
+            if l.visible(a) || l.visible(b) {
+                p.fill(area(r.x, r.y, 2, r.h), CUT);
+            }
+            return;
+        }
+        if v.selection.is_some() {
+            p.shade(r, CUT, 66);
+        } else {
+            let dark = rgb(0x361b1c);
+            p.shade(r, dark, 196);
+            p.hatch(r, rgb(0x66332c));
+            if r.w >= 85 {
+                let badge = area(r.x + r.w / 2 - 36, s.mid() - 11, 72, 22);
+                p.rounded(badge, dark, 8);
+                p.label(badge, "Removed", Strong, CUT, DT_CENTER);
+            }
+        }
+        for t in [a, b] {
+            if l.visible(t) {
+                p.fill(area(l.x(t), s.y, 2, end - s.y), CUT);
+            }
         }
     }
 }
 
+fn markers(p: &Paint, l: &Layout, v: &View, end: i32) {
+    let s = l.strip;
+    let hot = v.preview.map(|(a, _)| a).or(v.hover);
+    if l.visible(v.cursor) {
+        let x = l.x(v.cursor);
+        let y = l.ruler + 24;
+        p.fill(area(x - 1, y, 2, end - y), TEXT);
+        p.triangle([(x - 6, y), (x + 6, y), (x, y + 7)], TEXT);
+    }
+    let grip = |a, t, color| {
+        if !l.visible(t) {
+            return;
+        }
+        let r = l.bounds(a, v);
+        let active = hot.is_some_and(|h| same(a, h));
+        if color == MINT {
+            p.fill(area(l.x(t), s.y - 5, 1, end - s.y + 5), color);
+            if v.selecting {
+                // Keep the trim guides visible while the lanes belong to
+                // range selection. Only the coral handles can be grabbed.
+                return;
+            }
+        }
+        if active {
+            p.rounded(r.inset(-2, -2), TEXT, 12);
+        }
+        p.rounded(r, color, 10);
+        let height = (r.h / 3).clamp(8, 21);
+        for offset in [-3, 2] {
+            p.fill(
+                area(r.x + r.w / 2 + offset, r.mid() - height / 2, 2, height),
+                INK,
+            );
+        }
+    };
+    grip(Action::Start(v.edit.start), v.edit.start, MINT);
+    grip(Action::End(v.edit.end), v.edit.end, MINT);
+    if let Some((a, b)) = v.selection
+        && a < b
+    {
+        grip(Action::CutStart(a), a, CUT);
+        grip(Action::CutEnd(b), b, CUT);
+    }
+    // Timestamp priority is active grip, playhead, then untouched trim edges.
+    // Never draw overlapping numbers, including at the ends of the ruler.
+    let mut occupied = [-100; 4];
+    let mut slot = 0;
+    let mut tag = |t, bg, fg| {
+        let x = (l.x(t) - 33).clamp(s.x, s.x + s.w - 66);
+        if l.visible(t) && occupied.iter().all(|&left| (x - left).abs() > 69) {
+            occupied[slot] = x;
+            slot += 1;
+            let badge = area(x, l.ruler + 3, 66, 22);
+            p.rounded(badge, bg, 9);
+            p.label(badge, &stamp(t), Strong, fg, DT_CENTER);
+        }
+    };
+    match (hot, v.selection) {
+        (Some(Action::Start(_)), _) => tag(v.edit.start, MINT, INK),
+        (Some(Action::End(_)), _) => tag(v.edit.end, MINT, INK),
+        (Some(Action::CutStart(_)), Some((a, _))) => tag(a, CUT, INK),
+        (Some(Action::CutEnd(_)), Some((_, b))) => tag(b, CUT, INK),
+        _ => {}
+    }
+    tag(v.cursor, TEXT, INK);
+    tag(v.edit.start, rgb(0x17372e), MINT);
+    tag(v.edit.end, rgb(0x17372e), MINT);
+}
+
 pub(super) fn timeline(p: &Paint, l: &Layout, v: &View) {
     let s = l.strip;
-    let end = l.h - FOOTER - 5;
-    let x = |t| l.x(t);
+    let end = s.y + s.h + l.row * v.tracks.len() as i32;
     p.fill(area(0, l.ruler, l.w, l.h - l.ruler - FOOTER), INK);
-    ruler(p, l);
+    ruler(p, l, v);
     p.icon(
         area(13, s.y, 26, s.h),
         if v.video { "\u{e8b2}" } else { "\u{e8d6}" },
@@ -225,52 +395,34 @@ pub(super) fn timeline(p: &Paint, l: &Layout, v: &View) {
         TEXT,
         DT_LEFT,
     );
-    p.fill(s, STRIP);
-    if v.video
-        && let Some(o) = &v.overview
-    {
-        p.image(s, 1152, 54, &o.strip)
-    }
+    film(p, l, v);
     waveforms(p, l, v);
-
-    let left = x(v.edit.start);
-    let right = x(v.edit.end);
-    p.shade(area(s.x, s.y, left - s.x, end - s.y), INK, 172);
-    p.shade(area(right, s.y, s.x + s.w - right, end - s.y), INK, 172);
-    let handle = |x, color| {
-        p.fill(area(x, s.y, 1, end - s.y), color);
-        p.rounded(area(x - 5, s.y, 11, s.h), color, 7);
-        p.fill(area(x - 1, s.mid() - 8, 2, 16), BASE);
-    };
-    for y in [s.y, s.y + s.h - 2] {
-        p.fill(area(left, y, right - left, 2), MINT)
-    }
-    handle(left, MINT);
-    handle(right, MINT);
-    if let Some((a, b)) = v.edit.cut {
-        let removed = area(x(a), s.y, x(b) - x(a), end - s.y);
-        p.shade(removed, rgb(0x3c141c), 190);
-        if removed.w > 83 {
-            p.label(
-                area(removed.x, s.y, removed.w, s.h),
-                "Removed",
-                Strong,
-                TEXT,
-                DT_CENTER,
+    shading(p, l, v, end);
+    markers(p, l, v, end);
+    if v.viewport.level > 0 {
+        let rail = l.overview();
+        let thumb = l.bounds(Action::Pan(0), v);
+        p.rounded(rail, RULE, 8);
+        p.rounded(thumb, rgb(0x56616f), 8);
+        for offset in [-4, 0, 4] {
+            p.fill(
+                area(thumb.x + thumb.w / 2 + offset, thumb.y + 3, 1, thumb.h - 6),
+                MUTED,
             );
         }
-        handle(x(a), CUT);
-        handle(x(b), CUT);
     }
-    let cursor = x(v.cursor);
-    p.fill(area(cursor - 1, l.ruler + 10, 2, end - l.ruler - 10), TEXT);
-    p.rounded(area(cursor - 7, l.ruler + 2, 14, 12), TEXT, 5);
-    p.triangle(
-        [
-            (cursor - 6, l.ruler + 13),
-            (cursor + 6, l.ruler + 13),
-            (cursor, l.ruler + 19),
-        ],
-        TEXT,
-    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peaks;
+
+    #[test]
+    fn zoomed_envelopes_follow_the_visible_source_interval() {
+        let data = [255, 0, 2, 63, 1, 4, 0, 250];
+        assert!(peaks(&data, 0, 80, 80, 4).eq([255, 63, 4, 250]));
+        assert!(peaks(&data, 20, 40, 80, 2).eq([63, 4]));
+        assert!(peaks(&data, 29, 3, 80, 3).eq([2, 63, 63]));
+        assert!(peaks(&data, 79, 1, 80, 4).eq([250; 4]));
+    }
 }
