@@ -164,6 +164,28 @@ fn resource_trace(samples: usize, window: usize) -> Result<(), Error> {
 #[test]
 #[ignore = "ten new synthetic WGC sessions with fresh process and window identities"]
 fn reset_trace() -> Result<(), Error> {
+    // GetProcessHandleCount covers the whole test executable. A previous
+    // tray run can leave native thread pools active across Rust test threads.
+    // Give all ten resets one fresh process, with no other tests in it.
+    const CHILD: &str = "KERWHAM_RESET_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+                "--exact",
+                "live::endurance::reset_trace",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let log = String::from_utf8_lossy(&result.stdout);
+        print!("{log}");
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+        // An exact test filter that matches nothing also returns success.
+        assert!(result.status.success() && log.contains("Post-reset handle medians"));
+        return Ok(());
+    }
     let _mta = crate::initialize()?;
     let options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
     let mut rows = [[0; 3]; 10];
