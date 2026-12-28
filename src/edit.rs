@@ -32,6 +32,9 @@ pub struct Frame {
 /// Audio in source stream order.
 #[derive(Clone, Debug)]
 pub struct Track {
+    /// Zero-based audio stream ordinal in the file. A playback-only mix
+    /// occupies ordinal zero when present and has no editing controls.
+    pub audio_index: usize,
     /// Name shown by the source switch and gain control.
     pub label: String,
     /// First presentation time, excluding codec priming.
@@ -299,6 +302,7 @@ mod tests {
             duration_us: 1_000_000,
             video,
             audio: vec![Track {
+                audio_index: 0,
                 label: "Game".into(),
                 start_us: 0,
                 aac_samples: vec![0, 1024, 2048],

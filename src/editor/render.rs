@@ -38,7 +38,7 @@ fn input_args(container: &str, path: &Path) -> Vec<OsString> {
         "-max_alloc",
         "67108864",
         "-max_streams",
-        "4",
+        inspect::MAX_STREAMS,
         "-protocol_whitelist",
         "file",
         "-codec_whitelist",
@@ -203,12 +203,23 @@ fn mixed_audio(
     Ok(())
 }
 
-fn audio(plan: &Plan, filters: &mut Vec<String>, options: &mut Vec<OsString>) -> Result<()> {
+fn audio(
+    media: &Media,
+    plan: &Plan,
+    filters: &mut Vec<String>,
+    options: &mut Vec<OsString>,
+) -> Result<()> {
+    if media.audio.len() != plan.gains.len() {
+        return Err(Error::Invalid(BAD_PLAN));
+    }
+    // Both the mixer and the direct AAC copy must address the original
+    // source, even when the file starts with a separate playback mix.
     let selected: Vec<_> = plan
         .gains
         .iter()
         .copied()
-        .enumerate()
+        .zip(&media.audio)
+        .map(|(gain, track)| (track.audio_index, gain))
         .filter(|(_, gain)| *gain != 0)
         .collect();
     if plan.copy_audio {
@@ -268,7 +279,7 @@ pub fn render(input: &Path, media: &Media, plan: &Plan, output: &Path, job: &Job
             Mode::Precise => precise_video(media, plan, &mut filters, &mut options)?,
         }
     }
-    audio(plan, &mut filters, &mut options)?;
+    audio(media, plan, &mut filters, &mut options)?;
     if !filters.is_empty() {
         command.extend(args(&["-filter_complex", &filters.join(";")]));
     }

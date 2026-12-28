@@ -234,6 +234,104 @@ fn check_mix(samples: &[f32]) {
 
 #[test]
 #[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn playback_mix_is_excluded_from_edits_and_packet_copies() -> Result<()> {
+    let job = Job::default();
+    let dir = std::env::temp_dir().join(format!("Kerwham playback mix {}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let fixture = Fixture(dir);
+    let source = fixture.input();
+    let mut command = args(&[
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=64x48:r=10:d=2[out0];\
+         sine=f=500:r=48000:d=2,asplit[g][out2];\
+         sine=f=1100:r=48000:d=2,asplit[m][out3];\
+         sine=f=1600:r=48000:d=2[out4];[g][m]amix=inputs=2[out1]",
+        "-map",
+        "0",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-g",
+        "10",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-disposition:a:0",
+        "default",
+        "-metadata:s:a:0",
+        "handler_name=Playback Mix",
+        "-metadata:s:a:1",
+        "handler_name=Game",
+        "-metadata:s:a:2",
+        "handler_name=Microphone",
+        "-metadata:s:a:3",
+        "handler_name=Discord",
+    ]);
+    command.push(source.clone().into());
+    job.run(Tool::Ffmpeg, &command, 0)?;
+    let media = inspect::inspect(&source, &job)?;
+    let tracks = media
+        .audio
+        .iter()
+        .map(|a| (a.label.as_str(), a.audio_index))
+        .collect::<Vec<_>>();
+    assert_eq!(tracks, [("Game", 1), ("Microphone", 2), ("Discord", 3)]);
+    let mut edit = Request {
+        format: Format::Mp4,
+        mode: Mode::Fast,
+        start_us: 0,
+        end_us: 1_000_000,
+        cut: None,
+        gains: vec![100, 0, 100],
+    };
+    let copy = fixture.export(&media, &edit, "without-mic.mp4", &job)?;
+    let samples = pcm(&job, &copy)?;
+    assert!(tone(&samples, 4800, 500) > 0.1);
+    assert!(tone(&samples, 4800, 1100) < 0.005);
+    assert!(tone(&samples, 4800, 1600) > 0.1);
+
+    edit.format = Format::M4a;
+    edit.gains = vec![100, 0, 0];
+    edit.start_us = 512_000;
+    edit.end_us = 1_024_000;
+    assert!(resolve(&media, &edit)?.copy_audio);
+    let game = fixture.export(&media, &edit, "game.m4a", &job)?;
+    assert_eq!(
+        decode(
+            &job,
+            &source,
+            &[
+                "-map",
+                "0:a:1",
+                "-ss",
+                "0.512",
+                "-t",
+                "0.512",
+                "-c:a",
+                "copy",
+                "-f",
+                "streamhash"
+            ]
+        )?,
+        decode(
+            &job,
+            &game,
+            &["-map", "0:a:0", "-c:a", "copy", "-f", "streamhash"]
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
 fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
     let job = Job::default();
     let fixture = Fixture::create(&job)?;

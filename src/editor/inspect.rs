@@ -21,6 +21,8 @@ const PICTURE: Error = Error::Invalid(
     "The H.264 stream needs one stable SPS/PPS pair and an independent first frame.",
 );
 const LIMIT: Error = Error::Invalid("This clip exceeds the editor's size or duration limits.");
+// One video, one playback mix and up to three editable sources.
+pub(super) const MAX_STREAMS: &str = "5";
 
 fn probe(path: &Path, job: &Job, packets: bool) -> Result<String> {
     let suffix = path
@@ -41,7 +43,7 @@ fn probe(path: &Path, job: &Job, packets: bool) -> Result<String> {
         "-protocol_whitelist",
         "file",
         "-max_streams",
-        "4",
+        MAX_STREAMS,
         "-codec_whitelist",
         "h264,aac,pcm_s16le,mp3,mp3float",
         "-f",
@@ -69,7 +71,7 @@ fn probe(path: &Path, job: &Job, packets: bool) -> Result<String> {
         // as commands or display unrecognized handler names.
         args.extend([
             "-show_entries",
-            "stream=index,codec_name,codec_type,channels,width,height,has_b_frames,sample_rate,time_base,start_time,start_pts,duration_ts,extradata_size,extradata:stream_tags=handler_name:format=start_time,duration",
+            "stream=index,codec_name,codec_type,channels,width,height,has_b_frames,sample_rate,time_base,start_time,start_pts,duration_ts,extradata_size,extradata:stream_tags=handler_name:stream_disposition=default:format=start_time,duration",
             "-show_data", "-of", "flat",
         ].map(OsString::from));
         1024 * 1024
@@ -133,6 +135,7 @@ fn config(mut dump: &str, size: usize) -> Result<Vec<u8>> {
 }
 
 enum Stream {
+    PlaybackMix,
     Video {
         avcc: Vec<u8>,
         ticks_per_sec: i64,
@@ -163,7 +166,9 @@ fn metadata(flat: &str) -> Result<Input> {
     let mut streams = Vec::new();
     let mut audio = Vec::new();
     let mut picture = false;
-    for n in 0..4 {
+    let mut mix = false;
+    let mut source_order = ["Game", "Microphone", "Discord"].into_iter();
+    for n in 0..5 {
         let field = |key: &str| {
             fields
                 .get(format!("streams.stream.{n}.{key}").as_str())
@@ -202,16 +207,40 @@ fn metadata(flat: &str) -> Result<Input> {
                     && matches!(field("sample_rate"), Some("44100" | "48000"))
                     && matches!(field("channels"), Some("1" | "2")) =>
             {
+                let name = field("tags.handler_name");
+                let aac = codec == "aac"
+                    && field("sample_rate") == Some("48000")
+                    && field("time_base") == Some("1/48000");
+                // Reserve the mix label only for the recorder's complete
+                // layout. Keep its packet slot, but never give it a gain.
+                if name == Some("Playback Mix") {
+                    if !picture
+                        || n != 1
+                        || !aac
+                        || field("channels") != Some("2")
+                        || field("disposition.default") != Some("1")
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    mix = true;
+                    streams.push(Stream::PlaybackMix);
+                    continue;
+                }
+                if mix
+                    && (!aac
+                        || field("channels") != Some("2")
+                        || field("disposition.default") != Some("0")
+                        || !source_order.any(|expected| name == Some(expected)))
+                {
+                    return Err(UNSUPPORTED);
+                }
                 let index = audio.len();
-                let label = match field("tags.handler_name") {
+                let label = match name {
                     Some(name @ ("Game" | "Microphone" | "Discord")) => name.to_owned(),
                     _ => format!("Audio {}", index + 1),
                 };
                 let start_us = time(field("start_time").ok_or(INVALID)?)? - origin_us;
-                let copy_span = if codec == "aac"
-                    && field("sample_rate") == Some("48000")
-                    && field("time_base") == Some("1/48000")
-                {
+                let copy_span = if aac {
                     let start = field("start_pts").and_then(|v| v.parse::<i64>().ok());
                     let duration = field("duration_ts").and_then(|v| v.parse::<i64>().ok());
                     start
@@ -222,6 +251,7 @@ fn metadata(flat: &str) -> Result<Input> {
                 };
                 streams.push(Stream::Audio { index, copy_span });
                 audio.push(Track {
+                    audio_index: index + usize::from(mix),
                     label,
                     start_us,
                     aac_samples: Vec::new(),
@@ -230,7 +260,7 @@ fn metadata(flat: &str) -> Result<Input> {
             _ => return Err(UNSUPPORTED),
         }
     }
-    if streams.is_empty() {
+    if streams.is_empty() || (mix && audio.len() < 2) {
         return Err(UNSUPPORTED);
     }
     Ok(Input {
@@ -354,7 +384,7 @@ pub(super) fn inspect(path: &Path, job: &Job) -> Result<Media> {
             } => {
                 audio_bounds(&p, span, origin_us, &mut media.audio[*index].aac_samples)?;
             }
-            Stream::Audio { .. } => {}
+            Stream::PlaybackMix | Stream::Audio { .. } => {}
             Stream::Video {
                 avcc,
                 ticks_per_sec,
@@ -440,6 +470,51 @@ mod tests {
         ] {
             assert!(packet(line).is_err());
         }
+    }
+
+    #[test]
+    fn playback_mix_requires_ordered_original_sources_and_one_default() -> Result<()> {
+        let mut flat = r#"format.start_time="0.000000"
+format.duration="1.000000"
+streams.stream.0.index=0
+streams.stream.0.codec_name="h264"
+streams.stream.0.codec_type="video"
+streams.stream.0.width=1280
+streams.stream.0.height=720
+streams.stream.0.has_b_frames=0
+streams.stream.0.time_base="1/10000000"
+streams.stream.0.extradata_size=18
+streams.stream.0.extradata="\n00000000: 0164 002a ffe1 0005 6764 002a 8001 0002\n00000010: 68c0                                    "
+"#.to_owned();
+        for (n, label) in [(1, "Playback Mix"), (2, "Game"), (3, "Microphone")] {
+            let prefix = format!("streams.stream.{n}");
+            flat.push_str(&format!(
+                "{prefix}.index={n}\n{prefix}.codec_name=aac\n{prefix}.codec_type=audio\n\
+                 {prefix}.sample_rate=48000\n{prefix}.channels=2\n{prefix}.time_base=1/48000\n\
+                 {prefix}.start_time=0.000000\n{prefix}.tags.handler_name=\"{label}\"\n\
+                 {prefix}.disposition.default={}\n",
+                u8::from(n == 1)
+            ));
+            if n == 2 {
+                assert!(metadata(&flat).is_err());
+            }
+        }
+        let tracks = metadata(&flat)?.media.audio;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!((tracks[0].audio_index, tracks[1].audio_index), (1, 2));
+        assert!(metadata(&flat.replace("Microphone", "Discord")).is_ok());
+        for changed in [
+            flat.replace("default=0", "default=1"),
+            flat.replace("default=1", "default=0"),
+            flat.replace("Game", "Microphone"),
+            flat.replace("Game", "Discord"),
+            flat.replace("Microphone", "Playback Mix"),
+            flat.replace("Microphone", "Unknown"),
+            flat.replace("channels=2", "channels=1"),
+        ] {
+            assert!(metadata(&changed).is_err());
+        }
+        Ok(())
     }
 
     #[test]

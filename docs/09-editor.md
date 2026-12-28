@@ -2,6 +2,8 @@
 
 Open a completed local clip read-only from the gallery. Keep one edit plan for preview and export. Offer keyboard-accessible playback, start and end handles, one optional middle removal, per-source switches and gain, progress and cancellation.
 
+For a Kerwham MP4 with a default **Playback Mix** followed by two or three labeled sources, show only the original sources. Preview, export and packet-aligned M4A copies address those original streams directly. All source switches start on, including a separately recorded Discord track. Mute any private sources before sharing a copy.
+
 ## Choose the cut
 
 - **Fast.** Copy complete video samples. Snap each retained start forward to an independent frame and each end inward to a sample boundary. Display effective ranges before export. If a join cannot be copied cleanly, offer Precise.

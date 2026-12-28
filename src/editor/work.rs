@@ -130,7 +130,7 @@ fn thumbnail(entry: &Entry, job: &Job) -> Result<Vec<u8>> {
         "-max_alloc",
         "67108864",
         "-max_streams",
-        "4",
+        inspect::MAX_STREAMS,
         "-codec_whitelist",
         "h264,aac",
         "-enable_drefs",

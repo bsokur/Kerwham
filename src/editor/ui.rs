@@ -241,7 +241,11 @@ impl App {
         )?;
         f.text(
             NOTICE,
-            "Leave both middle fields empty to keep one interval.",
+            if media.audio.len() > 1 {
+                "All original tracks are on. Click On to mute a source before exporting."
+            } else {
+                "Leave both middle fields empty to keep one interval."
+            },
         )?;
         f.visible(168, media.audio.is_empty())?;
         for i in 0..3u16 {
