@@ -24,7 +24,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** The Side mixer plays your clip inside the editor. Drag the trim handles, cut out a section and adjust individual tracks while listening. Preview starts from the original after inspection, without rendering a temporary copy. See the [M4 checks](evidence/M4.md) for playback, export and hardware results.
+**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** The Side mixer plays your clip inside the editor. Drag the trim handles, cut out a section and adjust individual tracks while listening. Preview starts from the original after inspection, without rendering a temporary copy. See the [Side mixer checks](evidence/M4.md#side-mixer) for playback, export and hardware results.
 
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
