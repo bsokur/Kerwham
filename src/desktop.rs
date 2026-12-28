@@ -5,6 +5,7 @@ mod diagnostics;
 mod folders;
 mod games;
 mod palette;
+mod system;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -85,6 +86,9 @@ const LEVEL_MIC: u16 = 199;
 const LEVEL_PRESET: u16 = 200;
 const LEVEL_ONE: u16 = 201;
 const LEVEL_TWO: u16 = 202;
+const AUDIO_MODE: u16 = 210;
+const SYSTEM_SCOPE: u16 = 219;
+const SYSTEM_MIX: u16 = 220;
 const ROWS: [u16; 16] = [
     171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186,
 ];
@@ -110,7 +114,9 @@ const PAGES: &[(u16, &[u16])] = &[
     (
         MIXER,
         &[
-            210,
+            AUDIO_MODE,
+            SYSTEM_SCOPE,
+            SYSTEM_MIX,
             211,
             212,
             213,
@@ -318,7 +324,7 @@ pub(super) fn launch(sign_in: bool) -> ExitCode {
 fn enabled_sources(settings: &Settings) -> impl Iterator<Item = Source> + Clone + use<> {
     Source::ALL
         .into_iter()
-        .zip(settings.audio.enabled(settings.enabled))
+        .zip(settings.recording_sources())
         .filter_map(|(source, on)| on.then_some(source))
 }
 
@@ -349,9 +355,10 @@ fn choose_sound(
         .iter()
         .map(|&s| apps::name(settings, s).to_owned())
         .collect::<Vec<_>>();
+    let selected = settings.sound_sources();
     let mut checks = sources
         .iter()
-        .map(|&s| settings.chosen[s as usize])
+        .map(|&s| selected[s as usize])
         .collect::<Vec<_>>();
     while !checks.is_empty() {
         let Some(row) = pick(&labels, &checks)? else {
@@ -368,6 +375,14 @@ fn choose_sound(
         *checked = !*checked;
     }
     Ok(None)
+}
+
+fn apply_sound(settings: &mut Settings, selection: [bool; 5]) {
+    if settings.system.is_some() {
+        settings.system_chosen = [selection[0], selection[1]];
+    } else {
+        settings.chosen = selection;
+    }
 }
 
 fn enabled_names(settings: &Settings) -> String {
@@ -402,6 +417,7 @@ struct App {
     file: PathBuf,
     draft: Settings,
     mic: Option<voice::Endpoint>,
+    output_name: Option<String>,
     status: Status,
     quitting: bool,
 }
@@ -437,6 +453,15 @@ impl App {
         default: PathBuf,
         devices: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
     ) -> Result<Self, Error> {
+        Self::open_with_outputs(file, default, devices, system::outputs)
+    }
+
+    fn open_with_outputs(
+        file: PathBuf,
+        default: PathBuf,
+        devices: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
+        outputs: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
+    ) -> Result<Self, Error> {
         let (draft, notice) = match Settings::load(&file, default.clone()) {
             Ok(s) => (
                 s,
@@ -469,6 +494,7 @@ impl App {
             draft,
             worker: None,
             mic: None,
+            output_name: None,
             status: Status::default(),
             quitting: false,
         };
@@ -488,8 +514,10 @@ impl App {
         app.form.text(GRACE, &app.draft.grace.to_string())?;
         app.form.text(LIMIT, &app.draft.limit_gib.to_string())?;
         app.load_levels()?;
-        app.form.page(RECORDING)?;
-        let restored = app.resolve_microphone(devices);
+        app.form.page(RECORDING, app.draft.system.is_some())?;
+        let restored = app
+            .resolve_output(outputs)
+            .and(app.resolve_microphone(devices));
         app.form.text(NOTICE, &notice)?;
         app.preferences()?;
         app.sync()?;
@@ -564,15 +592,7 @@ impl App {
             (AUDIO, sound),
             (VKEY, format!("Clip key    F{}", s.video_key)),
             (AKEY, format!("Sound key    F{}", s.audio_key)),
-            (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
             (NOTE, self.voice_hint()),
-            (
-                MIX_DISCORD,
-                format!(
-                    "Include Discord in default mix   {}",
-                    on(s.audio.discord.mix)
-                ),
-            ),
             (TRACK, format!("F{} audio sources   {track}", s.audio_key)),
             (PATH_TEXT, format!("Clips folder\t{}", s.folder.display())),
             (
@@ -899,6 +919,16 @@ impl App {
         Ok(())
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
+        if self.draft.system.is_some() {
+            match id {
+                DISCORD => return self.command(MIXER),
+                APP_GAME | MIX_DISCORD if self.worker.is_none() => return self.choose_output(id),
+                APP_GAME | GAME | MIX_DISCORD | APP_DISCORD..=APP_TWO | MIX_PRESET..=MIX_TWO => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let id = match id {
             APP_GAME => GAME,
             APP_MIC => MIC,
@@ -968,7 +998,7 @@ impl App {
             EXPORT => self.export_diagnostics(),
             RESCAN => self.scan(),
             page if PAGES.iter().any(|&(id, _)| page == id) => {
-                self.form.page(page)?;
+                self.form.page(page, self.draft.system.is_some())?;
                 self.page = page;
                 self.diagnostics()?;
                 if page == STORAGE {
@@ -998,6 +1028,7 @@ impl App {
     }
     fn change(&mut self, id: u16) -> Result<(), Error> {
         match id {
+            AUDIO_MODE => return self.choose_audio_mode(),
             APP_ONE | APP_TWO | MIX_GAME | MIX_MIC | MIX_ONE | MIX_TWO => {
                 return self.app_change(id);
             }
@@ -1102,7 +1133,7 @@ impl App {
                 else {
                     return Ok(());
                 };
-                self.draft.chosen = selection;
+                apply_sound(&mut self.draft, selection);
             }
             BROWSE => {
                 if let Some(path) = folders::browse(self.form.hwnd, &self.draft.folder)? {
@@ -1174,6 +1205,9 @@ impl App {
     fn run(mut self, sign_in: bool) -> Result<(), Error> {
         if !sign_in || !self.tray.available() {
             self.form.show();
+        } else if self.draft.system.is_some() && self.output_name.is_none() {
+            self.tray
+                .notice("Saved audio output unavailable. Review Audio mixer.");
         } else if self.draft.enabled[1] && self.mic.is_none() {
             self.tray
                 .notice("Saved microphone unavailable. Open settings to review.");

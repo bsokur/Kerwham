@@ -33,6 +33,15 @@ pub(super) fn adjacent_page(page: u16, reverse: bool) -> u16 {
 fn number_field(id: u16) -> bool {
     matches!(id, HISTORY | GRACE | LIMIT | LEVEL_GAME..=LEVEL_TWO)
 }
+pub(super) fn visible_in_mode(id: u16, system: bool) -> bool {
+    match id {
+        SYSTEM_SCOPE | SYSTEM_MIX => system,
+        APP_DISCORD..=APP_TWO | MIX_PRESET..=MIX_TWO | LEVEL_PRESET..=LEVEL_TWO | 216..=218 => {
+            !system
+        }
+        _ => true,
+    }
+}
 pub(super) const CLASS: PCWSTR = w!("Kerwham.Settings.1");
 pub(super) const COMMAND: u32 = WM_APP + 1;
 pub(super) const REOPEN: u32 = WM_APP + 2;
@@ -290,7 +299,7 @@ impl Form {
                 WINDOW_STYLE(
                     SS_NOPREFIX.0
                         | match id {
-                            NOTICE | NOTE => 0,
+                            NOTICE | NOTE | SYSTEM_SCOPE | SYSTEM_MIX => 0,
                             SOURCE => SS_RIGHT.0 | SS_ENDELLIPSIS.0,
                             _ => SS_ENDELLIPSIS.0,
                         },
@@ -332,12 +341,12 @@ impl Form {
         }
         Ok(())
     }
-    pub(super) fn page(&self, page: u16) -> Result<(), Error> {
+    pub(super) fn page(&self, page: u16, system: bool) -> Result<(), Error> {
         // SAFETY: the form stores only its page ID. Each button owns two
         // scalar bits for selection and hover. No pointers cross messages.
         unsafe {
             let old = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as u16;
-            if page == old {
+            if page == old && page != MIXER {
                 return Ok(());
             }
             let focus = Some(GetFocus())
@@ -357,8 +366,16 @@ impl Form {
             // applies both visibility changes together at EndDeferWindowPos.
             let mut changes = Vec::with_capacity(48);
             for (id, show) in [(old, SWP_HIDEWINDOW), (page, SWP_SHOWWINDOW)] {
+                if page == old && show == SWP_HIDEWINDOW {
+                    continue;
+                }
                 for &(_, ids) in PAGES.iter().filter(|(owner, _)| *owner == id) {
                     for &child in ids {
+                        let show = if visible_in_mode(child, system) {
+                            show
+                        } else {
+                            SWP_HIDEWINDOW
+                        };
                         changes.push((self.control(child)?, show));
                     }
                 }

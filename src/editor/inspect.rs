@@ -533,6 +533,16 @@ streams.stream.0.extradata="\n00000000: 0164 002a ffe1 0005 6764 002a 8001 0002\
         let tracks = metadata(&flat)?.media.audio;
         assert_eq!(tracks.len(), 2);
         assert_eq!((tracks[0].audio_index, tracks[1].audio_index), (1, 2));
+        let system = metadata(&flat.replace("Game", "System audio"))?.media.audio;
+        assert_eq!(system.len(), 2);
+        assert_eq!(
+            (system[0].label.as_str(), system[0].audio_index),
+            ("System audio", 1)
+        );
+        assert_eq!(
+            (system[1].label.as_str(), system[1].audio_index),
+            ("Microphone", 2)
+        );
         assert!(metadata(&flat.replace("Microphone", "Discord")).is_ok());
         let apps = flat
             .replace("Game", "App 1 - Notes & Calls.exe")
@@ -575,6 +585,10 @@ format.duration="6.000000""#;
         assert_eq!(info.media.audio[0].start_us, 125_000);
         assert_eq!(info.media.audio[0].label, "Audio 1");
         let sound = flat.replace(r"Game\nstreams.stream.1.index=1", "Sound Mix");
+        let output = metadata(&sound.replace("Sound Mix", "System audio"))?
+            .media
+            .audio;
+        assert_eq!(output[0].label, "System audio");
         let track = metadata(&sound)?.media.audio;
         assert_eq!(
             (track[0].label.as_str(), track[0].audio_index),

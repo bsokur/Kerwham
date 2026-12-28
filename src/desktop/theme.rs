@@ -136,6 +136,12 @@ pub(super) fn paint(hwnd: HWND) -> LRESULT {
                 let page = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u16;
                 let focus = Some(GetFocus()).filter(|f| !f.is_invalid());
                 for &id in window::fields(page) {
+                    if matches!(id, LEVEL_PRESET..=LEVEL_TWO)
+                        && !GetDlgItem(Some(hwnd), i32::from(id))
+                            .is_ok_and(|c| IsWindowVisible(c).as_bool())
+                    {
+                        continue;
+                    }
                     let r = rect(window::number_box(id), d);
                     if RectVisible(dc, &r).as_bool() {
                         let focused = focus.is_some_and(|f| GetDlgCtrlID(f) == i32::from(id));
@@ -172,7 +178,9 @@ pub(super) fn colors(dc: HDC, child: HWND, edit: bool) -> LRESULT {
             | 148
             | 150..=152
             | 161..=164
-            | 212..=218 => MUTED,
+            | 212..=218
+            | SYSTEM_SCOPE
+            | SYSTEM_MIX => MUTED,
             _ => TEXT,
         };
         SetBkColor(dc, bg);
@@ -415,7 +423,8 @@ impl Ink {
             id,
             GAME | DISCORD | MIX_DISCORD | APP_GAME | APP_DISCORD | MIX_GAME
                 ..=MIX_TWO | SIGN_IN | CHIME | ADAPTIVE
-        ) && (equals(value, "On") || equals(value, "Off"))
+        ) && !equals(name, "Output")
+            && (equals(value, "On") || equals(value, "Off"))
         {
             let on = equals(value, "On");
             self.toggle(name, value, on);
@@ -438,6 +447,7 @@ impl Ink {
         let dropdown = matches!(
             id,
             VKEY | AKEY
+                | AUDIO_MODE
                 | TRACK
                 | HEIGHT_CHOICE
                 | FPS
@@ -448,7 +458,7 @@ impl Ink {
                 | AUTO
                 | MIC
                 | APP_MIC
-        );
+        ) || equals(name, "Output");
         if dropdown {
             self.glyph(
                 self.span(r.right - self.px(30), 20, 22),

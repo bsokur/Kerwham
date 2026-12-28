@@ -160,7 +160,7 @@ fn f9_selected_tones() -> Result<(), Error> {
         replay.start(format, Policy::new(15, 0)?)?;
         let mut mixer = Mixer::for_saves(playback, Some(sound))?.ok_or(Error::NoAudio)?;
         let origin = qpc()?;
-        feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2])?;
+        feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2], Source::ALL)?;
         replay.request(Save::SoundMix, Time(origin + PERIOD), Duration::ZERO)?;
         let mut job = replay.seal(Duration::ZERO)?;
         let dir = env::temp_dir().join(format!("kerwham-f9-tones-{}", std::process::id()));
@@ -174,6 +174,66 @@ fn f9_selected_tones() -> Result<(), Error> {
         replay.shutdown();
         assert_eq!(replay.usage().records(), 0);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "generated output and microphone PCM, hardware H.264 and FFmpeg, no endpoint access"]
+fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let video = pattern()?;
+    let mut replay = Replay::new(Limits::default());
+    let format = Format::new(
+        KEY,
+        [1920, 1080],
+        &video.avcc,
+        [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
+    )?
+    .with_system_audio()?
+    .with_mix()?
+    .with_sound_mix()?;
+    replay.start(format, Policy::new(15, 0)?)?;
+    let mut mixer = Mixer::for_saves(
+        Some([Some(50), Some(150), None, None, None]),
+        Some([Some(100), Some(100), None, None, None]),
+    )?
+    .ok_or(Error::NoAudio)?;
+    let origin = qpc()?;
+    push_video(&mut replay, &video, origin)?;
+    feed_tones(
+        &mut replay,
+        &mut mixer,
+        origin,
+        [12_000.; 2],
+        [Source::Game, Source::Microphone],
+    )?;
+    let dir = env::temp_dir().join(format!("kerwham-output-tones-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for (kind, expected) in [
+        (Save::Video, [3000., 9000., 0., 0., 0.]),
+        (Save::Audio(Source::Game), [12_000., 0., 0., 0., 0.]),
+        (Save::Audio(Source::Microphone), [0., 12_000., 0., 0., 0.]),
+        (Save::SoundMix, [6000., 6000., 0., 0., 0.]),
+    ] {
+        replay.request(kind, Time(origin + PERIOD), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
+        job.finish();
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Drained)
+        );
+        println!("{kind:?}");
+        let count = if kind == Save::Video { 3 } else { 1 };
+        let tracks = (0..count)
+            .map(|i| measure(&clip, i, false))
+            .collect::<Result<Vec<_>, _>>();
+        fs::remove_file(clip)?;
+        check(&tracks?, [12_000.; 2], [expected; 2]);
+    }
+    fs::remove_dir(dir)?;
+    replay.shutdown();
+    assert_eq!(replay.usage().records(), 0);
     Ok(())
 }
 
@@ -226,13 +286,8 @@ fn record(
     replay.start(format, Policy::new(15, 0)?)?;
     let mut mixer = Mixer::new(gains)?;
     let origin = qpc()?;
-    for (index, bytes) in video.frames.iter().enumerate() {
-        let start = index as i64 * SECOND / 60;
-        let at = Time(origin + start);
-        let duration = (index as i64 + 1) * SECOND / 60 - start;
-        replay.push(Sample::new(KEY, Track::Video, at, at, duration, bytes))?;
-    }
-    feed_tones(&mut replay, &mut mixer, origin, microphone)?;
+    push_video(&mut replay, video, origin)?;
+    feed_tones(&mut replay, &mut mixer, origin, microphone, Source::ALL)?;
     let now = Duration::ZERO;
     replay.request(Save::Video, Time(origin + PERIOD), now)?;
     let mut job = replay.seal(now)?;
@@ -255,13 +310,24 @@ fn record(
     Ok(())
 }
 
+fn push_video(replay: &mut Replay, video: &Pattern, origin: i64) -> Result<(), Error> {
+    for (index, bytes) in video.frames.iter().enumerate() {
+        let start = index as i64 * SECOND / 60;
+        let at = Time(origin + start);
+        let duration = (index as i64 + 1) * SECOND / 60 - start;
+        replay.push(Sample::new(KEY, Track::Video, at, at, duration, bytes))?;
+    }
+    Ok(())
+}
+
 fn feed_tones(
     replay: &mut Replay,
     mixer: &mut Mixer,
     origin: i64,
     microphone: [f64; 2],
+    sources: impl IntoIterator<Item = Source>,
 ) -> Result<(), Error> {
-    let mut devices = Source::ALL
+    let mut devices = sources
         .into_iter()
         .map(Device::new)
         .collect::<Result<Vec<_>, _>>()?;

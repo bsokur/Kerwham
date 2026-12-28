@@ -17,7 +17,7 @@ impl Playback {
         volume: 100,
     };
 
-    fn parse(line: &str, prefix: &str) -> Result<Self, Error> {
+    pub(super) fn parse(line: &str, prefix: &str) -> Result<Self, Error> {
         let (mix, volume) = line
             .strip_prefix(prefix)
             .and_then(|v| v.split_once('|'))
@@ -91,6 +91,7 @@ impl AppTrack {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AudioSettings {
     pub(crate) game: Playback,
+    pub(crate) system: Playback,
     pub(crate) microphone: Playback,
     pub(crate) discord: Playback,
     pub(crate) slots: [Option<AppTrack>; 2],
@@ -100,6 +101,7 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             game: Playback::INCLUDED,
+            system: Playback::INCLUDED,
             microphone: Playback::INCLUDED,
             discord: Playback {
                 mix: false,
@@ -122,7 +124,7 @@ impl AudioSettings {
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
-        if [self.game, self.microphone, self.discord]
+        if [self.game, self.system, self.microphone, self.discord]
             .iter()
             .any(|p| p.volume > MAX_VOLUME)
             || self

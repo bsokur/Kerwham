@@ -84,18 +84,25 @@ fn grants(
     }
     next.discord = settings.enabled[2]
         && (settings.remembered.discord
-            || confirm(
-                "Remember Discord recording?",
-                &disclosure(
-                    settings,
-                    "Desktop Discord calls, voices and alerts may be recorded. The playback mix preference is separate.",
-                ),
-            ));
+            || (settings.system.is_none()
+                && confirm(
+                    "Remember Discord recording?",
+                    &disclosure(
+                        settings,
+                        "Desktop Discord calls, voices and alerts may be recorded. The playback mix preference is separate.",
+                    ),
+                )));
     Ok(next)
 }
 
 impl App {
     pub(super) fn voice_hint(&self) -> String {
+        if self.draft.system.is_some() {
+            return format!(
+                "All apps, including calls and alerts.\r\n{}",
+                self.voice_scope()
+            );
+        }
         format!(
             "Game audio can include in-game voices.\r\n{}",
             self.voice_scope()
@@ -104,6 +111,14 @@ impl App {
 
     pub(super) fn voice_scope(&self) -> &'static str {
         let saved = &self.draft.remembered;
+        if self.draft.system.is_some() {
+            return match (self.saved.system.is_some(), saved.mic_id.is_some()) {
+                (true, true) => "Remembered · System audio and microphone",
+                (true, false) => "Remembered · System audio",
+                (false, true) => "System audio this launch · Mic remembered",
+                (false, false) => "System audio for this launch only",
+            };
+        }
         match (saved.mic_id.is_some(), saved.discord) {
             (true, true) => "Remembered · Microphone and Discord",
             (true, false) => "Remembered · Microphone only",
@@ -124,6 +139,10 @@ impl App {
     }
 
     pub(super) fn check_voice_ready(&mut self) -> Result<(), Error> {
+        if self.draft.system.is_some() && self.output_name.is_none() {
+            self.resolve_output(super::system::outputs)?;
+            self.preferences()?;
+        }
         if self.draft.enabled[1] && self.mic.is_none() {
             self.resolve_microphone(microphones)?;
             self.preferences()?;
@@ -141,7 +160,8 @@ impl App {
         next.remembered = grants(&self.draft, self.mic.as_ref(), |title, body| {
             confirm(self, title, body)
         })?;
-        self.remember_apps(&mut next, confirm);
+        self.remember_apps(&mut next, &mut confirm);
+        self.remember_output(&mut next, confirm)?;
         // Update both views only after successful atomic publication.
         next.save(&self.file)?;
         self.draft.remembered.clone_from(&next.remembered);
@@ -160,6 +180,11 @@ impl App {
         }
         self.mixer_controls()?;
         self.form.text(NOTE, &self.voice_hint())?;
+        if self.draft.system.is_some() {
+            return self
+                .form
+                .text(NOTICE, &format!("Settings saved. {}", self.voice_scope()));
+        }
         if self.page == super::MIXER {
             return self.form.text(
                 NOTICE,

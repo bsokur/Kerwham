@@ -37,6 +37,13 @@ impl App {
     }
 
     fn approval_audio(&self) -> String {
+        if self.draft.system.is_some() {
+            return format!(
+                "This launch · {}. {}. All sound on the selected output includes calls and notifications.",
+                enabled_names(&self.draft),
+                self.voice_scope()
+            );
+        }
         let remembered = self
             .saved
             .audio
@@ -290,7 +297,7 @@ impl App {
                 self,
                 title,
                 &format!(
-                    "{scope}\n\nThis applies while Kerwham runs, including after Windows sign-in. Exclusions override automatic starts. Game audio may include voices. Your enabled microphone and application inputs can be recorded too.\n\n{}\n\nChoose Manual to disable automatic starts.",
+                    "{scope}\n\nThis applies while Kerwham runs, including after Windows sign-in. Exclusions override automatic starts. Enabled audio can include voices, calls and notifications.\n\n{}\n\nChoose Manual to disable automatic starts.",
                     self.approval_audio()
                 ),
             ) {

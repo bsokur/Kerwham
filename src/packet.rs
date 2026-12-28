@@ -8,7 +8,7 @@ use std::sync::{
 /// Stable AAC stream order. Each source has its own audio configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
-    /// Authorized game process.
+    /// Primary audio slot. Game process or explicitly selected system output.
     Game,
     /// Selected input endpoint.
     Microphone,
@@ -21,6 +21,9 @@ pub enum Source {
 }
 
 impl Source {
+    /// File label for a selected render endpoint in place of the game process.
+    pub const SYSTEM_LABEL: &'static str = "System audio";
+
     /// Fixed sources understood by older recordings and the console probes.
     pub const BASE: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
     /// Stable slots for explicitly selected application trees.
@@ -38,7 +41,7 @@ impl Source {
     /// display text only and must never be used to authorize capture.
     pub fn from_label(label: &str) -> Option<Self> {
         let (slot, name) = match label {
-            "Game" => return Some(Self::Game),
+            "Game" | Self::SYSTEM_LABEL => return Some(Self::Game),
             "Microphone" => return Some(Self::Microphone),
             "Discord" => return Some(Self::Discord),
             _ => label.split_once(" - ")?,
@@ -116,6 +119,7 @@ pub struct Format {
     avcc: Box<[u8]>,
     audio: [Option<[u8; 2]>; 3],
     applications: [Option<String>; 2],
+    system_audio: bool,
     mix: bool,
     sound_mix: bool,
 }
@@ -142,6 +146,7 @@ impl Format {
             avcc: Box::default(),
             audio,
             applications: [None, None],
+            system_audio: false,
             mix: false,
             sound_mix: false,
         })
@@ -166,6 +171,22 @@ impl Format {
         Ok(format)
     }
 
+    /// Assign the primary slot to one system output. Device IDs never
+    /// travel with a clip. The microphone retains its independent slot.
+    ///
+    /// # Errors
+    /// Reject missing primary audio and simultaneous process inputs.
+    pub fn with_system_audio(mut self) -> Result<Self, Error> {
+        if self.audio(Source::Game).is_none()
+            || self.audio(Source::Discord).is_some()
+            || self.applications.iter().any(Option::is_some)
+        {
+            return Err(Error::Format);
+        }
+        self.system_audio = true;
+        Ok(self)
+    }
+
     /// Enable a separate 48 kHz stereo AAC-LC stream in a stable app slot.
     /// Only the executable basename travels with a sealed job.
     ///
@@ -177,7 +198,10 @@ impl Format {
             .position(|&s| s == source)
             .ok_or(Error::Format)?;
         let label = format!("App {} - {name}", slot + 1);
-        if self.applications[slot].is_some() || Source::from_label(&label) != Some(source) {
+        if self.system_audio
+            || self.applications[slot].is_some()
+            || Source::from_label(&label) != Some(source)
+        {
             return Err(Error::Format);
         }
         self.applications[slot] = Some(label);
@@ -187,6 +211,7 @@ impl Format {
     /// MP4 handler name, or an empty string for an unassigned app slot.
     pub fn label(&self, source: Source) -> &str {
         match source {
+            Source::Game if self.system_audio => Source::SYSTEM_LABEL,
             Source::Game => "Game",
             Source::Microphone => "Microphone",
             Source::Discord => "Discord",
@@ -239,6 +264,7 @@ impl Format {
     pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
         let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
         format.applications.clone_from(&self.applications);
+        format.system_audio = self.system_audio;
         format.mix = self.mix;
         format.sound_mix = self.sound_mix;
         Ok(format)
@@ -539,6 +565,35 @@ impl Packet {
 mod tests {
     use super::*;
     use crate::fixture::*;
+
+    #[test]
+    fn system_audio_is_exclusive_and_keeps_its_label_after_video_start() -> Result<(), Error> {
+        let system = Format::awaiting_video(
+            Key::new(1, 1),
+            [1920, 1080],
+            [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
+        )?
+        .with_system_audio()?
+        .with_mix()?
+        .with_sound_mix()?
+        .configured(AVC)?;
+        assert_eq!(system.label(Source::Game), "System audio");
+        assert_eq!(system.label(Source::Microphone), "Microphone");
+        assert_eq!(Source::from_label("System audio"), Some(Source::Game));
+        assert!(system.has_mix() && system.has_sound_mix());
+        assert!(system.with_application(Source::App1, "Chat.exe").is_err());
+        assert!(
+            format(1, 1)?
+                .with_application(Source::App2, "Chat.exe")?
+                .with_system_audio()
+                .is_err()
+        );
+        for mask in [0, 2, 5, 7] {
+            assert!(format(1, mask)?.with_system_audio().is_err());
+        }
+        assert_eq!(format(1, 1)?.label(Source::Game), "Game");
+        Ok(())
+    }
 
     #[test]
     fn one_charge_survives_until_the_final_reader() -> Result<(), Error> {

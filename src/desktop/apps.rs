@@ -7,6 +7,9 @@ use crate::{
 };
 
 pub(super) fn name(settings: &Settings, source: Source) -> &str {
+    if settings.system.is_some() && source == Source::Game {
+        return Source::SYSTEM_LABEL;
+    }
     Source::APPS
         .iter()
         .position(|&s| source == s)
@@ -15,12 +18,22 @@ pub(super) fn name(settings: &Settings, source: Source) -> &str {
 }
 
 impl App {
+    pub(super) fn load_primary_level(&self) -> Result<(), Error> {
+        let audio = &self.draft.audio;
+        let volume = if self.draft.system.is_some() {
+            audio.system.volume
+        } else {
+            audio.game.volume
+        };
+        self.form.text(LEVEL_GAME, &volume.to_string())
+    }
+
     // Populate the native fields once. Refreshing buttons or switching tabs
     // must leave in-progress edits alone, even an empty field.
     pub(super) fn load_levels(&self) -> Result<(), Error> {
+        self.load_primary_level()?;
         let audio = &self.draft.audio;
         for (id, volume) in [
-            (LEVEL_GAME, audio.game.volume),
             (LEVEL_MIC, audio.microphone.volume),
             (LEVEL_PRESET, audio.discord.volume),
         ] {
@@ -46,8 +59,12 @@ impl App {
                 ))
         };
         let audio = &mut self.draft.audio;
-        audio.game.volume = level(LEVEL_GAME)?;
         audio.microphone.volume = level(LEVEL_MIC)?;
+        if self.draft.system.is_some() {
+            audio.system.volume = level(LEVEL_GAME)?;
+            return Ok(());
+        }
+        audio.game.volume = level(LEVEL_GAME)?;
         audio.discord.volume = level(LEVEL_PRESET)?;
         for (i, slot) in audio.slots.iter_mut().enumerate() {
             if let Some(app) = slot {
@@ -59,13 +76,18 @@ impl App {
 
     pub(super) fn record_controls(&self, live: bool) -> Result<(), Error> {
         let idle = self.worker.is_none();
-        for id in [APP_GAME, APP_MIC, APP_DISCORD] {
-            self.form.enable(id, idle || live)?;
-        }
+        let system = self.draft.system.is_some();
+        self.form.enable(AUDIO_MODE, idle)?;
+        self.form.enable(APP_MIC, idle || live)?;
+        self.form.enable(APP_GAME, idle || (live && !system))?;
+        self.form.enable(APP_DISCORD, !system && (idle || live))?;
+        self.form.enable(GAME, !system && (idle || live))?;
+        self.form.enable(DISCORD, system || idle || live)?;
+        self.form.enable(MIX_DISCORD, idle)?;
         for (i, slot) in self.draft.audio.slots.iter().enumerate() {
             self.form.enable(
                 APP_ONE + i as u16,
-                idle || (live && slot.as_ref().is_some_and(AppTrack::enabled)),
+                !system && (idle || (live && slot.as_ref().is_some_and(AppTrack::enabled))),
             )?;
         }
         Ok(())
@@ -74,6 +96,7 @@ impl App {
     pub(super) fn mixer_controls(&self) -> Result<(), Error> {
         let idle = self.worker.is_none();
         let s = &self.draft;
+        let system = s.system.is_some();
         self.form
             .enable(TRACK, idle && enabled_sources(s).next().is_some())?;
         self.record_controls(self.status.fps != 0 && !self.status.frozen)?;
@@ -93,9 +116,41 @@ impl App {
         } else {
             String::from("Microphone   Off")
         };
-        for id in [GAME, APP_GAME] {
+        if system {
+            let output = format!(
+                "Output   {}",
+                self.output_name.as_deref().unwrap_or("Unavailable")
+            );
             self.form
-                .text(id, &format!("Game audio   {}", on(s.enabled[0])))?;
+                .text(AUDIO_MODE, "Audio mode   All system audio")?;
+            self.form
+                .text(212, "Everything playing through one output.")?;
+            self.form.text(SYSTEM_MIX, &format!(
+                "These levels apply to F{} playback. You can still edit the original tracks separately.\r\n\r\nChoose F{} audio sources on Recording.",
+                s.video_key, s.audio_key
+            ))?;
+            self.form.text(GAME, "System audio")?;
+            self.form.text(DISCORD, "Audio mixer…")?;
+            for id in [APP_GAME, MIX_DISCORD] {
+                self.form.text(id, &output)?;
+            }
+        } else {
+            self.form.text(AUDIO_MODE, "Audio mode   Individual apps")?;
+            self.form
+                .text(212, "Each source keeps its own unmodified track.")?;
+            for id in [GAME, APP_GAME] {
+                self.form
+                    .text(id, &format!("Game audio   {}", on(s.enabled[0])))?;
+            }
+            self.form
+                .text(DISCORD, &format!("Discord   {}", on(s.enabled[2])))?;
+            self.form.text(
+                MIX_DISCORD,
+                &format!(
+                    "Include Discord in default mix   {}",
+                    on(s.audio.discord.mix)
+                ),
+            )?;
         }
         for id in [MIC, APP_MIC] {
             self.form.text(id, &mic)?;
@@ -105,14 +160,23 @@ impl App {
             &format!("Discord preset   {}", on(s.enabled[2])),
         )?;
         for (mix, level, included) in [
-            (MIX_GAME, LEVEL_GAME, s.audio.game.mix),
+            (
+                MIX_GAME,
+                LEVEL_GAME,
+                if system {
+                    s.audio.system.mix
+                } else {
+                    s.audio.game.mix
+                },
+            ),
             (MIX_MIC, LEVEL_MIC, s.audio.microphone.mix),
             (MIX_PRESET, LEVEL_PRESET, s.audio.discord.mix),
         ] {
             self.form
                 .text(mix, &format!("In mix    {}", on(included)))?;
-            self.form.enable(mix, idle)?;
-            self.form.enable(level, idle)?;
+            let editable = idle && (!system || mix != MIX_PRESET);
+            self.form.enable(mix, editable)?;
+            self.form.enable(level, editable)?;
         }
         for (i, app) in s.audio.slots.iter().enumerate() {
             let n = i as u16;
@@ -136,7 +200,7 @@ impl App {
                 ),
             )?;
             for id in [MIX_ONE + n, LEVEL_ONE + n] {
-                self.form.enable(id, idle && app.is_some())?;
+                self.form.enable(id, !system && idle && app.is_some())?;
             }
         }
         Ok(())
@@ -161,7 +225,8 @@ impl App {
                     app.target.path()
                 ),
             );
-            if confirm(self, "Remember application audio?", &prompt) {
+            if self.draft.system.is_none() && confirm(self, "Remember application audio?", &prompt)
+            {
                 app.permission = Permission::Remembered;
             } else {
                 // A declined selection stays in the draft only. Preserve any
@@ -295,6 +360,7 @@ impl App {
         let audio = &mut self.draft.audio;
         match id {
             APP_ONE | APP_TWO => return self.choose_app(id),
+            MIX_GAME if self.draft.system.is_some() => audio.system.mix = !audio.system.mix,
             MIX_GAME => audio.game.mix = !audio.game.mix,
             MIX_MIC => audio.microphone.mix = !audio.microphone.mix,
             MIX_ONE | MIX_TWO => {

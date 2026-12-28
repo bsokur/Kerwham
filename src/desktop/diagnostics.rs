@@ -107,7 +107,12 @@ impl View {
                 format!("{:+.1} ms", ticks as f64 / 10_000.)
             });
             let row = if i < 3 { 9 + i } else { 11 + i };
-            self.rows[row] = format!("{} − video    {value}", TRACKS[i]);
+            let label = if i == 0 && d.system_audio {
+                Source::SYSTEM_LABEL
+            } else {
+                TRACKS[i]
+            };
+            self.rows[row] = format!("{label} − video    {value}");
         }
         self.rows[12] = d.last_save.map_or("Last save    —".into(), |elapsed| {
             format!("Last save    {} ms", elapsed.as_millis())

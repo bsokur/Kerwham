@@ -14,7 +14,7 @@ fn page_shortcuts_cycle_in_display_order() {
     }
 }
 
-fn check_page(form: &Form, page: u16) -> Result<(), Error> {
+fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
     let mut controls = TABS.to_vec();
     controls.extend([START, VIDEO, AUDIO, BROWSE, OPEN, GALLERY, APPLY]);
     let mut buttons = Vec::<(u16, RECT)>::new();
@@ -28,9 +28,10 @@ fn check_page(form: &Form, page: u16) -> Result<(), Error> {
         for &(owner, children) in PAGES {
             for &id in children {
                 let child = form.control(id)?;
+                let shown = owner == page && window::visible_in_mode(id, system);
                 assert_eq!(
                     IsWindowVisible(child).as_bool(),
-                    owner == page,
+                    shown,
                     "page {page}, control {id}"
                 );
                 let interactive = matches!(
@@ -42,9 +43,9 @@ fn check_page(form: &Form, page: u16) -> Result<(), Error> {
                         | SIGN_IN..=RESUME
                         | EXCLUDE | EXCLUSIONS
                         | EXPORT
-                        | APP_GAME..=LEVEL_TWO
+                        | APP_GAME..=LEVEL_TWO | AUDIO_MODE
                 );
-                if owner == page && interactive {
+                if shown && interactive {
                     controls.push(id);
                 }
             }
@@ -115,12 +116,12 @@ fn all_pages_keep_their_controls_and_unsaved_values() -> Result<(), Error> {
         let position = LPARAM((((origin.y - 2) << 16) | (origin.x + 3)) as isize);
         SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(position));
         assert_eq!(GetFocus(), history);
-        app.form.page(MIXER)?;
+        app.form.page(MIXER, false)?;
         assert_eq!(GetFocus(), app.form.control(MIXER)?);
     }
     for page in TABS.into_iter().chain(TABS.into_iter().rev()) {
-        app.form.page(page)?;
-        check_page(&app.form, page)?;
+        app.form.page(page, false)?;
+        check_page(&app.form, page, false)?;
     }
     for (id, value) in edits {
         assert_eq!(app.form.number(id)?, value);
@@ -237,6 +238,147 @@ fn audio_source_follows_the_key_and_never_switches_inputs_implicitly() -> Result
     assert_eq!(caption(&app.form, AUDIO)?, "Save sound   F6");
     assert!(!app.file.exists() && app.worker.is_none());
     drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "native mixer, scripted confirmations and fixture audio endpoints only"]
+fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() -> Result<(), Error> {
+    use crate::{identity::Application, settings::AppTrack};
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    let output = ("speaker-id".to_owned(), "Fixture speakers".to_owned());
+    app.command(MIXER)?;
+    app.form.text(LEVEL_GAME, "62")?;
+    app.mic = Some(("mic-id".into(), "Fixture mic".into()));
+    app.draft.enabled = [true; 3];
+    app.draft.audio.slots[1] = Some(AppTrack::selected(Application::fixture("Chat.exe")?));
+    app.form.text(LEVEL_TWO, "82")?;
+    app.draft.chosen = [false, false, true, false, true];
+    app.set_output(Some(output.clone()), |_, title, prompt| {
+        assert_eq!(title, "Record all system audio?");
+        assert!(prompt.contains("automatic") && prompt.contains("browser tabs"));
+        assert!(prompt.contains("Fixture speakers") && !prompt.contains("speaker-id"));
+        false
+    })?;
+    assert!(app.draft.system.is_none() && !path.exists());
+    app.set_output(Some(output.clone()), |_, _, _| true)?;
+    check_page(&app.form, MIXER, true)?;
+    assert_eq!(
+        caption(&app.form, AUDIO_MODE)?,
+        "Audio mode   All system audio"
+    );
+    assert_eq!(caption(&app.form, APP_GAME)?, "Output   Fixture speakers");
+    assert!(caption(&app.form, SYSTEM_MIX)?.contains("F9 audio sources"));
+    assert_eq!(enabled_names(&app.draft), "System audio  +  Microphone");
+    for id in [
+        APP_DISCORD,
+        MIX_PRESET,
+        LEVEL_PRESET,
+        APP_TWO,
+        MIX_TWO,
+        LEVEL_TWO,
+    ] {
+        assert!(!enabled(&app.form, id)?);
+    }
+    assert_eq!(app.form.number(LEVEL_GAME)?, 100);
+    app.form.text(LEVEL_GAME, "152")?;
+    app.command(MIX_GAME)?;
+    assert!(!app.draft.audio.system.mix && app.draft.audio.game.mix);
+    app.command(RECORDING)?;
+    check_page(&app.form, RECORDING, true)?;
+    assert_eq!(caption(&app.form, GAME)?, "System audio");
+    assert_eq!(
+        caption(&app.form, TRACK)?,
+        "F9 audio sources   System audio"
+    );
+    let mut clicks = [1, 2].into_iter();
+    let selected = choose_sound(&app.draft, |names, checked| {
+        assert_eq!(names, ["System audio", "Microphone"]);
+        assert!(checked[0]);
+        Ok(clicks.next())
+    })?
+    .ok_or(Error::NoAudio)?;
+    apply_sound(&mut app.draft, selected);
+    assert_eq!(app.draft.system_chosen, [true, true]);
+    app.permissions(CaptureMode::Manual, vec![])?;
+    assert!(Settings::load(&path, root.clone())?.system.is_none());
+    let mut prompts = Vec::new();
+    app.save_preferences(|_, title, _| {
+        prompts.push(title.to_owned());
+        title == "Remember this microphone?"
+    })?;
+    assert_eq!(
+        prompts,
+        ["Remember this microphone?", "Remember all system audio?"]
+    );
+    let saved = Settings::load(&path, root.clone())?;
+    assert!(saved.system.is_none() && !saved.enabled[2] && saved.audio.slots[1].is_none());
+    assert!(app.draft.system.is_some());
+    app.save_preferences(|_, title, prompt| {
+        assert_eq!(title, "Remember all system audio?");
+        assert!(prompt.contains("Windows sign-in") && !prompt.contains("speaker-id"));
+        true
+    })?;
+    let saved = Settings::load(&path, root.clone())?;
+    assert_eq!(saved.system.as_ref(), Some(&output.0));
+    assert_eq!(saved.system_chosen, [true; 2]);
+    assert_eq!(saved.audio.system.volume, 152);
+    assert_eq!(saved.audio.game.volume, 62);
+    app.command(DISCORD)?;
+    assert_eq!(app.page, MIXER);
+    app.set_output(None, |_, _, _| false)?;
+    check_page(&app.form, MIXER, false)?;
+    assert_eq!(app.form.number(LEVEL_GAME)?, 62);
+    assert_eq!(app.form.number(LEVEL_TWO)?, 82);
+    assert_eq!(app.draft.sound_sources(), [false, false, true, false, true]);
+    assert!(Settings::load(&path, root.clone())?.system.is_none());
+    drop(app);
+    fs::remove_file(path)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "temporary profile, fixture outputs and blocked write, no personal inputs"]
+fn system_output_requires_exact_match_and_revocation_survives_a_blocked_write() -> Result<(), Error>
+{
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    let original = ("endpoint-a".to_owned(), "Headphones".to_owned());
+    let other = ("endpoint-b".to_owned(), original.1.clone());
+    app.set_output(Some(original.clone()), |_, _, _| true)?;
+    app.save_preferences(|_, _, _| true)?;
+    drop(app);
+    let mut app = App::open_with_outputs(
+        path.clone(),
+        root.clone(),
+        || Err(Error::NoAudio),
+        || Ok(vec![other.clone()]),
+    )?;
+    assert!(app.watch.is_none() && app.worker.is_none() && app.output_name.is_none());
+    assert!(caption(&app.form, NOTICE)?.contains("unavailable"));
+    assert!(
+        app.resolve_output(|| Ok(vec![original.clone(), original.clone()]))
+            .is_err()
+    );
+    app.resolve_output(|| Ok(vec![other.clone(), original.clone()]))?;
+    assert_eq!(app.output_name.as_ref(), Some(&original.1));
+    app.save_preferences(|_, _, _| unreachable!())?;
+    app.set_output(Some(other.clone()), |_, _, _| true)?;
+    assert!(Settings::load(&path, root.clone())?.system.is_none());
+    app.save_preferences(|_, _, _| true)?;
+    let alias = root.join("blocked-write");
+    fs::hard_link(&path, &alias)?;
+    app.form.text(LEVEL_GAME, "")?;
+    assert!(app.set_output(None, |_, _, _| false).is_err());
+    assert!(app.draft.system.is_none() && app.saved.system.is_none() && app.watch.is_none());
+    fs::remove_file(alias)?;
+    app.command(APPLY)?;
+    assert!(Settings::load(&path, root.clone())?.system.is_none());
+    drop(app);
+    fs::remove_file(path)?;
     fs::remove_dir(root)?;
     Ok(())
 }

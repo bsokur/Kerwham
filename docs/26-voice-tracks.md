@@ -18,10 +18,17 @@ Keep originals in Game, Microphone, Discord, App 1, App 2 order, skipping disabl
 
 The editor ignores the derived stream and enables every original source initially. To share only selected sources, mute the others and export a new file. Sharing an original gives access to every recorded source.
 
+## All system audio
+
+Individual apps is the default. Selecting a playback device in All system audio replaces every process input with one stereo output mix. Keep the microphone grant independent. Confirm the scope for this launch and ask separately before remembering a device. Changing or turning off an output revokes the previous grant. Fail closed if the saved output is unavailable.
+
+The System audio original uses the first audio slot in place of Game. Its volume, playback inclusion and F9 selection are independent of the app profile. Preserve microphone levels across modes. Do not include device names or IDs in the clip or diagnostics. Disclose that excluded games, calls and notifications can be audible through the selected device.
+
 ## Selection and identity
 
 | Track | Capture boundary | Refuse or stop when |
 | --- | --- | --- |
+| System audio | WASAPI loopback on the selected render endpoint only. | Missing, inactive or wrong-direction endpoint, invalidation or clock loss. |
 | Game | WASAPI process loopback for the chosen game and its children, including in-game voice. | The target changes identity or overlaps another selected process tree. |
 | Microphone | Bind the explicitly selected capture endpoint by device ID. | Permission is denied, the endpoint disappears or the device changes identity. |
 | Discord | Include the selected desktop Discord process tree. Explain that alerts and other app sounds may be captured. | Identity changes, the tree overlaps or only a shared browser process is available. |

@@ -63,6 +63,7 @@ impl Counters {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
+    pub(crate) system_audio: bool,
     pub(crate) stats: live_video::Stats,
     pub(crate) rates: Option<(f64, f64)>,
     pub(crate) offsets: [Option<i64>; kerwham::Source::ALL.len()],
@@ -78,6 +79,7 @@ impl Sample {
     pub(super) fn read(session: &Session<'_>) -> Self {
         let usage = session.replay.usage();
         Self {
+            system_audio: session.options.system.is_some(),
             stats: session.stats,
             rates: session.counters.rates(),
             offsets: session.counters.offsets(),

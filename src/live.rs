@@ -39,6 +39,9 @@ struct Options {
     quality: Quality,
     adaptive: bool,
     enabled: [bool; 3],
+    // Stored only in the recorder configuration. Never include an endpoint
+    // ID in replay packets, the save worker, diagnostics or a media file.
+    system: Option<String>,
     audio: AudioSettings,
     // Frozen intersection of enabled inputs and the sound shortcut selection.
     sound: [bool; Source::ALL.len()],
@@ -97,6 +100,7 @@ impl Options {
             quality: Quality::Standard,
             adaptive: false,
             enabled,
+            system: None,
             audio,
             sound: Source::ALL.map(|source| source == chosen && enabled[chosen as usize]),
             video_key,
@@ -126,6 +130,9 @@ impl Options {
     fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
         let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
         let mut format = Format::awaiting_video(key, quality.size(), audio)?;
+        if self.system.is_some() {
+            format = format.with_system_audio()?;
+        }
         for source in Source::APPS {
             if let Some(app) = self.audio.active(source) {
                 format = format.with_application(source, app.target.name())?;
@@ -427,6 +434,9 @@ impl<'a> Session<'a> {
                         let track = match receipt.kind() {
                             Save::Video => "video",
                             Save::SoundMix => "audio mix",
+                            Save::Audio(Source::Game) if self.options.system.is_some() => {
+                                "system audio"
+                            }
                             Save::Audio(Source::Game) => "game audio",
                             Save::Audio(Source::Microphone) => "microphone",
                             Save::Audio(Source::Discord) => "Discord audio",
@@ -443,11 +453,13 @@ impl<'a> Session<'a> {
                 });
             }
             if let (Some(name), Some(range)) = (file, receipt.range()) {
-                println!(
-                    "Saved {name} ({:.3} s, {:?}).",
-                    seconds(range.ticks()),
-                    receipt.kind()
-                );
+                let label = match receipt.kind() {
+                    Save::Audio(Source::Game) if self.options.system.is_some() => {
+                        Source::SYSTEM_LABEL.into()
+                    }
+                    kind => format!("{kind:?}"),
+                };
+                println!("Saved {name} ({:.3} s, {label}).", seconds(range.ticks()));
                 #[cfg(test)]
                 if self.saved.len() < 128 {
                     self.saved.push(name);

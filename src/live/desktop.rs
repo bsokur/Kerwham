@@ -176,15 +176,17 @@ pub(crate) struct Recorder {
     worker: Option<JoinHandle<Result<(), Error>>>,
 }
 
-fn recording_options(settings: &Settings) -> Result<Options, Error> {
+pub(super) fn recording_options(settings: &Settings) -> Result<Options, Error> {
+    let (enabled, audio) = settings.recording_inputs();
     Ok(Options {
         quality: settings.quality,
         adaptive: settings.adaptive,
         policy: Policy::new(settings.history, settings.grace)?,
         video_key: settings.video_key,
         audio_key: settings.audio_key,
-        enabled: settings.enabled,
-        audio: settings.audio.clone(),
+        enabled,
+        system: settings.system.clone(),
+        audio,
         sound: settings.sound_sources(),
     })
 }
@@ -381,6 +383,9 @@ impl Drop for Recorder {
         }
     }
 }
+
+#[cfg(test)]
+mod system;
 
 #[cfg(test)]
 mod tests {

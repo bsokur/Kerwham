@@ -5,7 +5,7 @@ Use portable tests to check invariants, Windows tests to check devices and full 
 | Case | Exercise | Evidence required |
 | --- | --- | --- |
 | T01 | Start twice on a fresh profile. Leave idle, then close the gallery and editor. | One recorder, no live media allocations, capture, editor process or export helper. Check idle metrics. |
-| T02 | Put distinct markers in the game, microphone, Discord and an unapproved app. Change focus and lose a device. | The right image and isolated audio appear. No outside app, fallback, unexpected source or stale process. |
+| T02 | Put distinct markers in the game, microphone, Discord and an unapproved app. Change focus and lose a device. | The right image and isolated audio appear. Individual apps excludes outside apps. With consent, verify All system audio includes another process on the chosen output and retains the microphone separately. Never substitute another endpoint or process. |
 | T03 | Save at warm-up, exact and partial boundaries, 15 s and 300 s requests, wraparound and a static, silent window. | A reference model agrees with selected packets. Verify independent start, ordered timestamps, reported duration and tail. |
 | T04 | Hold each shortcut, use conflicting bindings, press F9 during F8 and run 100 randomized sequential requests. | One job per accepted press, visible refusal when busy, no producer restart or false success. Time acknowledgments. |
 | T05 | Decode all outputs. Force disk full, access denial, name collisions, a muxer error and shutdown before the move. | Verify stream IDs, sync, file boundaries and unchanged earlier hashes. Only successfully published jobs receive a new final name. |

@@ -7,9 +7,12 @@ pub(crate) use mix::{Levels, Mixer, mix_sources};
 const RATE: i64 = 48_000;
 const BLOCK: i64 = 1024;
 
-fn validate_age(time: i64, now: i64) -> Result<(), Error> {
-    // Permit a 10 ms scheduling lead and at most the 250 ms scratch horizon.
-    if !(-SECOND / 100..=SECOND / 4).contains(&now.saturating_sub(time)) {
+fn validate_age(time: i64, now: i64, output: bool) -> Result<(), Error> {
+    // The render engine can queue a packet ahead of its presentation time.
+    // Bound that lead by the 40 ms clock tolerance without shifting its QPC
+    // position. Process and microphone inputs retain the 10 ms lead limit.
+    let lead = if output { SECOND / 25 } else { SECOND / 100 };
+    if !(-lead..=SECOND / 4).contains(&now.saturating_sub(time)) {
         return Err(Error::ReplayTiming(Fault::AudioAge(
             now.saturating_sub(time),
         )));
@@ -82,6 +85,7 @@ pub(crate) struct Stream {
 // block and AAC transform still have exactly one owner per active input.
 struct Pipeline {
     source: Source,
+    output: bool,
     encoder: aac::Encoder,
     clock: Clock,
     block: [i16; 2048],
@@ -90,9 +94,11 @@ struct Pipeline {
 
 impl Stream {
     pub(crate) fn open(source: Source, input: Input) -> Result<Self, Error> {
+        let mut pipeline = Pipeline::new(source)?;
+        pipeline.output = input.is_output();
         Ok(Self {
             input,
-            pipeline: Pipeline::new(source)?,
+            pipeline,
             started: 0,
         })
     }
@@ -132,6 +138,7 @@ impl Pipeline {
     fn new(source: Source) -> Result<Self, Error> {
         Ok(Self {
             source,
+            output: false,
             encoder: aac::Encoder::new()?,
             clock: Clock::default(),
             block: [0; 2048],
@@ -147,7 +154,7 @@ impl Pipeline {
         mut mixer: Option<&mut Mixer>,
         mut emit: impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        validate_age(time, now)?;
+        validate_age(time, now, self.output)?;
         let (origin, count) = self.clock.align(time, pcm.len())?;
         for n in 0..count {
             self.block[self.used..self.used + 2].copy_from_slice(&interpolate(pcm, n, count));
@@ -228,9 +235,9 @@ mod tests {
     }
     #[test]
     fn absolute_offsets_and_small_packets() -> Result<(), Error> {
-        assert!(validate_age(40 * SECOND, 10 * SECOND).is_err());
+        assert!(validate_age(40 * SECOND, 10 * SECOND, false).is_err());
         assert!(matches!(
-            validate_age(9 * SECOND, 10 * SECOND),
+            validate_age(9 * SECOND, 10 * SECOND, false),
             Err(Error::ReplayTiming(Fault::AudioAge(SECOND)))
         ));
         let mut clock = Clock::default();
@@ -239,6 +246,17 @@ mod tests {
             clock.align(time, 120)?;
             assert!((ticks(clock.frames)? - time + SECOND - 25_000).abs() < 11_000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_playback_accepts_render_ahead_within_the_clock_tolerance() -> Result<(), Error> {
+        let packet = SECOND + 100_201;
+        assert!(validate_age(packet, SECOND, false).is_err());
+        validate_age(packet, SECOND, true)?;
+        validate_age(SECOND + 400_000, SECOND, true)?;
+        assert!(validate_age(SECOND + 400_001, SECOND, true).is_err());
+        assert!(validate_age(SECOND, SECOND + 2_500_001, true).is_err());
         Ok(())
     }
 

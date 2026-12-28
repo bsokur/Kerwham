@@ -27,9 +27,9 @@ struct Value {
     ~Value() { PropVariantClear(&value); }
 };
 
-// Treat virtual render endpoints, Stereo Mix and unknown form factors as
-// ineligible. Repeat the check on the selected device at activation.
-HRESULT describe(IMMDevice* device, Endpoint* result) noexcept {
+// Render loopback and microphone capture have separate authorization. Repeat
+// the direction and eligibility checks at activation, even for remembered IDs.
+HRESULT describe(IMMDevice* device, EDataFlow requested, Endpoint* result) noexcept {
     DWORD state = 0;
     HRESULT hr = device->GetState(&state);
     if (FAILED(hr)) return hr;
@@ -40,16 +40,19 @@ HRESULT describe(IMMDevice* device, Endpoint* result) noexcept {
     EDataFlow flow = eAll;
     hr = endpoint->GetDataFlow(&flow);
     if (FAILED(hr)) return hr;
-    if (flow != eCapture) return S_FALSE;
+    if (flow != requested) return S_FALSE;
 
     ComPtr<IPropertyStore> properties;
     hr = device->OpenPropertyStore(STGM_READ, &properties);
     if (FAILED(hr)) return hr;
-    Value form;
-    hr = properties->GetValue(PKEY_AudioEndpoint_FormFactor, &form.value);
-    if (FAILED(hr)) return hr;
-    if (form.value.vt != VT_UI4 || (form.value.ulVal != Microphone &&
-        form.value.ulVal != Headset && form.value.ulVal != Handset)) return S_FALSE;
+    if (requested == eCapture) {
+        // Reject Stereo Mix and unknown input form factors as microphones.
+        Value form;
+        hr = properties->GetValue(PKEY_AudioEndpoint_FormFactor, &form.value);
+        if (FAILED(hr)) return hr;
+        if (form.value.vt != VT_UI4 || (form.value.ulVal != Microphone &&
+            form.value.ulVal != Headset && form.value.ulVal != Handset)) return S_FALSE;
+    }
     Value name;
     hr = properties->GetValue(PKEY_Device_FriendlyName, &name.value);
     if (FAILED(hr)) return hr;
@@ -116,39 +119,79 @@ HRESULT loopback(DWORD pid, IAudioClient** out) noexcept {
     return service ? service->QueryInterface(IID_PPV_ARGS(out)) : E_UNEXPECTED;
 }
 
+constexpr WAVEFORMATEX pcm_format{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+constexpr REFERENCE_TIME buffer_time = 1'000'000;
+
 struct Input {
-    ComPtr<IMMDevice> mic;
+    ComPtr<IMMDevice> device;
+    ComPtr<IAudioClient> render;
+    ComPtr<IAudioRenderClient> silence;
+    UINT32 render_frames = 0;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> packets;
     ULONGLONG next_check = 0;
     bool running = false;
 
-    HRESULT microphone(LPCWSTR id) noexcept {
+    HRESULT endpoint(LPCWSTR id, EDataFlow flow) noexcept {
         ComPtr<IMMDeviceEnumerator> list;
         HRESULT hr = devices(&list);
         if (FAILED(hr)) return hr;
-        hr = list->GetDevice(id, &mic);
+        hr = list->GetDevice(id, &device);
         if (FAILED(hr)) return hr;
-        Endpoint endpoint{};
-        hr = describe(mic.Get(), &endpoint);
+        Endpoint selected{};
+        hr = describe(device.Get(), flow, &selected);
         if (FAILED(hr)) return hr;
-        if (hr != S_OK || wcscmp(endpoint.id, id) != 0) return E_ACCESSDENIED;
-        return mic->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
-                             nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
+        if (hr != S_OK || wcscmp(selected.id, id) != 0) return E_ACCESSDENIED;
+        return device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
+                                nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
+    }
+
+    // WASAPI may suspend an idle output. Run a silent shared stream on this
+    // exact device so quiet intervals still produce real loopback timestamps.
+    // Never fabricate PCM or fill a gap in the capture stream on a stall.
+    HRESULT prepare_silence() noexcept {
+        HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
+            nullptr, reinterpret_cast<void**>(render.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        hr = render->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_NOPERSIST,
+            buffer_time, 0, &pcm_format, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = render->GetBufferSize(&render_frames);
+        if (FAILED(hr)) return hr;
+        if (!render_frames || render_frames > max_frames) return AUDCLNT_E_BUFFER_SIZE_ERROR;
+        return render->GetService(IID_PPV_ARGS(&silence));
+    }
+
+    HRESULT queue_silence() noexcept {
+        UINT32 queued = 0;
+        HRESULT hr = render->GetCurrentPadding(&queued);
+        if (FAILED(hr)) return hr;
+        if (queued > render_frames) return E_UNEXPECTED;
+        const UINT32 frames = render_frames - queued;
+        if (!frames) return S_OK;
+        BYTE* unused = nullptr;
+        hr = silence->GetBuffer(frames, &unused);
+        if (FAILED(hr)) return hr;
+        // Every acquisition is immediately released on this MTA. The silent
+        // flag tells the engine to ignore the buffer contents.
+        return silence->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
     }
 };
 }
 
-extern "C" HRESULT kw_mics(Endpoint* results, UINT32 capacity, UINT32* count, bool only_default) noexcept {
+extern "C" HRESULT kw_endpoints(Endpoint* results, UINT32 capacity, UINT32* count,
+        bool only_default, bool output) noexcept {
     if (!results || !capacity || !count) return E_INVALIDARG;
     *count = 0;
     ComPtr<IMMDeviceEnumerator> list;
     HRESULT hr = devices(&list);
     if (FAILED(hr)) return hr;
     ComPtr<IMMDeviceCollection> available;
+    const EDataFlow flow = output ? eRender : eCapture;
     UINT total = 1;
     if (!only_default) {
-        hr = list->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &available);
+        hr = list->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &available);
         if (FAILED(hr)) return hr;
         hr = available->GetCount(&total);
         if (FAILED(hr)) return hr;
@@ -156,28 +199,27 @@ extern "C" HRESULT kw_mics(Endpoint* results, UINT32 capacity, UINT32* count, bo
     }
     for (UINT n = 0; n < total; ++n) {
         ComPtr<IMMDevice> device;
-        hr = only_default ? list->GetDefaultAudioEndpoint(eCapture, eConsole, &device)
+        hr = only_default ? list->GetDefaultAudioEndpoint(flow, eConsole, &device)
                           : available->Item(n, &device);
         if (FAILED(hr)) return hr;
-        hr = describe(device.Get(), &results[*count]);
+        hr = describe(device.Get(), flow, &results[*count]);
         if (FAILED(hr)) return hr;
         if (hr == S_OK) ++*count;
     }
     return S_OK;
 }
 
-extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, Input** out) noexcept {
-    if (!out || (pid != 0) == (id != nullptr) || pid == GetCurrentProcessId()) return E_INVALIDARG;
+extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, bool output, Input** out) noexcept {
+    if (!out || (pid != 0) == (id != nullptr) || pid == GetCurrentProcessId() || (output && !id))
+        return E_INVALIDARG;
     auto audio = std::unique_ptr<Input>(new (std::nothrow) Input);
     if (!audio) return E_OUTOFMEMORY;
-    HRESULT hr = id ? audio->microphone(id) : loopback(pid, &audio->client);
+    HRESULT hr = id ? audio->endpoint(id, output ? eRender : eCapture) : loopback(pid, &audio->client);
     if (FAILED(hr)) return hr;
-    // Virtual process clients need an explicit PCM format. Shared mode handles
-    // source rate and channel conversion without falling back to the system mix.
-    const WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+    // Shared mode converts to the same explicit PCM format for all clients.
     DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-    if (pid) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-    hr = audio->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1'000'000, 0, &pcm, nullptr);
+    if (pid || output) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    hr = audio->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_time, 0, &pcm_format, nullptr);
     if (FAILED(hr)) return hr;
     UINT32 frames = 0;
     hr = audio->client->GetBufferSize(&frames);
@@ -185,14 +227,25 @@ extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, Input** out) noexcept {
     if (!frames || frames > max_frames) return AUDCLNT_E_BUFFER_SIZE_ERROR;
     hr = audio->client->GetService(IID_PPV_ARGS(&audio->packets));
     if (FAILED(hr)) return hr;
+    if (output) {
+        hr = audio->prepare_silence();
+        if (FAILED(hr)) return hr;
+    }
     *out = audio.release();
     return S_OK;
 }
 
 // Prepare every requested client and encoder before starting any input.
 extern "C" HRESULT kw_audio_start(Input* audio) noexcept {
+    if (audio->render) {
+        HRESULT hr = audio->queue_silence();
+        if (FAILED(hr)) return hr;
+        hr = audio->render->Start();
+        if (FAILED(hr)) return hr;
+    }
     HRESULT hr = audio->client->Start();
     if (SUCCEEDED(hr)) audio->running = true;
+    else if (audio->render) audio->render->Stop();
     return hr;
 }
 
@@ -200,12 +253,16 @@ extern "C" HRESULT kw_audio_poll(Input* audio, short* pcm, UINT32 capacity,
         UINT64* time, UINT32* frames, DWORD* flags) noexcept {
     // GetBuffer also propagates invalidation. Check the bound endpoint on
     // idle reads in case a disabled device stops providing packets.
-    if (audio->mic && GetTickCount64() >= audio->next_check) {
+    if (audio->device && GetTickCount64() >= audio->next_check) {
         audio->next_check = GetTickCount64() + 100;
         DWORD state = 0;
-        HRESULT hr = audio->mic->GetState(&state);
+        HRESULT hr = audio->device->GetState(&state);
         if (FAILED(hr)) return hr;
         if (state != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    if (audio->render) {
+        HRESULT hr = audio->queue_silence();
+        if (FAILED(hr)) return hr;
     }
     BYTE* data = nullptr;
     HRESULT hr = audio->packets->GetBuffer(&data, frames, flags, nullptr, time);
@@ -225,6 +282,10 @@ extern "C" HRESULT kw_audio_poll(Input* audio, short* pcm, UINT32 capacity,
 
 extern "C" HRESULT kw_audio_close(Input* audio) noexcept {
     HRESULT hr = audio->running ? audio->client->Stop() : S_OK;
-    delete audio; // Capture service, audio client and endpoint, in that order.
+    if (audio->running && audio->render) {
+        HRESULT stopped = audio->render->Stop();
+        if (SUCCEEDED(hr)) hr = stopped;
+    }
+    delete audio; // Each service before its client, then the pinned endpoint.
     return hr;
 }

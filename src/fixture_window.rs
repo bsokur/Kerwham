@@ -42,6 +42,14 @@ impl Window {
         Self::spawn("testsrc2=s=320x180:r=60[out0];anullsrc=r=48000:cl=stereo[out1]")
     }
 
+    pub(crate) fn output_marker() -> Result<Self, Error> {
+        // Use a 48 kHz marker and a lightweight picture. At the fixture's
+        // 2% player volume this is about -40 dBFS before endpoint effects.
+        Self::spawn(
+            "color=c=black:s=160x90:r=10[out0];aevalsrc='0.5*sin(2*PI*997*t)':s=48000[out1]",
+        )
+    }
+
     pub(crate) fn marker_window() -> Result<Self, Error> {
         // Flash and a quiet 100 ms, 997 Hz pulse every five seconds.
         Self::spawn(

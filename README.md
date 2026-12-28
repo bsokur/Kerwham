@@ -20,7 +20,7 @@
   <a href="evidence/M4.md">M4 report</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). The Audio mixer lets you balance game audio, your microphone and apps while keeping separate tracks for editing. **F9** saves up to 15 seconds of [selected audio](#f9-audio-sources) in one M4A file. You choose the window and decide which inputs to record. Everything stays on your PC.
+Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). In **Audio mixer**, choose [Individual apps or All system audio](#choose-an-audio-mode). Your microphone keeps its own track for editing. **F9** saves up to 15 seconds of [selected audio](#f9-audio-sources) in one M4A file. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
@@ -132,7 +132,7 @@ Start-Process .\target\release\kerwham.exe
 The status strip shows whether capture is off, recording or frozen. The capture controls, clips folder and **Open gallery** stay visible on all six tabs. Use **Ctrl+Tab** and **Ctrl+Shift+Tab** to change tabs without losing edits. **Tab** moves between controls. Switches show **On** or **Off**, and a down arrow opens a menu. See the [Settings checks and timings](evidence/M3.md#settings-redesign).
 
 1. In **Recording**, set **Replay length** from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track and any playback mix. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
-2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Under [**F9 audio sources**](#f9-audio-sources), check the tracks to save together and choose **Done**.
+2. Review **Audio tracks**. Game audio includes in-game voices. Choose [what to record](#choose-an-audio-mode) and enable your microphone only with consent. Under [**F9 audio sources**](#f9-audio-sources), check the tracks to save together and choose **Done**.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
@@ -165,9 +165,26 @@ Detection uses [window classes and installation paths](src/approvals/detection.r
 
 An existing **Record approved games** preference stays in **Approved games**. Kerwham stores up to eight approvals and 32 exclusions within the 16 KiB settings limit. The first exclusion or selection of **All detected games** uses a newer settings format in the same file. Older builds cannot read it. If saving game rules fails, Kerwham switches to Manual for this launch. Resolve the warning and use **Save settings** before restarting.
 
+### Choose an audio mode
+
+While capture is off, open **Settings → Audio mixer → Audio mode**.
+
+| Mode | What you get |
+| --- | --- |
+| **Individual apps** (default) | Record the game, Discord and up to two [selected apps](#record-application-audio) on separate tracks. Keep other apps out. |
+| **All system audio** | Capture the combined sound on one Windows playback device, including browser tabs and apps opened after recording starts. The game and individual apps share one **System audio** track. |
+
+**To include Chrome**, choose **All system audio**, select the headphones or speakers playing Chrome and confirm the prompt. Make sure your game uses that same output. A call, alert, or save sound played through it can also end up in a clip. An app excluded from automatic game detection can still be heard. Record only with permission.
+
+- **Microphone** stays optional in both modes. If you already enabled it, it remains enabled. Audio routed back to the speakers by microphone monitoring can also be heard in the system track.
+- **F8** saves a video with the system track and a separate microphone track when enabled. Adjust **In mix** and **Volume %** for the default playback mix. You can edit the two originals independently. You cannot separate apps from the system track later.
+- **F9** saves up to 15 seconds of system audio, microphone, or both mixed equally into one M4A. Choose under **Recording → F9 audio sources**. Each mode remembers its own selection.
+
+Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disappears, reconnect it or choose another before recording. Switching back to **Individual apps** forgets the saved output and restores your individual choices.
+
 ### Remember your microphone and Discord
 
-1. In **Recording**, select your microphone and enable **Discord** if you want its audio.
+1. In **Recording**, choose your microphone. In **Individual apps** mode, enable **Discord** if you want its own track.
 2. While idle, click **Save settings**. Kerwham asks once for each new voice input. Choose **Yes** to restore it on future launches. **No** keeps that input on for this launch only. You can still save your other preferences.
 3. Check the **Remembered** line under **Audio tracks**. Turning an input off forgets it immediately. If Kerwham warns that it couldn't update the file, retry **Save settings** before restarting. Selecting a different microphone requires a new confirmation to remember it.
 
@@ -177,7 +194,7 @@ Kerwham keeps the selected microphone's device ID locally. If that microphone is
 
 ### Record application audio
 
-F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps. See the [application audio checks](evidence/M4.md#configurable-application-audio) for measured levels and coverage.
+In **Individual apps** mode, F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps. See the [application audio checks](evidence/M4.md#configurable-application-audio) for measured levels and coverage.
 
 1. While idle, open **Audio mixer**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
 2. Turn on **In mix** for apps you want to hear in the [default F8 mix](#f8-playback-mix). Apps start with **In mix** off.
@@ -186,7 +203,7 @@ F8 clips can have **five separate audio tracks**. In addition to Game and Microp
 
 Click a saved app to turn recording off and keep its mix settings or choose **Remove application** to forget it. If a settings write fails, retry **Save settings** before restarting.
 
-Choose dedicated desktop apps on a local drive. Kerwham filters common browsers and shared hosts and cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
+Choose dedicated desktop apps on a local drive. Individual app selection filters common browsers and shared hosts. Use [All system audio](#choose-an-audio-mode) to include browser audio. Kerwham cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
 
 ### F9 audio sources
 
@@ -196,14 +213,14 @@ Choose dedicated desktop apps on a local drive. Kerwham filters common browsers 
 
 One checked source keeps its original audio. Two to five sources contribute equally to one **Sound Mix** track. F8 volume and **In mix** controls have no effect on F9. Use F8 if you want separate tracks for editing.
 
-Game starts selected. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
+Game starts selected in Individual apps. System audio starts selected in All system audio. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
 
 ### F8 playback mix
 
 While capture is off, open **Settings → Audio mixer**. Each row controls one source.
 
-1. Under **Record audio**, choose which sources to record. Game audio starts on. Selecting a microphone, Discord or another app requires your permission.
-2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game and Microphone start included. Discord and the two app slots start excluded.
+1. Choose the audio mode and the sources to record. Game audio starts on in Individual apps. Selecting a microphone, Discord, another app or a system output requires your permission.
+2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game or System audio and Microphone start included. Discord and the two app slots start excluded.
 3. Enter a whole number from **0 to 200** in each **Volume %** field, then click **Save settings**. Try **Game 70%** and **Microphone 130%** to bring your voice forward. Changes apply to new recordings.
 
 At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source. See the [measured mixer levels and clipping checks](evidence/M4.md#audio-mixer).

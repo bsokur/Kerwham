@@ -1,5 +1,5 @@
-//! Process-tree and explicit microphone WASAPI capture. Initialize the MTA on
-//! the owner thread first. Drop all inputs there before uninitializing COM.
+//! Process-tree, microphone and explicit output loopback capture. Initialize
+//! the MTA on the owner thread first. Drop inputs before uninitializing COM.
 
 use std::{
     ffi::c_void,
@@ -60,8 +60,14 @@ struct Endpoint {
 }
 
 unsafe extern "C" {
-    fn kw_mics(results: *mut Endpoint, capacity: u32, count: *mut u32, only_default: bool) -> i32;
-    fn kw_audio_open(pid: u32, id: *const u16, out: *mut *mut c_void) -> i32;
+    fn kw_endpoints(
+        results: *mut Endpoint,
+        capacity: u32,
+        count: *mut u32,
+        only_default: bool,
+        output: bool,
+    ) -> i32;
+    fn kw_audio_open(pid: u32, id: *const u16, output: bool, out: *mut *mut c_void) -> i32;
     fn kw_audio_start(input: *mut c_void) -> i32;
     fn kw_audio_poll(
         input: *mut c_void,
@@ -83,7 +89,13 @@ fn text(data: &[u16]) -> Result<String, Error> {
     String::from_utf16(&data[..end]).map_err(|_| Error::Invalid("invalid endpoint text"))
 }
 
-fn devices(only_default: bool) -> Result<Vec<(String, String)>, Error> {
+#[derive(Clone, Copy)]
+enum Direction {
+    Microphone,
+    Output,
+}
+
+fn devices(direction: Direction, only_default: bool) -> Result<Vec<(String, String)>, Error> {
     let capacity = if only_default { 1 } else { 64 };
     let mut list = vec![
         Endpoint {
@@ -95,8 +107,22 @@ fn devices(only_default: bool) -> Result<Vec<(String, String)>, Error> {
     let mut count = 0;
     // SAFETY: Endpoint matches the C++ pair of inline UTF-16 arrays. The MTA
     // call borrows initialized, disjoint output buffers only until return.
-    let status = unsafe { kw_mics(list.as_mut_ptr(), capacity as u32, &mut count, only_default) };
-    check("microphone enumeration", status)?;
+    let status = unsafe {
+        kw_endpoints(
+            list.as_mut_ptr(),
+            capacity as u32,
+            &mut count,
+            only_default,
+            matches!(direction, Direction::Output),
+        )
+    };
+    check(
+        match direction {
+            Direction::Microphone => "microphone enumeration",
+            Direction::Output => "playback device enumeration",
+        },
+        status,
+    )?;
     list.get(..count as usize)
         .ok_or(Error::Invalid("endpoint count"))?
         .iter()
@@ -109,20 +135,34 @@ fn devices(only_default: bool) -> Result<Vec<(String, String)>, Error> {
 
 /// Return private IDs with display names. Enumeration does not start recording.
 pub(crate) fn microphones() -> Result<Vec<(String, String)>, Error> {
-    devices(false)
+    devices(Direction::Microphone, false)
+}
+
+/// Enumerate active rendering endpoints without opening an audio client.
+pub(crate) fn outputs() -> Result<Vec<(String, String)>, Error> {
+    devices(Direction::Output, false)
 }
 
 #[cfg(test)]
 pub(crate) fn default_microphone() -> Result<String, Error> {
-    devices(true)?
+    devices(Direction::Microphone, true)?
         .pop()
         .map(|(id, _)| id)
         .ok_or(Error::Invalid("unavailable default microphone"))
 }
 
+#[cfg(test)]
+pub(crate) fn default_output() -> Result<String, Error> {
+    devices(Direction::Output, true)?
+        .pop()
+        .map(|(id, _)| id)
+        .ok_or(Error::Invalid("unavailable default playback device"))
+}
+
 /// A unique thread-bound WASAPI owner. NonNull prevents Send and Sync.
 pub(crate) struct Input {
     handle: NonNull<c_void>,
+    output: bool,
     first: bool,
 }
 
@@ -138,32 +178,44 @@ impl Input {
 
     /// Open exactly the explicitly selected endpoint, with no fallback.
     pub(crate) fn microphone(id: &str) -> Result<Self, Error> {
-        if id.is_empty() || id.contains('\0') || id.encode_utf16().count() >= 1024 {
-            return Err(Error::Invalid("microphone ID"));
-        }
-        let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
-        Self::open(0, Some(&wide))
+        Self::endpoint(id, Direction::Microphone)
     }
 
-    fn open(pid: u32, id: Option<&[u16]>) -> Result<Self, Error> {
+    /// Capture only the chosen output. This also owns a silent render client
+    /// on that endpoint to keep the engine clock active during quiet periods.
+    pub(crate) fn system(id: &str) -> Result<Self, Error> {
+        Self::endpoint(id, Direction::Output)
+    }
+
+    fn endpoint(id: &str, direction: Direction) -> Result<Self, Error> {
+        if id.is_empty() || id.contains('\0') || id.encode_utf16().count() >= 1024 {
+            return Err(Error::Invalid("endpoint ID"));
+        }
+        let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+        Self::open(0, Some((&wide, direction)))
+    }
+
+    fn open(pid: u32, device: Option<(&[u16], Direction)>) -> Result<Self, Error> {
         let mut raw = ptr::null_mut();
-        let endpoint = id.map_or(ptr::null(), |v| v.as_ptr());
-        // SAFETY: Only microphone supplies a terminated ID, borrowed for
-        // synchronous activation. Process activation keeps its own COM state.
+        let (endpoint, output, stage) = match device {
+            None => (ptr::null(), false, "process activation"),
+            Some((id, Direction::Microphone)) => (id.as_ptr(), false, "microphone activation"),
+            Some((id, Direction::Output)) => (id.as_ptr(), true, "system audio activation"),
+        };
+        // SAFETY: Device activation borrows a terminated ID from endpoint()
+        // synchronously. Process activation keeps its own COM state.
         // Success transfers one owner, failure drops all native resources.
-        let status = unsafe { kw_audio_open(pid, endpoint, &mut raw) };
-        check(
-            if pid == 0 {
-                "microphone activation"
-            } else {
-                "process activation"
-            },
-            status,
-        )?;
+        let status = unsafe { kw_audio_open(pid, endpoint, output, &mut raw) };
+        check(stage, status)?;
         Ok(Self {
             handle: NonNull::new(raw).ok_or(Error::Invalid("missing audio client"))?,
+            output,
             first: true,
         })
+    }
+
+    pub(crate) fn is_output(&self) -> bool {
+        self.output
     }
 
     pub(crate) fn start(&mut self) -> Result<(), Error> {
@@ -260,6 +312,7 @@ mod tests {
     fn identity_and_clock_rejections_require_no_device() -> Result<(), Error> {
         for id in ["", "a\0b", &"x".repeat(1024)] {
             assert!(Input::microphone(id).is_err());
+            assert!(Input::system(id).is_err());
         }
         assert!(Input::process(0).is_err());
         assert!(Input::process(std::process::id()).is_err());
@@ -277,6 +330,66 @@ mod tests {
         assert!(validate_time(0, 0, false).is_err());
         assert!(validate_time(u64::MAX, 0, false).is_err());
         assert!(!tone(&[1; 960]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "enumerates active output devices and checks wrong-direction IDs, no recording"]
+    fn output_ids_are_explicit_and_distinct_from_microphones() -> Result<(), crate::Error> {
+        let _mta = crate::initialize()?;
+        let outputs = outputs()?;
+        let default = default_output()?;
+        assert!(outputs.iter().any(|(id, _)| *id == default));
+        for (id, name) in &outputs {
+            assert!(!id.is_empty() && !name.is_empty());
+            assert!(Input::microphone(id).is_err());
+        }
+        for (id, _) in microphones()? {
+            assert!(Input::system(&id).is_err());
+        }
+        assert!(Input::system("missing-playback-device").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires consent for a short default playback device loopback test"]
+    fn system_loopback_reads_endpoint_clock() -> Result<(), crate::Error> {
+        use std::time::{Duration, Instant};
+        if std::env::var("KERWHAM_TEST_SYSTEM_AUDIO").as_deref() != Ok("1") {
+            return Err(Error::Invalid("system audio test permission").into());
+        }
+        let _mta = crate::initialize()?;
+        let mut input = Input::system(&default_output()?)?;
+        let mut scratch = vec![0; 24_000];
+        input.start()?;
+        let start = Instant::now();
+        let mut last = 0;
+        let mut frames = 0;
+        let mut earliest = i64::MAX;
+        let mut latest = i64::MIN;
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Some((time, count)) = input.poll(&mut scratch)? {
+                scratch[..count * 2].fill(0);
+                assert!(time > last);
+                let age = crate::qpc()? - time;
+                earliest = earliest.min(age);
+                latest = latest.max(age);
+                frames += count;
+                last = time;
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        println!(
+            "System loopback frames in two seconds {frames}, age {earliest} to {latest} ticks"
+        );
+        assert!(earliest >= -400_000 && latest <= 2_500_000);
+        assert!((86_400..=105_600).contains(&frames));
+        // Exercise the error on this input without changing a Windows device.
+        INVALIDATE_NEXT_POLL.set(true);
+        let result = input.poll(&mut scratch);
+        scratch.fill(0);
+        assert!(matches!(result, Err(Error::Native(_, e)) if e.code().0 == DEVICE_INVALIDATED));
         Ok(())
     }
 

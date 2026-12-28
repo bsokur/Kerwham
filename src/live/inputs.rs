@@ -15,6 +15,40 @@ struct Mixes {
     sound: Option<Levels>,
 }
 
+// Decide the route before crossing to the audio MTA. System loopback is
+// never inferred from a special PID or tried after a process open fails.
+enum Device {
+    Process(Source, u32),
+    Microphone(String),
+    System(String),
+}
+
+fn devices(
+    opts: &Options,
+    game: u32,
+    peers: &AudioPeers,
+    mic: Option<&str>,
+) -> Result<Vec<Device>, Error> {
+    let enabled = opts.audio.enabled(opts.enabled);
+    if opts.system.is_some() && (!enabled[0] || enabled[2..].contains(&true)) {
+        return Err(Error::NoAudio);
+    }
+    let mut devices = Vec::with_capacity(Source::ALL.len());
+    for source in Source::ALL {
+        if enabled[source as usize] {
+            devices.push(match source {
+                Source::Game => match &opts.system {
+                    Some(id) => Device::System(id.clone()),
+                    None => Device::Process(source, game),
+                },
+                Source::Microphone => Device::Microphone(mic.ok_or(Error::NoAudio)?.to_owned()),
+                _ => Device::Process(source, peers.pid(source)?),
+            });
+        }
+    }
+    Ok(devices)
+}
+
 struct Bank {
     streams: Vec<Stream>,
     mixer: Option<Mixer>,
@@ -23,20 +57,20 @@ struct Bank {
 
 impl Bank {
     fn open(
-        devices: Vec<(Source, u32)>,
-        mic: Option<&str>,
+        devices: Vec<Device>,
         mixes: Mixes,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut streams = Vec::with_capacity(devices.len());
         let mixer = Mixer::for_saves(mixes.playback, mixes.sound)?;
-        for (source, pid) in devices {
+        for device in devices {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            let input = match source {
-                Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
-                _ => Input::process(pid)?,
+            let (source, input) = match device {
+                Device::Microphone(id) => (Source::Microphone, Input::microphone(&id)?),
+                Device::System(id) => (Source::Game, Input::system(&id)?),
+                Device::Process(source, pid) => (source, Input::process(pid)?),
             };
             streams.push(Stream::open(source, input)?);
         }
@@ -91,24 +125,19 @@ struct Worker {
 }
 
 impl Worker {
-    fn open(
-        devices: Vec<(Source, u32)>,
-        mic: Option<String>,
-        mixes: Mixes,
-        stop: Arc<AtomicBool>,
-    ) -> Result<Self, Error> {
+    fn open(devices: Vec<Device>, mixes: Mixes, stop: Arc<AtomicBool>) -> Result<Self, Error> {
         let retired = Arc::new(AtomicBool::new(false));
         let retired_flag = Arc::clone(&retired);
         let (start, commands) = mpsc::sync_channel(1);
         let (ready, opened) = mpsc::sync_channel(1);
         let (send, packets) = mpsc::sync_channel(SLOTS);
         let thread = thread::Builder::new()
-            .name("detected-game-audio".into())
+            .name("replay-audio".into())
             .spawn(move || {
                 let _mta = crate::initialize()?;
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
-                    let mut bank = Bank::open(devices, mic.as_deref(), mixes, cancelled)?;
+                    let mut bank = Bank::open(devices, mixes, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
@@ -202,33 +231,21 @@ impl Inputs {
         mic: Option<&str>,
     ) -> Result<Self, Error> {
         let opts = session.options;
-        let enabled = opts.audio.enabled(opts.enabled);
-        let mut devices = Vec::with_capacity(Source::ALL.len());
-        for source in Source::ALL {
-            if enabled[source as usize] {
-                let pid = match source {
-                    Source::Microphone => 0,
-                    Source::Game => game.pid(),
-                    _ => peers.pid(source)?,
-                };
-                devices.push((source, pid));
-            }
-        }
+        let devices = devices(opts, game.pid(), peers, mic)?;
         let mixes = Mixes {
             playback: opts.contributors(),
             sound: opts.sound_levels(),
         };
         if let Some(ui) = session.desktop
-            && ui.detected
+            && (ui.detected || opts.system.is_some())
             && !devices.is_empty()
         {
-            return Worker::open(devices, mic.map(str::to_owned), mixes, Arc::clone(&ui.stop))
+            return Worker::open(devices, mixes, Arc::clone(&ui.stop))
                 .map(Owner::Background)
                 .map(Self);
         }
         Ok(Self(Owner::Local(Box::new(Bank::open(
             devices,
-            mic,
             mixes,
             || session.controls.stopped(),
         )?))))
@@ -282,6 +299,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn system_route_never_opens_an_app_or_implies_a_microphone() -> Result<(), Error> {
+        let mut settings = crate::settings::Settings::defaults(std::env::temp_dir());
+        let peers = AudioPeers(Vec::new());
+        let individual = desktop::recording_options(&settings)?;
+        assert!(matches!(
+            devices(&individual, 23, &peers, None)?.as_slice(),
+            [Device::Process(Source::Game, 23)]
+        ));
+        settings.system = Some("output A".into());
+        settings.enabled = [false, false, true];
+        let system = desktop::recording_options(&settings)?;
+        assert!(
+            matches!(devices(&system, 23, &peers, None)?.as_slice(), [Device::System(id)] if id == "output A")
+        );
+        settings.enabled[1] = true;
+        let mut both = desktop::recording_options(&settings)?;
+        assert!(matches!(
+            devices(&both, 23, &peers, None),
+            Err(Error::NoAudio)
+        ));
+        assert!(
+            matches!(devices(&both, 23, &peers, Some("mic B"))?.as_slice(),
+            [Device::System(id), Device::Microphone(mic)] if id == "output A" && mic == "mic B")
+        );
+        both.enabled[2] = true;
+        assert!(matches!(
+            devices(&both, 23, &peers, Some("mic B")),
+            Err(Error::NoAudio)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn full_or_closed_audio_queue_never_waits_or_overwrites() -> Result<(), Error> {
         let (tx, rx) = mpsc::sync_channel(SLOTS);
         let send = |n| enqueue(&tx, Track::Audio(Source::Game), n, 1, &[n as u8]);
@@ -302,13 +352,17 @@ mod tests {
     #[test]
     fn shutdown_before_start_joins_without_cancelling_the_next_generation() -> Result<(), Error> {
         let session = Arc::new(AtomicBool::new(false));
-        let worker = Worker::open(vec![], None, Mixes::default(), Arc::clone(&session))?;
+        let worker = Worker::open(vec![], Mixes::default(), Arc::clone(&session))?;
         let retired = Arc::clone(&worker.retired);
         drop(worker);
         assert!(retired.load(Ordering::Acquire));
         assert!(!session.load(Ordering::Acquire));
         assert!(matches!(
-            Worker::open(vec![(Source::Game, 0)], None, Mixes::default(), session),
+            Worker::open(
+                vec![Device::Process(Source::Game, 0)],
+                Mixes::default(),
+                session
+            ),
             Err(Error::Input(_))
         ));
         Ok(())
