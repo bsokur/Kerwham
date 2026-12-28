@@ -163,7 +163,7 @@ Kerwham keeps the selected microphone's device ID locally. If that microphone is
 
 ### Record application audio
 
-F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps.
+F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps. See the [application audio checks](evidence/M4.md#configurable-application-audio) for measured levels and coverage.
 
 1. While idle, open **App audio**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
 2. Set **In mix** and **Volume** for each app. Apps start with **In mix** off. Volume ranges from 0% to 100% in 5% steps and changes only F8 playback. Each original track and F9 retain the source level.
