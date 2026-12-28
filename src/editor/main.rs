@@ -7,6 +7,8 @@ mod boundaries;
 mod gallery;
 mod inspect;
 mod job;
+#[path = "../media_tools.rs"]
+mod media_tools;
 #[path = "../desktop/palette.rs"]
 mod palette;
 mod render;

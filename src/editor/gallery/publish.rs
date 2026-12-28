@@ -1,19 +1,18 @@
 //! Stage in a unique, pinned directory. Only the verified handle is renamed.
+#[path = "../../output/rename.rs"]
+mod rename;
 use super::{FORMATS, Stamp, exclusive, limit, output, parent, read_only, remove, storage};
 use crate::{Error, Job, Result};
 use std::{
     fs::{self, File, OpenOptions},
-    mem::offset_of,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 use windows::Win32::{
-    Foundation::HANDLE,
     Storage::FileSystem::{
         DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo,
-        SetFileInformationByHandle,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
     System::Com::CoCreateGuid,
 };
@@ -133,7 +132,8 @@ impl Output {
             dest.slot.check_current(bytes, current)?;
         }
         let file = self.release()?;
-        rename(&file, &dest.path, job)?;
+        job.check()?;
+        rename::no_replace(&file, &dest.path)?;
         self.published = true;
         Ok(dest.path)
     }
@@ -151,36 +151,6 @@ impl Drop for Output {
             let _ = remove(directory);
         }
     }
-}
-
-fn rename(file: &File, target: &Path, job: &Job) -> Result<()> {
-    let name = output::wide(target)?;
-    let payload = size_of_val(&name[..]);
-    let length = u32::try_from(payload - size_of::<u16>()).map_err(|_| Error::Destination)?;
-    let bytes = size_of::<FILE_RENAME_INFO>() + payload;
-    let size = u32::try_from(bytes).map_err(|_| Error::Destination)?;
-    let mut aligned = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
-    let header = aligned.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    job.check()?;
-    // SAFETY: The x64 struct is pointer-aligned. The zeroed allocation fits
-    // the complete header plus UTF-16 tail, including the terminator. Source
-    // and destination are disjoint. A zero root means the absolute name and
-    // zero flags forbid replacement. The exclusive DELETE handle and buffer
-    // remain live through the synchronous call. No borrow escapes.
-    unsafe {
-        (*header).FileNameLength = length;
-        let tail = header
-            .byte_add(offset_of!(FILE_RENAME_INFO, FileName))
-            .cast::<u16>();
-        std::ptr::copy_nonoverlapping(name.as_ptr(), tail, name.len());
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileRenameInfo,
-            header.cast(),
-            size,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

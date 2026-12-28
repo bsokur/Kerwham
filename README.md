@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="#status">Status</a> ·
+  <a href="#portable-beta">Portable beta</a> ·
   <a href="#build">Build</a> ·
   <a href="#desktop-controls">Desktop</a> ·
   <a href="#gallery-and-clip-editor">Editor</a> ·
@@ -85,6 +86,30 @@ The original runs missed 58 and 23 frames. Kerwham now requests updates without 
 
 The [M0 hardware report](evidence/M0.md) includes the before-and-after tests, the independent presentation log comparison and the [1% frame-loss criterion](templates/acceptance.md#verification-measurements). Other GPUs and drivers remain unverified.
 
+## Portable beta
+
+If you received the private Windows 11 x64 beta, you can try Kerwham without compiling it. You need a GPU with hardware H.264 encoding and Windows media features.
+
+1. Check the sender's ZIP checksum. Extract the entire ZIP into a new private folder on a local fixed drive. This beta is unsigned. Leave Windows security protections enabled.
+2. Open **Kerwham-Setup.exe** once. Type **Y** and press **Enter** to download about 60 MiB from [Gyan](https://www.gyan.dev/ffmpeg/builds/). Setup checks the archive and [nine media files](src/media_tools.rs) before use. For offline setup, put the exact [9.1 full shared archive](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z) beside setup first.
+3. When setup says **Ready**, open **kerwham.exe**. Review the audio sources, choose a visible SDR window and wait for playable history. Press **F8**, then **Open gallery** to edit the clip. Capture and editing run offline.
+
+Keep the folder together. Run setup again to verify the media files or restore missing ones. Settings stay in the current Windows profile, and clips default to `Videos\Clips`. Disable sign-in startup and quit from the tray before moving or deleting the app. See [the tester guide](templates/beta/START-HERE.txt) for rollback and troubleshooting.
+
+### Build a tester ZIP
+
+Use the [Windows build prerequisites](#windows-diagnostic), PowerShell 7.3 or later and the pinned Rust toolchain's documentation component for license notices. From the Git root, set `KERWHAM_FFMPEG` as below and keep the original vendor archive for the clean-folder test.
+
+```powershell
+cargo fetch --locked
+$package = .\tools\New-PortableBeta.ps1
+$archive = (Resolve-Path -LiteralPath (Read-Host 'Path to the full shared .7z')).Path
+.\tools\Test-PortableBeta.ps1 -Zip $package.Path -Archive $archive -Video
+$package | Format-List Path,Hash
+```
+
+The builder compiles an allowlisted source snapshot of `HEAD` and writes a new ZIP under `target\portable`. The ZIP includes the recorder, editor, optional-build setup tool, matching sources, instructions, notices and a SHA-256 manifest. Send the original ZIP. The extracted folder after setup also contains third-party binaries. Omit `-Video` for generated audio and editor checks without the GPU encoder.
+
 ## Build
 
 ### Replay library only
@@ -119,7 +144,7 @@ cargo build --release --locked
 
 The [build script](build.rs) stages both media tools, seven DLLs and the Space Grotesk license alongside `kerwham.exe` and `kerwham-editor.exe` in `target\release`. Keep those files together on a local fixed drive. The SDK is only needed for building. If the SDK version check fails, compare the libraries with the [tested versions and checksums](evidence/M0.md#build-and-dependency-review).
 
-The editor checks [the pinned hashes](src/editor/sdk.rs) of FFmpeg, FFprobe and their seven DLLs in its own folder and holds the verified files open until exit. It never searches `PATH` for a replacement. Run `kerwham-editor.exe --check-runtime` and wait for exit code 0 to verify Precise MP4 and MP3 export with generated media.
+The editor checks [the pinned hashes](src/media_tools.rs) of FFmpeg, FFprobe and their seven DLLs in its own folder and holds the verified files open until exit. It never searches `PATH` for a replacement. Run `kerwham-editor.exe --check-runtime` and wait for exit code 0 to verify Precise MP4 and MP3 export with generated media.
 
 ## Desktop controls
 

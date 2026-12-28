@@ -1,0 +1,26 @@
+Kerwham portable beta source
+
+Extract Kerwham-source.zip into a new directory. Build on Windows 11 x64 with
+rustup, the toolchain in rust-toolchain.toml, the x64 MSVC C++ workload and
+Windows SDK. Open a PowerShell 7.3+ developer shell in the extracted directory.
+
+Use the include, lib and bin folders together from this archive
+https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z
+SHA-256 6BC6F09CD4379ED914489728044C1E0115861A9D47F7A1C07D71B8BEC02708D7
+FFmpeg source revision https://github.com/FFmpeg/FFmpeg/commit/74e4393595
+The external build includes third-party libraries. Its notices and configuration
+are in the outer ZIP's licenses directory. The media binaries come from Gyan.
+
+Set KERWHAM_FFMPEG to the full path of the extracted SDK root. Then run
+
+cargo fetch --locked
+$env:CARGO_ENCODED_RUSTFLAGS = '-Ctarget-feature=+crt-static'
+cargo build --release --offline --locked --bins --features beta-setup --target x86_64-pc-windows-msvc
+
+Find the executables and media tools in target\x86_64-pc-windows-msvc\release.
+The packaging script also strips debug information and remaps build paths.
+To reconstruct the ZIP, put these sources in a fresh Git repository, commit
+the source snapshot and run .\tools\New-PortableBeta.ps1 with the matching
+Rust documentation component available for the compiler notices. Only the
+reviewed source and notices are included with the three Kerwham executables.
+The archive timestamp and file hashes may differ between builds.

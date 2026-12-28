@@ -1,0 +1,40 @@
+Kerwham  |  Private Windows beta
+
+First run
+1. Extract the entire ZIP to a new folder on your local Windows 11 x64 PC.
+   Pick a private folder on a fixed drive, outside cloud sync and network shares.
+   Keep everything together. No administrator access or developer tools needed.
+2. Open Kerwham-Setup.exe. Type Y and press Enter to download 60 MiB from www.gyan.dev.
+   Wait for "Ready". Setup verifies the archive and nine media files. It only
+   writes inside this folder. You can run it again to verify the files offline.
+3. Open kerwham.exe. The mint K in the notification area opens Settings.
+   Closing Settings hides the window. To exit, choose Quit Kerwham in the tray.
+
+Try a clip
+- Use an SDR game on a GPU with a hardware H.264 encoder. Keep the window visible.
+- Review Recording and Audio mixer. On a new profile only game audio is on.
+  It can include voice chat. Get permission before capturing anyone's voice.
+- Choose window, select the game, and wait for playable history. F8 saves video.
+  F9 saves the selected audio. Open gallery to trim, mix and export a copy.
+- Pause and clear discards buffered history. Saved clips stay in Videos\Clips
+  unless you choose another folder. Capture and editing work offline.
+
+If something goes wrong
+- This test build is unsigned. Check its origin and ZIP checksum with the sender.
+  Leave Windows protections enabled. Stop if you cannot verify the download.
+- If the download fails, put this exact archive next to Kerwham-Setup.exe
+  and run setup again. Leave it compressed.
+  https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z
+- For a checksum or file conflict, extract a fresh copy into an empty folder.
+  For missing Windows media features or unavailable GPU encoding, report the
+  error, Windows version and GPU model. Keep clips and private paths private.
+
+Removal and rollback
+Disable sign-in startup in Games before moving or removing the folder. Quit the
+tray app and editor. Keep any previous build separate. Settings are shared under
+%LOCALAPPDATA%\Kerwham. Back them up before trying a different version. Deleting
+the app folder leaves your settings and saved clips in place. Store clips outside
+the app folder.
+
+See licenses\INDEX.txt for component notices. Kerwham-source.zip is provided for
+review and rebuilding. You can ignore it when testing the app.
