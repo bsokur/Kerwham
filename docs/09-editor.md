@@ -8,7 +8,9 @@ For a Kerwham MP4 with a default **Playback Mix** followed by two to five labele
 
 After inspection, preview the original inline without reserving an output or writing a scratch movie. Display the thumbnail strip and one waveform per original. Make the playhead, selection and middle deletion draggable and keyboard accessible. Coalesce each drag into one undo step. Pause playback on minimize and release workers when leaving the editor.
 
-The default Windows render endpoint supplies the audio clock. Hold the clock during a cache miss and wait for the first selected picture before starting sound. Use elapsed time from the first picture for video alone. Apply live source levels, mute, solo and peak protection as audio is queued. Monitor mute affects playback only. Solo temporarily overrides the source switches and affects export until cleared.
+Use one clock across all kept sections. Wait for the first selected picture before starting sound. Keep the default Windows render endpoint open across joins and map played samples back to source time after subtracting queued samples. Hold the clock if decoded audio runs out. For video alone, carry elapsed time from the first picture through every join. Queue only kept pictures and prefetch the next section before playback reaches a cut.
+
+Apply live source levels, mute, solo and peak protection as audio is queued. Monitor mute affects playback only. Solo temporarily overrides the source switches and affects export until cleared.
 
 ## Choose the cut
 

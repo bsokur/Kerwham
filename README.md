@@ -199,6 +199,8 @@ Choose **Open gallery** in settings or the tray. The gallery lists completed fil
 
 Choose **Edit** to open the Side mixer. Striped areas are excluded from playback and export. The coral selection stays in the clip until you confirm removal. **Kept** shows the remaining duration. Thumbnails, waveforms and up to 600 small preview pictures load in the background. While the cache fills or on longer clips, the picture you see during a drag can be approximate.
 
+Press **Space** to preview the edit. Kerwham queues the next section while the current one plays and keeps the audio stream open across cuts. Playback from inside a removed section starts at the next kept frame or sample. See the [playback timing checks](evidence/M4.md#continuous-playback-across-cuts).
+
 | To do this | In the editor |
 | --- | --- |
 | Play or scrub | Click the picture or press **Space**. Drag the white playhead along the ruler in either direction. Release to load the exact picture and resume if you were playing. |
