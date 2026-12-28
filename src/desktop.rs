@@ -35,16 +35,13 @@ use windows::{
     core::{Error as Native, HSTRING, PCWSTR, w},
 };
 
-const WIDTH: i32 = 808;
-const NAME: u16 = 10;
-const TAG: u16 = 11;
+const WIDTH: i32 = 920;
 const STATUS: u16 = 12;
 const SOURCE: u16 = 13;
 const INPUTS: u16 = 14;
 const NOTICE: u16 = 15;
 const PATH_TEXT: u16 = 16;
 const DETAIL: u16 = 17;
-const HINT: u16 = 18;
 const NOTE: u16 = 19;
 const ESTIMATE: u16 = 25;
 const START: u16 = 101;
@@ -186,7 +183,6 @@ const PAGES: &[(u16, &[u16])] = &[
             GRACE,
             VKEY,
             AKEY,
-            HINT,
             NOTE,
             GAME,
             DISCORD,
@@ -504,7 +500,7 @@ impl App {
             (VKEY, format!("Clip key    F{}", s.video_key)),
             (AKEY, format!("Sound key    F{}", s.audio_key)),
             (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
-            (NOTE, self.voice_scope().to_owned()),
+            (NOTE, self.voice_hint()),
             (
                 MIX_DISCORD,
                 format!(
@@ -523,10 +519,10 @@ impl App {
                     }
                 ),
             ),
-            (PATH_TEXT, s.folder.display().to_string()),
+            (PATH_TEXT, format!("Clips folder\t{}", s.folder.display())),
             (
                 INPUTS,
-                format!("{}   ·   {}", enabled_names(s), self.detection()),
+                format!("{}\t{}", enabled_names(s), self.detection()),
             ),
         ] {
             self.form.text(id, &value)?;
@@ -686,7 +682,7 @@ impl App {
             self.form.text(
                 INPUTS,
                 &format!(
-                    "{}   ·   {}p   ·   {} fps   ·   {} Mb/s",
+                    "{}\t{}p   ·   {} fps   ·   {} Mb/s",
                     enabled_names(&self.draft),
                     self.draft.quality.height(),
                     current.fps,

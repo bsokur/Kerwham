@@ -95,6 +95,13 @@ fn grants(
 }
 
 impl App {
+    pub(super) fn voice_hint(&self) -> String {
+        format!(
+            "Game audio can include in-game voices.\r\n{}",
+            self.voice_scope()
+        )
+    }
+
     pub(super) fn voice_scope(&self) -> &'static str {
         let saved = &self.draft.remembered;
         match (saved.mic_id.is_some(), saved.discord) {
@@ -148,7 +155,7 @@ impl App {
         }
         self.saved = next;
         self.mixer_controls()?;
-        self.form.text(NOTE, self.voice_scope())?;
+        self.form.text(NOTE, &self.voice_hint())?;
         if self.page == super::MIXER {
             return self.form.text(
                 NOTICE,

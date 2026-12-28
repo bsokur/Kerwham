@@ -56,10 +56,8 @@ impl App {
         let automatic = self.draft.automatic;
         if !active {
             let mode = self.detection();
-            self.form.text(
-                INPUTS,
-                &format!("{}   ·   {mode}", enabled_names(&self.draft)),
-            )?;
+            self.form
+                .text(INPUTS, &format!("{}\t{mode}", enabled_names(&self.draft)))?;
             if self.tray.available() {
                 self.tray
                     .update(&format!("Kerwham · Capture off\n{mode}"))?;

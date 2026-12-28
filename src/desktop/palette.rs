@@ -111,13 +111,16 @@ impl Fonts {
             _faces: faces,
         })
     }
+    pub(crate) fn handle(&self, index: usize) -> HFONT {
+        self.fonts[index].0
+    }
     pub(crate) fn assign(&self, hwnd: HWND, index: usize) {
         // SAFETY: the owning form outlives the child and retains the font.
         unsafe {
             SendMessageW(
                 hwnd,
                 WM_SETFONT,
-                Some(WPARAM(self.fonts[index].0.0 as usize)),
+                Some(WPARAM(self.handle(index).0 as usize)),
                 None,
             );
         }

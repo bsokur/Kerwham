@@ -75,17 +75,28 @@ impl App {
         let idle = self.worker.is_none();
         let s = &self.draft;
         self.record_controls(self.status.fps != 0 && !self.status.frozen)?;
-        let mic = match &self.mic {
-            Some((_, name)) => name.as_str(),
-            None if s.enabled[1] => "Missing · click to forget",
-            None => "Off",
+        // A selected microphone is an immediate off/revoke action. Only
+        // the off state opens the device menu.
+        let mic = if s.enabled[1] {
+            let action = if s.remembered.mic_id.is_some() {
+                "Forget mic"
+            } else {
+                "Turn off mic"
+            };
+            let device = self
+                .mic
+                .as_ref()
+                .map_or("Unavailable", |(_, name)| name.as_str());
+            format!("{action}   {device}")
+        } else {
+            String::from("Microphone   Off")
         };
         for id in [GAME, APP_GAME] {
             self.form
                 .text(id, &format!("Game audio   {}", on(s.enabled[0])))?;
         }
         for id in [MIC, APP_MIC] {
-            self.form.text(id, &format!("Microphone   {mic}"))?;
+            self.form.text(id, &mic)?;
         }
         self.form.text(
             APP_DISCORD,

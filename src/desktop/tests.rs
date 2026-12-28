@@ -1,6 +1,7 @@
 //! Opt-in tests run on a single interactive thread, with an isolated profile.
 //! No actual game, keyboard input, microphone, Discord or user preferences.
 mod editor;
+mod layout;
 
 use super::*;
 use std::{
