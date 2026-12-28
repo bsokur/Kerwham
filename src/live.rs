@@ -726,7 +726,9 @@ impl<'a> Session<'a> {
                 let (session, game, peers, last_live) = (&mut *self, &game, &peers, &mut last_live);
                 let (heartbeat, still) = (&heartbeat, &still);
                 let mut video = Video {
-                    unit: Vec::with_capacity(4 * MIB),
+                    // Grow on larger access units. PAYLOAD still reserves
+                    // the full 4 MiB ceiling even for a small first IDR.
+                    unit: Vec::with_capacity(64 * 1024),
                     ..Default::default()
                 };
                 let drive = &mut drive;

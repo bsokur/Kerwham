@@ -2,6 +2,7 @@
 //! Only a single immutable SPS/PPS pair is supported for this fixed SDR proof.
 use crate::Error;
 const INVALID: Error = Error::Avc;
+const MAX_SAMPLE: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Avc {
@@ -49,7 +50,7 @@ impl Avc {
     /// Reuse the scratch buffer only after av_write_frame returns.
     pub(crate) fn convert(&mut self, bytes: &[u8], sample: &mut Vec<u8>) -> Result<bool, Error> {
         sample.clear();
-        if bytes.len() > 4 * 1024 * 1024 {
+        if bytes.len() > MAX_SAMPLE {
             return Err(INVALID);
         }
         let mut prefixes = bytes
@@ -91,8 +92,16 @@ impl Avc {
                 6 | 9..=12 => {}
                 _ => return Err(INVALID),
             }
-            if sample.len() + 4 + nal.len() > 4 * 1024 * 1024 {
+            let needed = sample.len() + 4 + nal.len();
+            if needed > MAX_SAMPLE {
                 return Err(INVALID);
+            }
+            // A three-byte start code becomes a four-byte length. Grow for
+            // the converted size and never double past the staging budget.
+            if needed > sample.capacity() {
+                sample
+                    .try_reserve_exact(needed.next_power_of_two() - sample.len())
+                    .map_err(|_| INVALID)?;
             }
             sample.extend_from_slice(&u32::try_from(nal.len()).map_err(|_| INVALID)?.to_be_bytes());
             sample.extend_from_slice(nal);
@@ -129,6 +138,27 @@ mod tests {
             avc.convert(&[0, 0, 1, 104, 3, 0, 0, 1, 65, 5], &mut sample)
                 .is_err()
         );
+        Ok(())
+    }
+    #[test]
+    fn large_keyframes_grow_once_per_size_class_within_the_staging_budget() -> Result<(), Error> {
+        let mut avc = Avc::default();
+        let mut sample = Vec::with_capacity(64 * 1024);
+        avc.convert(START, &mut sample)?;
+        assert_eq!(sample.capacity(), 64 * 1024);
+        let mut keyframe = vec![0, 0, 1, 101];
+        keyframe.resize(100_000, 42);
+        assert!(avc.convert(&keyframe, &mut sample)?);
+        assert_eq!(sample.capacity(), 128 * 1024);
+        assert_eq!(&sample[4..], &keyframe[3..]);
+        avc.convert(START, &mut sample)?;
+        assert_eq!(sample.capacity(), 128 * 1024);
+        keyframe.resize(MAX_SAMPLE - 1, 42);
+        assert!(avc.convert(&keyframe, &mut sample)?);
+        assert_eq!((sample.len(), sample.capacity()), (MAX_SAMPLE, MAX_SAMPLE));
+        keyframe.push(42);
+        assert!(avc.convert(&keyframe, &mut sample).is_err());
+        assert_eq!(sample.capacity(), MAX_SAMPLE);
         Ok(())
     }
     #[test]
