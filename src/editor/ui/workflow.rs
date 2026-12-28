@@ -476,6 +476,88 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     Ok(())
 }
 
+// Time the displayed playhead, excluding initial decoder and endpoint startup.
+// A gap jump alone is insufficient: the old transport could land on the next
+// start immediately and then freeze there until its decoder was ready.
+fn check_joins(
+    app: &mut App,
+    name: &str,
+    play: Instant,
+    during_play: impl FnOnce(&mut App) -> Result<()>,
+) -> Result<()> {
+    let ranges = session(app)?.plan()?.intervals;
+    assert_eq!(ranges.len(), 3);
+    let start = ranges[0].start_us;
+    let end = ranges[2].end_us;
+    pump(app, |a| {
+        a.session.as_ref().is_some_and(|s| s.view.cursor > start)
+    })?;
+    let clock = Instant::now();
+    let first = session(app)?.view.cursor;
+    assert!(first < ranges[0].end_us);
+    eprintln!(
+        "{name} Play to first positive clock update: {:?}",
+        play.elapsed()
+    );
+    during_play(app)?;
+
+    let mut last = first;
+    let mut last_wall = 0;
+    let mut max_gap = [0; 2];
+    let mut max_delay = [0; 2];
+    let mut visited = [true, false, false];
+    let mut updates = 0;
+    while session(app)?.view.playing {
+        let e = app.next()?;
+        app.action(e)?;
+        let wall = clock.elapsed().as_micros() as i64;
+        assert!(wall < 15_000_000);
+        let cursor = session(app)?.view.cursor;
+        assert!(cursor >= last);
+        if cursor == last {
+            continue;
+        }
+        if cursor != end {
+            let index = ranges
+                .iter()
+                .position(|r| (r.start_us..r.end_us).contains(&cursor));
+            visited[index.ok_or(Error::Invalid("Playback entered an excluded section."))?] = true;
+        }
+        let gap = wall - last_wall;
+        for (i, pair) in ranges.windows(2).enumerate() {
+            let (out, back) = (pair[0].end_us, pair[1].start_us);
+            // Include updates immediately before and after each boundary.
+            if last <= back + 80_000 && cursor >= out - 80_000 {
+                let skipped = if last < out && cursor >= back {
+                    back - out
+                } else {
+                    0
+                };
+                max_gap[i] = max_gap[i].max(gap);
+                max_delay[i] = max_delay[i].max(gap - (cursor - last - skipped));
+            }
+        }
+        updates += 1;
+        last = cursor;
+        last_wall = wall;
+    }
+    assert_eq!(last, end);
+    assert_eq!(visited, [true; 3]);
+    let kept = session(app)?.view.selected - (first - start);
+    eprintln!(
+        "{name} first update to EOF: {last_wall} µs wall, {kept} µs kept, {updates} updates, max join gaps {max_gap:?} µs, excess over clock {max_delay:?} µs"
+    );
+    if session(app)?.view.video {
+        let late = session(app)?.late_joins;
+        eprintln!("{name} joins missing a full-quality picture on arrival: {late}");
+        assert_eq!(late, 0);
+    }
+    assert!(updates > 10);
+    assert!(max_gap.iter().all(|&gap| (1..=100_000).contains(&gap)));
+    assert!(last_wall.abs_diff(kept) <= 100_000);
+    Ok(())
+}
+
 #[test]
 #[ignore = "Sunset Sprint via KERWHAM_EDITOR_SAMPLE, local WASAPI and pinned SDK. Silent output only"]
 fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
@@ -520,52 +602,21 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
         Some(Action::Range(3_500_000)),
     )?;
     tap(&mut app, Action::Remove)?;
-    let plan = session(&app)?.plan()?;
-    let intervals = &plan.intervals;
-    assert_eq!(intervals.len(), 3);
     tap(&mut app, Action::First)?;
     let play = Instant::now();
     tap(&mut app, Action::Play)?;
-    pump(&mut app, |a| {
-        a.session.as_ref().is_some_and(|s| s.view.cursor > 0)
+    check_joins(&mut app, "Mixed", play, |app| {
+        pointer(app, Action::Gain(1, 100), Some(Action::Gain(1, 115)))?;
+        tap(app, Action::Mute(2))?;
+        tap(app, Action::Solo(1))?;
+        tap(app, Action::Protect)?;
+        assert!(!session(app)?.view.edit.protect);
+        assert_eq!(session(app)?.plan()?.gains, [0, 115, 0, 0]);
+        assert!(session(app)?.view.playing);
+        tap(app, Action::Solo(1))?;
+        assert_eq!(session(app)?.plan()?.gains, [100, 115, 0, 100]);
+        Ok(())
     })?;
-    eprintln!("Play to first positive clock update: {:?}", play.elapsed());
-    pointer(&mut app, Action::Gain(1, 100), Some(Action::Gain(1, 115)))?;
-    tap(&mut app, Action::Mute(2))?;
-    tap(&mut app, Action::Solo(1))?;
-    tap(&mut app, Action::Protect)?;
-    assert!(!session(&app)?.view.edit.protect);
-    assert_eq!(session(&app)?.plan()?.gains, [0, 115, 0, 0]);
-    assert!(session(&app)?.view.playing);
-    tap(&mut app, Action::Solo(1))?;
-    assert_eq!(session(&app)?.plan()?.gains, [100, 115, 0, 100]);
-    let mut last = session(&app)?.view.cursor;
-    let mut updates = 0;
-    let mut visited = [false; 3];
-    let end = intervals[2].end_us;
-    while session(&app)?.view.playing {
-        let e = app.next()?;
-        app.action(e)?;
-        let cursor = session(&app)?.view.cursor;
-        assert!(cursor >= last);
-        if cursor != end {
-            let index = intervals
-                .iter()
-                .position(|r| (r.start_us..r.end_us).contains(&cursor));
-            visited[index.ok_or(Error::Invalid("Playback entered an excluded section."))?] = true;
-        }
-        assert!(play.elapsed() < Duration::from_secs(15));
-        updates += usize::from(cursor != last);
-        last = cursor;
-    }
-    assert_eq!(last, end);
-    assert_eq!(visited, [true; 3]);
-    eprintln!(
-        "Three ranges {:?} µs, {updates} updates through EOF in {:?}",
-        session(&app)?.view.selected,
-        play.elapsed()
-    );
-    assert!(updates > 10);
     pump(&mut app, |a| {
         a.session
             .as_ref()
@@ -582,6 +633,18 @@ fn inline_playback_drags_and_live_mix_follow_the_same_clock() -> Result<()> {
     assert_eq!(session(&app)?.view.edit.cuts.len(), 1);
     tap(&mut app, Action::Restore)?;
     assert!(session(&app)?.view.edit.cuts.is_empty());
+    // The combined path must also keep up when both decoders seek past
+    // their current windows. Each gap spans three seconds (180 pictures).
+    tap(&mut app, Action::Reset)?;
+    for (start, end) in [(1_000_000, 4_000_000), (5_000_000, 8_000_000)] {
+        mark_removal(&mut app, start, end)?;
+        tap(&mut app, Action::Remove)?;
+    }
+    tap(&mut app, Action::First)?;
+    let play = Instant::now();
+    tap(&mut app, Action::Play)?;
+    check_joins(&mut app, "Mixed long cuts", play, |_| Ok(()))?;
+    tap(&mut app, Action::Reset)?;
     tap(&mut app, Action::Play)?;
     pointer(&mut app, Action::Seek(0), Some(Action::Seek(3_500_000)))?;
     assert!(session(&app)?.view.playing);
@@ -621,8 +684,8 @@ fn keyboard_plays_standalone_video_and_audio_to_the_out_point() -> Result<()> {
     fs::create_dir(&folder)?;
     let _scratch = Scratch(folder.clone());
     for (name, pattern, codec) in [
-        ("silent.mp4", "testsrc2=s=160x90:r=25:d=1", "libx264"),
-        ("sound.wav", "anullsrc=r=44100:cl=mono:d=1", "pcm_s16le"),
+        ("silent.mp4", "testsrc2=s=160x90:r=25:d=4", "libx264"),
+        ("sound.wav", "anullsrc=r=44100:cl=mono:d=4", "pcm_s16le"),
     ] {
         let file = folder.join(name);
         let mut args = Vec::from(
@@ -638,6 +701,10 @@ fn keyboard_plays_standalone_video_and_audio_to_the_out_point() -> Result<()> {
         pump(&mut app, |a| a.session.is_some())?;
         let video = session(&app)?.view.video;
         assert_eq!(video, name == "silent.mp4");
+        if !video {
+            tap(&mut app, Action::Monitor)?;
+            assert!(session(&app)?.view.monitor_muted);
+        }
         key(&mut app, VK_RIGHT)?;
         key(&mut app, VK_I)?;
         assert_eq!(
@@ -656,6 +723,17 @@ fn keyboard_plays_standalone_video_and_audio_to_the_out_point() -> Result<()> {
         })?;
         assert_eq!(session(&app)?.view.cursor, end);
         assert_eq!(session(&app)?.view.frame.is_some(), video);
+        // Cross both the two-second PCM window and the 60-frame video seek
+        // threshold, then skip a small gap within the next decode.
+        tap(&mut app, Action::Reset)?;
+        for (start, end) in [(400_000, 2_920_000), (3_320_000, 3_600_000)] {
+            mark_removal(&mut app, start, end)?;
+            tap(&mut app, Action::Remove)?;
+        }
+        key(&mut app, VK_HOME)?;
+        let play = Instant::now();
+        key(&mut app, VK_SPACE)?;
+        check_joins(&mut app, name, play, |_| Ok(()))?;
         pump(&mut app, |a| {
             a.session
                 .as_ref()

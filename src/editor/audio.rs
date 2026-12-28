@@ -1,4 +1,4 @@
-//! Preview uses a source-time sample cursor, independent of the UI timer.
+//! One gapless output sample cursor maps back to the retained source intervals.
 //! The UI replaces pending commands. One worker owns WASAPI and the PCM cache.
 //! No transport lock is held during decoding, native calls or joins.
 mod cache;
@@ -8,8 +8,10 @@ mod tests;
 
 use crate::{Error, Result, work::Clip};
 use cache::Cache;
+use kerwham::edit::{Interval, MAX_CUTS};
 use output::Output;
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
@@ -18,6 +20,7 @@ use std::{
 const SOURCES: usize = kerwham::Source::ALL.len();
 const RATE: usize = 48_000;
 const QUEUE: usize = RATE / 25; // At most 40 ms of already mixed sound.
+const LOOKAHEAD: usize = RATE / 4; // 250 ms of separate tracks, even across cuts.
 const FRAME: usize = 2 * size_of::<f32>();
 
 // Match the absolute rounding used by edit::resolve. Inspection limits source
@@ -68,7 +71,7 @@ impl Mix {
 
 enum Action {
     Prepare(i64),
-    Play(i64, i64),
+    Play(Arc<[Interval]>),
     Pause,
     Quit,
 }
@@ -116,8 +119,8 @@ impl Player {
         }
     }
 
-    pub(super) fn play(&mut self, start_us: i64, end_us: i64) {
-        self.command(Action::Play(start_us, end_us));
+    pub(super) fn play(&mut self, parts: Arc<[Interval]>) {
+        self.command(Action::Play(parts));
     }
 
     /// Stop any old transport and warm PCM while the first picture decodes.
@@ -158,39 +161,113 @@ impl Drop for Player {
 }
 
 struct Playback {
-    start_us: i64,
+    parts: Arc<[Interval]>,
     end_us: i64,
-    cursor: usize,
+    submitted: usize,
+    // Keep the originals separate until the last moment for live gain and mute.
+    ready: VecDeque<[u8; FRAME * SOURCES]>,
     attenuation: f32,
 }
 
 impl Playback {
-    fn tick(&mut self, cache: &mut Cache, output: &mut Output, mix: Mix) -> Result<Option<i64>> {
-        let padding = output.padding()?;
-        let played = self.cursor.saturating_sub(padding);
-        let end = sample(self.end_us);
-        if played >= end {
-            return Ok(Some(self.end_us));
+    fn new(parts: Arc<[Interval]>) -> Self {
+        Self {
+            end_us: parts.last().map_or(0, |p| p.end_us),
+            parts,
+            submitted: 0,
+            ready: VecDeque::with_capacity(LOOKAHEAD),
+            attenuation: 1.,
         }
-        let available = output
-            .capacity()
-            .saturating_sub(padding)
-            .min(end - self.cursor);
-        let stride = cache.stride();
-        if available > 0
-            && let Some(data) = cache.read(self.cursor, available, end)?
+    }
+
+    fn validate(&self, duration: i64) -> Result<()> {
+        if !(1..=MAX_CUTS + 1).contains(&self.parts.len())
+            || self.parts.iter().any(|p| {
+                p.start_us < 0
+                    || p.start_us >= p.end_us
+                    || p.end_us > duration
+                    || p.start_sample < 0
+                    || p.start_sample >= p.end_sample
+                    || p.end_sample > sample(duration) as i64
+            })
+            || self
+                .parts
+                .windows(2)
+                .any(|w| w[0].end_us > w[1].start_us || w[0].end_sample > w[1].start_sample)
         {
-            let frames = data.len() / stride;
-            let mut buffer = [[0_i16; 2]; QUEUE];
-            for (dest, src) in buffer.iter_mut().zip(data.chunks_exact(stride)) {
-                *dest = mix.stereo(src, &mut self.attenuation);
-            }
-            output.write(&buffer[..frames])?;
-            self.cursor += frames;
+            return Err(Error::Invalid("Choose a valid preview range."));
         }
-        // Hold source time during a cache miss. Never advance by wall time.
-        Ok((self.cursor > sample(self.start_us))
-            .then(|| micros(played).clamp(self.start_us, self.end_us - 1)))
+        Ok(())
+    }
+
+    // Source sample numbers can jump at every join. Subtract WASAPI padding
+    // in *output* samples before mapping, even when it spans several joins.
+    fn source(&self, mut offset: usize) -> Option<(Interval, usize)> {
+        for part in self.parts.iter() {
+            let frames = (part.end_sample - part.start_sample) as usize;
+            if offset < frames {
+                return Some((*part, part.start_sample as usize + offset));
+            }
+            offset -= frames;
+        }
+        None
+    }
+
+    fn position(&self, padding: usize) -> i64 {
+        self.source(self.submitted.saturating_sub(padding))
+            .map_or(self.end_us, |(part, pos)| {
+                micros(pos).clamp(part.start_us, part.end_us - 1)
+            })
+    }
+
+    fn wanted(&self) -> Option<(usize, usize)> {
+        let space = LOOKAHEAD - self.ready.len();
+        if space == 0 {
+            return None;
+        }
+        let (part, pos) = self.source(self.submitted + self.ready.len())?;
+        Some((pos, space.min(part.end_sample as usize - pos)))
+    }
+
+    fn append(&mut self, data: &[u8], stride: usize) {
+        self.ready.extend(data.chunks_exact(stride).map(|src| {
+            let mut frame = [0; FRAME * SOURCES];
+            frame[..stride].copy_from_slice(src);
+            frame
+        }));
+    }
+
+    fn render(&mut self, mix: Mix, buffer: &mut [[i16; 2]]) -> usize {
+        let count = buffer.len().min(self.ready.len());
+        for (dest, src) in buffer.iter_mut().zip(self.ready.drain(..count)) {
+            *dest = mix.stereo(&src, &mut self.attenuation);
+        }
+        self.submitted += count;
+        count
+    }
+
+    fn tick(&mut self, cache: &mut Cache, output: &mut Output, mix: Mix) -> Result<Option<i64>> {
+        let stride = cache.stride();
+        while let Some((pos, count)) = self.wanted() {
+            let Some(data) = cache.read(pos, count, &self.parts)? else {
+                // Prime the short lead before the first device write. Later
+                // misses can use staged PCM as the next window decodes.
+                if self.submitted == 0 {
+                    return Ok(None);
+                }
+                break;
+            };
+            self.append(data, stride);
+        }
+        let padding = output.padding()?;
+        let time = self.position(padding);
+        let available = output.capacity().saturating_sub(padding);
+        let mut buffer = [[0_i16; 2]; QUEUE];
+        let frames = self.render(mix, &mut buffer[..available]);
+        if frames > 0 {
+            output.write(&buffer[..frames])?;
+        }
+        Ok(Some(time))
     }
 }
 
@@ -221,13 +298,8 @@ fn run(duration: i64, mut cache: Cache, control: &Mutex<State>) {
                 output = None;
                 continue;
             }
-            Some(Action::Play(start_us, end_us)) => {
-                playback = Some(Playback {
-                    start_us,
-                    end_us,
-                    cursor: sample(start_us.clamp(0, duration)),
-                    attenuation: 1.,
-                });
+            Some(Action::Play(parts)) => {
+                playback = Some(Playback::new(parts));
                 output = None;
             }
             None => {}
@@ -237,13 +309,8 @@ fn run(duration: i64, mut cache: Cache, control: &Mutex<State>) {
             continue;
         };
         let result = (|| {
-            if current.start_us < 0
-                || current.end_us > duration
-                || current.start_us >= current.end_us
-            {
-                return Err(Error::Invalid("Choose a valid preview range."));
-            }
             if output.is_none() {
+                current.validate(duration)?;
                 output = Some(Output::open()?);
                 // Opening the endpoint may be slower than a quick seek or
                 // pause. Check the latest command and gains before writing.

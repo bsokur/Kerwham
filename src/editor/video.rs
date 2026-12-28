@@ -10,10 +10,11 @@ mod tests;
 pub(super) use overview::Overview;
 
 use crate::{Error, Job, Result, render, work::Clip};
-use kerwham::edit::Frame as Picture;
+use kerwham::edit::{Frame as Picture, Interval};
 use std::{
     ffi::OsString,
     io::Read,
+    ops::Range,
     sync::{
         Arc,
         mpsc::{self, Receiver, SyncSender},
@@ -22,7 +23,12 @@ use std::{
 };
 
 const BYTES: usize = 640 * 360 * 4;
-const BACKLOG: usize = 4;
+// One third of a second at 60 fps. Across all parts we retain at most this
+// many queued pictures, one lookahead and one in the pipe reader.
+const BACKLOG: usize = 20;
+// For short gaps keep the codec warm and skip scaling or piping the unwanted
+// pictures. A longer gap warrants a fresh demuxer seek instead.
+const MAX_SKIP: usize = 60;
 
 pub(super) struct Frame {
     /// Top-down BGRA, scaled to fit 640 × 360 with black padding.
@@ -58,12 +64,35 @@ impl<T: Send + 'static> Decode<T> {
     }
 }
 
-type Timed = (usize, Frame);
+struct Timed {
+    index: usize,
+    part_end: usize,
+    frame: Frame,
+}
 
-#[derive(Clone, Copy)]
-struct Request {
-    first: usize,
-    playing: bool,
+fn take_due(rx: &Receiver<Timed>, next: &mut Option<Timed>, now: usize) -> Option<Frame> {
+    let mut due = None;
+    // One lookahead plus the bounded backlog. Do not starve mouse input.
+    for _ in 0..=BACKLOG {
+        let Some(timed) = next.take().or_else(|| rx.try_recv().ok()) else {
+            break;
+        };
+        if timed.index > now {
+            *next = Some(timed);
+            break;
+        }
+        // A late decoder must never repaint the preceding part after a
+        // clock jump. Keep any provisional preview until this part arrives.
+        if now < timed.part_end {
+            due = Some(timed.frame);
+        }
+    }
+    due
+}
+
+enum Request {
+    Seek(Range<usize>),
+    Play(Arc<[Interval]>),
 }
 
 pub(super) struct Preview {
@@ -144,7 +173,18 @@ impl Preview {
     /// Nonblocking. A later seek before the next poll replaces this request.
     pub fn seek(&mut self, us: i64, playing: bool) {
         self.retire();
-        self.pending = picture(&self.clip.media.video, us).map(|first| Request { first, playing });
+        let table = &self.clip.media.video;
+        self.pending = picture(table, us).map(|first| {
+            let end = if playing { table.len() } else { first + 1 };
+            Request::Seek(first..end)
+        });
+    }
+
+    /// Queue the remaining edit once. The decoder can then run ahead into the
+    /// next part before the output clock reaches a cut.
+    pub fn play(&mut self, parts: Arc<[Interval]>) {
+        self.retire();
+        self.pending = (!self.clip.media.video.is_empty()).then_some(Request::Play(parts));
     }
 
     /// Advance only to the latest picture due at the supplied source clock.
@@ -164,19 +204,7 @@ impl Preview {
         let Some(now) = picture(&self.clip.media.video, us) else {
             return Ok(None);
         };
-        let mut due = None;
-        // One lookahead plus the bounded backlog. Do not starve mouse input.
-        for _ in 0..=BACKLOG {
-            let Some((index, frame)) = self.next.take().or_else(|| rx.try_recv().ok()) else {
-                break;
-            };
-            if index > now {
-                self.next = Some((index, frame));
-                break;
-            }
-            due = Some(frame);
-        }
-        Ok(due)
+        Ok(take_due(rx, &mut self.next, now))
     }
 }
 
@@ -252,8 +280,36 @@ fn video_output(args: &mut Vec<OsString>, filter: &str, pixels: &str) {
 }
 
 fn stream(clip: &Clip, request: Request, tx: SyncSender<Timed>, job: &Job) -> Result<()> {
+    let edited = matches!(request, Request::Play(_));
+    let parts: Vec<_> = match request {
+        Request::Seek(range) => std::iter::once(range).collect(),
+        Request::Play(parts) => parts.iter().map(|part| part.first..part.last).collect(),
+    };
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|r| r.is_empty() || r.end > clip.media.video.len())
+        || parts.windows(2).any(|p| p[0].end > p[1].start)
+    {
+        return Err(Error::Invalid("Choose a valid video preview range."));
+    }
+    // Reuse one bounded output queue, even across seeks. Job::stream joins
+    // its readers and reaps the previous child before we start the next.
+    for group in parts.chunk_by(|left, right| right.start - left.end <= MAX_SKIP) {
+        stream_group(clip, group, edited, tx.clone(), job)?;
+    }
+    Ok(())
+}
+
+fn stream_group(
+    clip: &Clip,
+    group: &[Range<usize>],
+    edited: bool,
+    tx: SyncSender<Timed>,
+    job: &Job,
+) -> Result<()> {
     let table = &clip.media.video;
-    let first = request.first;
+    let first = group.first().ok_or(Error::Worker)?.start;
     let mut args = if first == 0 {
         input(clip, &[])?
     } else {
@@ -263,23 +319,38 @@ fn stream(clip: &Clip, request: Request, tx: SyncSender<Timed>, job: &Job) -> Re
         let offset = previous.end_us - (previous.end_us - previous.start_us) / 4;
         input(clip, &["-ss".into(), format!("{offset}us").into()])?
     };
-    let end = if request.playing {
-        table.len()
-    } else {
-        args.extend(["-frames:v".into(), "1".into()]);
-        first + 1
-    };
-    video_output(
-        &mut args,
+    let count: usize = group.iter().map(Range::len).sum();
+    args.extend(["-frames:v".into(), count.to_string().into()]);
+    let mut filter = String::new();
+    if group.len() > 1 {
+        // n is relative to the first picture after FFmpeg's accurate seek.
+        let keep = group
+            .iter()
+            .map(|r| format!("between(n,{},{})", r.start - first, r.end - first - 1))
+            .collect::<Vec<_>>()
+            .join("+");
+        filter = format!("select='{keep}',");
+    }
+    filter.push_str(
         "scale=640:360:force_original_aspect_ratio=decrease:reset_sar=1:flags=fast_bilinear,pad=640:360:(ow-iw)/2:(oh-ih)/2",
-        "bgra",
     );
+    video_output(&mut args, &filter, "bgra");
+    let ranges = group.to_vec();
     job.stream(&args, move |mut stdout| {
-        for index in first..end {
-            let mut pixels = vec![0; BYTES];
-            stdout.read_exact(&mut pixels)?;
-            tx.send((index, Frame { pixels }))
+        for part in ranges {
+            // Only edited playback has discontinuities. A still requested at
+            // out-1 remains valid when the playhead rests on the exclusive out.
+            let part_end = if edited { part.end } else { usize::MAX };
+            for index in part {
+                let mut pixels = vec![0; BYTES];
+                stdout.read_exact(&mut pixels)?;
+                tx.send(Timed {
+                    index,
+                    part_end,
+                    frame: Frame { pixels },
+                })
                 .map_err(|_| Error::Cancelled)?;
+            }
         }
         if stdout.read(&mut [0])? != 0 {
             return Err(Error::Invalid(

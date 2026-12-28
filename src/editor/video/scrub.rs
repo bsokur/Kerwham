@@ -54,6 +54,14 @@ impl Cache {
         (self.strip.get().is_some(), n)
     }
 
+    /// Playback can use a lower resolution on a slow join, but the source
+    /// frame must match. Sparse scrub slots may be on the far side of a cut.
+    pub fn has_frame(&self, start_us: i64) -> bool {
+        self.slots
+            .binary_search_by_key(&start_us, |s| s.start)
+            .is_ok_and(|i| self.slots[i].image.get().is_some())
+    }
+
     pub fn at(&self, us: i64) -> Option<&[u8]> {
         let n = self.slots.partition_point(|s| s.start <= us);
         self.slots
@@ -124,6 +132,9 @@ mod tests {
             .set(Box::new([1]))
             .map_err(|_| Error::Worker)?;
         assert_eq!(cache.at(at - 1), Some([1].as_slice()));
+        assert!(cache.has_frame(0));
+        assert!(!cache.has_frame(at - 1));
+        assert!(!cache.has_frame(at));
         assert_eq!(cache.at(at), None);
         assert_eq!(cache.progress(), (false, 1));
         cache.strip.set(Arc::default()).map_err(|_| Error::Worker)?;
@@ -133,6 +144,7 @@ mod tests {
             .set(Box::new([2]))
             .map_err(|_| Error::Worker)?;
         assert_eq!(cache.at(at), Some([2].as_slice()));
+        assert!(cache.has_frame(at));
         assert_eq!(cache.progress(), (true, 2));
         Ok(())
     }

@@ -7,6 +7,64 @@ use std::{
     time::Instant,
 };
 
+fn part(start: usize, end: usize) -> Interval {
+    Interval {
+        start_us: micros(start),
+        end_us: micros(end),
+        start_sample: start as i64,
+        end_sample: end as i64,
+        first: 0,
+        last: 0,
+    }
+}
+
+#[test]
+fn one_submission_spans_multiple_cuts_and_padding_tracks_the_audible_sample() -> Result<()> {
+    let parts = [part(48, 50), part(96, 97), part(240_000, 240_003)];
+    let mut player = Playback::new(parts.into());
+    player.validate(6_000_000)?;
+    // Synthetic PCM markers are indexed by absolute source sample. A read
+    // across a cut includes a different marker and fails the output check.
+    while let Some((first, count)) = player.wanted() {
+        let frames: Vec<_> = (first..first + count)
+            .flat_map(|i| [(i % 101) as f32 / 32767.; 2])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        player.append(&frames, FRAME);
+    }
+    let mut output = [[-1_i16; 2]; 7];
+    assert_eq!(player.render(Mix::new(&[100], false), &mut output), 6);
+    let expected = [48, 49, 96, 240_000, 240_001, 240_002];
+    for (i, source) in expected.into_iter().enumerate() {
+        assert_eq!(output[i], [(source % 101) as i16; 2]);
+        assert_eq!(player.position(6 - i), micros(source));
+    }
+    assert_eq!(output[6], [-1; 2]);
+    assert_eq!(player.position(0), parts[2].end_us);
+    assert_eq!(cache::next_window(&parts, 49), Some(49));
+    assert_eq!(cache::next_window(&parts, 50), Some(96));
+    assert_eq!(cache::next_window(&parts, 96_000), Some(240_000));
+    assert_eq!(cache::next_window(&parts, 240_003), None);
+    Ok(())
+}
+
+#[test]
+fn staged_audio_stays_bounded_and_live_gains_apply_at_submission() -> Result<()> {
+    let mut player = Playback::new([part(0, RATE)].into());
+    player.validate(1_000_000)?;
+    assert_eq!(player.wanted(), Some((0, LOOKAHEAD)));
+    let data = 0.25_f32.to_le_bytes().repeat(2 * LOOKAHEAD);
+    player.append(&data, FRAME);
+    assert_eq!(player.wanted(), None);
+    let mut buffer = [[0; 2]; QUEUE];
+    assert_eq!(player.render(Mix::new(&[200], true), &mut buffer), QUEUE);
+    assert_eq!(buffer, [[16384; 2]; QUEUE]);
+    assert_eq!(player.wanted(), Some((LOOKAHEAD, QUEUE)));
+    assert_eq!(player.render(Mix::new(&[0], true), &mut buffer), QUEUE);
+    assert_eq!(buffer, [[0; 2]; QUEUE]);
+    Ok(())
+}
+
 #[test]
 fn changes_take_effect_on_the_next_frame_without_including_muted_tracks() {
     let frame: Vec<_> = [
@@ -58,7 +116,7 @@ fn peaks(cache: &mut Cache, mut position: usize, end: usize) -> Result<Vec<f32>>
     let deadline = Instant::now() + Duration::from_secs(15);
     while position < end {
         assert!(Instant::now() < deadline);
-        if let Some(data) = cache.read(position, end - position, end)? {
+        if let Some(data) = cache.read(position, end - position, &[])? {
             assert!(!data.is_empty());
             for frame in data.chunks_exact(stride) {
                 for (src, peak) in frame.as_chunks::<FRAME>().0.iter().zip(&mut peaks) {
@@ -160,7 +218,7 @@ fn muted_wasapi_seeks_drains_and_restarts() -> Result<()> {
     player.set_gains(&[0; SOURCES], true);
     let started = Instant::now();
     let deadline = started + Duration::from_secs(30);
-    player.play(0, 2_000_000);
+    player.play([part(0, 2 * RATE)].into());
     while player.position()?.is_none() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
@@ -172,7 +230,7 @@ fn muted_wasapi_seeks_drains_and_restarts() -> Result<()> {
         thread::sleep(Duration::from_millis(220));
         assert_eq!(player.position()?, None);
         let before = Instant::now();
-        player.play(start, end);
+        player.play([part(sample(start), sample(end))].into());
         let mut previous = start;
         let mut first = true;
         loop {
@@ -191,9 +249,57 @@ fn muted_wasapi_seeks_drains_and_restarts() -> Result<()> {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(before.elapsed().as_micros() + 50_000 >= (end - start) as u128);
-        player.play(start, end);
+        player.play([part(sample(start), sample(end))].into());
         player.pause();
         assert_eq!(player.position()?, None);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Windows playback device and KERWHAM_EDITOR_SAMPLE. Sends silence only"]
+fn one_muted_stream_crosses_distant_source_windows() -> Result<()> {
+    let mut player = Player::new(fixture()?)?;
+    player.set_gains(&[0; SOURCES], true);
+    let parts = [(0, 1), (4, 5), (8, 9)].map(|(a, b)| part(a * RATE, b * RATE));
+    let start = Instant::now();
+    player.play(parts.into());
+    let mut seen = [false; 3];
+    let mut previous = 0;
+    let mut first = None;
+    let mut last_change = start;
+    let mut longest = Duration::ZERO;
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        if let Some(pos) = player.position()? {
+            let time = Instant::now();
+            if first.is_none() {
+                first = Some(time);
+                last_change = time;
+            }
+            assert!(pos >= previous);
+            if pos != previous {
+                longest = longest.max(time - last_change);
+                last_change = time;
+            }
+            previous = pos;
+            if pos == parts[2].end_us {
+                break;
+            }
+            let i = parts
+                .iter()
+                .position(|p| (p.start_us..p.end_us).contains(&pos))
+                .ok_or(Error::Worker)?;
+            seen[i] = true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(seen, [true; 3]);
+    let elapsed = first.ok_or(Error::Worker)?.elapsed();
+    eprintln!(
+        "WASAPI across two 3 s cuts: {elapsed:?} for 3 s from first report, longest time between position changes {longest:?}"
+    );
+    assert!((Duration::from_millis(2950)..=Duration::from_millis(3100)).contains(&elapsed));
+    assert!(longest < Duration::from_millis(100));
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! decoder. Retain independent float stereo samples to remix on demand.
 use super::{FRAME, RATE, micros, sample};
 use crate::{Error, Job, Result, Tool, render, work::Clip};
+use kerwham::edit::Interval;
 use std::{
     ffi::OsString,
     sync::Arc,
@@ -84,7 +85,7 @@ impl Cache {
         &mut self,
         cursor: usize,
         count: usize,
-        end: usize,
+        parts: &[Interval],
     ) -> Result<Option<&[u8]>> {
         let stride = self.stride();
         let next = self.first + self.pcm.len() / stride;
@@ -101,14 +102,25 @@ impl Cache {
             self.first = ready.first;
         }
         let next = self.first + self.pcm.len() / stride;
-        if next < end && self.pending.as_ref().is_none_or(|p| p.first != next) {
+        // Prefetch the first sample still needed beyond this source window.
+        // A long deletion may cover several complete windows.
+        if let Some(first) = next_window(parts, next)
+            && self.pending.as_ref().is_none_or(|p| p.first != first)
+        {
             self.pending = None;
-            self.pending = Some(Decode::start(Arc::clone(&self.clip), next)?);
+            self.pending = Some(Decode::start(Arc::clone(&self.clip), first)?);
         }
         let start = (cursor - self.first) * stride;
         let limit = (start + count * stride).min(self.pcm.len());
         Ok(Some(&self.pcm[start..limit]))
     }
+}
+
+pub(super) fn next_window(parts: &[Interval], end: usize) -> Option<usize> {
+    parts
+        .iter()
+        .find(|p| p.end_sample as usize > end)
+        .map(|p| end.max(p.start_sample as usize))
 }
 
 fn decode(clip: &Clip, job: &Job, first: usize) -> Result<Vec<u8>> {

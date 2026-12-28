@@ -254,10 +254,57 @@ impl View {
 }
 
 struct Transport {
-    end: i64,
-    origin: i64,
+    // One immutable itinerary for the entire play gesture. Neither media
+    // worker needs the window thread to signal when the next part starts.
+    parts: Arc<[Interval]>,
     // Video-only clips have no endpoint clock. Anchor them on first paintable frame.
     started: Option<Instant>,
+    waiting_for_picture: bool,
+}
+
+impl Transport {
+    fn new(mut parts: Vec<Interval>, media: &Media, cursor: i64) -> Result<Self> {
+        // A cursor inside a cut starts at the next kept frame. At EOF, replay
+        // the whole edit. A mid-frame resume keeps the picture under the cursor.
+        let skipped = parts.partition_point(|part| part.end_us <= cursor);
+        if skipped < parts.len() {
+            parts.drain(..skipped);
+            let first = &mut parts[0];
+            if cursor > first.start_us {
+                first.start_us = cursor;
+                first.first = media.video.partition_point(|frame| frame.end_us <= cursor);
+                // Match edit::resolve's absolute 48 kHz clock. Even a seek
+                // within half a sample of the end stays inside this part.
+                let sample = (cursor * 48 + 500) / 1000;
+                first.start_sample = sample.min(first.end_sample - 1).max(first.start_sample);
+            }
+        }
+        if parts.is_empty() {
+            return Err(Error::Worker);
+        }
+        Ok(Self {
+            parts: parts.into(),
+            started: None,
+            waiting_for_picture: false,
+        })
+    }
+
+    fn end(&self) -> i64 {
+        self.parts[self.parts.len() - 1].end_us
+    }
+
+    // Convert a single elapsed time to source time. Carry overshoot through
+    // every join, including multiple short parts crossed in one timer tick.
+    fn source_time(&self, mut elapsed: i64) -> i64 {
+        for part in self.parts.iter() {
+            let duration = part.end_us - part.start_us;
+            if elapsed < duration {
+                return part.start_us + elapsed;
+            }
+            elapsed -= duration;
+        }
+        self.end()
+    }
 }
 
 pub(super) struct Session {
@@ -266,6 +313,8 @@ pub(super) struct Session {
     preview: video::Preview,
     audio: Option<audio::Player>,
     transport: Option<Transport>,
+    #[cfg(test)]
+    pub(super) late_joins: usize,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
     drag: Option<Drag>,
@@ -335,6 +384,8 @@ impl Session {
             preview,
             audio,
             transport: None,
+            #[cfg(test)]
+            late_joins: 0,
             undo: VecDeque::new(),
             redo: Vec::new(),
             drag: None,
@@ -438,35 +489,23 @@ impl Session {
         };
     }
 
-    fn begin(&mut self, range: Interval, t: i64) {
-        let start = t.max(range.start_us);
+    fn play(&mut self) -> Result<()> {
+        let transport = Transport::new(self.plan()?.intervals, &self.clip.media, self.view.cursor)?;
+        let start = transport.parts[0].start_us;
         self.view.cursor = start;
         self.view.viewport.reveal(start, self.view.duration);
         self.view.playing = true;
-        self.preview.seek(start, true);
+        if self.view.video {
+            self.preview.play(Arc::clone(&transport.parts));
+        }
         if let Some(player) = &mut self.audio {
             if self.view.video {
                 player.prepare(start);
             } else {
-                player.play(start, range.end_us);
+                player.play(Arc::clone(&transport.parts));
             }
         }
-        self.transport = Some(Transport {
-            end: range.end_us,
-            origin: start,
-            started: None,
-        });
-    }
-
-    fn play(&mut self) -> Result<()> {
-        let plan = self.plan()?;
-        let t = self.view.cursor;
-        let first = plan.intervals.first().ok_or(Error::Worker)?;
-        if let Some(range) = range_at(&plan.intervals, t) {
-            self.begin(range, t);
-        } else {
-            self.begin(*first, first.start_us);
-        }
+        self.transport = Some(transport);
         Ok(())
     }
 
@@ -493,21 +532,22 @@ impl Session {
             };
             t
         } else if let Some(anchor) = transport.started {
-            transport.origin + anchor.elapsed().as_micros() as i64
+            transport.source_time(anchor.elapsed().as_micros() as i64)
         } else {
             return Ok(false);
         };
-        let end = transport.end;
+        let end = transport.end();
         if now >= end {
             self.view.cursor = end;
-            if let Some(next) = range_at(&self.plan()?.intervals, end) {
-                self.begin(next, next.start_us);
-            } else {
-                self.pause();
-                // The end is exclusive. Leave the last included picture visible.
-                self.preview.seek(end - 1, false);
-            }
+            self.pause();
+            // The end is exclusive. Leave the last included picture visible.
+            self.preview.seek(end - 1, false);
         } else {
+            if self.view.video
+                && range_at(&transport.parts, self.view.cursor).is_some_and(|r| now >= r.end_us)
+            {
+                transport.waiting_for_picture = true;
+            }
             self.view.cursor = now;
         }
         self.view
@@ -517,6 +557,8 @@ impl Session {
     }
 
     pub fn tick(&mut self) -> Result<bool> {
+        #[cfg(test)]
+        let previous = self.view.cursor;
         let mut dirty = match self.advance() {
             Ok(value) => value,
             Err(e) => {
@@ -539,19 +581,44 @@ impl Session {
             Ok(Some(frame)) => {
                 self.view.scrub = None;
                 self.view.frame = Some(frame);
-                if let Some(t) = &mut self.transport
-                    && t.started.is_none()
-                {
-                    // A seek can need an entire GOP of preroll. Anchor playback
-                    // only when its first retained picture is ready.
-                    t.started = Some(Instant::now());
-                    if let Some(player) = &mut self.audio {
-                        player.play(t.origin, t.end);
+                if let Some(t) = &mut self.transport {
+                    t.waiting_for_picture = false;
+                    if t.started.is_none() {
+                        // Only the first picture gates sound. All subsequent
+                        // parts share the same output stream and clock.
+                        t.started = Some(Instant::now());
+                        if let Some(player) = &mut self.audio {
+                            player.play(Arc::clone(&t.parts));
+                        }
                     }
                 }
                 dirty = true;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(t) = &self.transport
+                    && t.waiting_for_picture
+                {
+                    #[cfg(test)]
+                    if range_at(&t.parts, previous).is_some_and(|r| target >= r.end_us) {
+                        self.late_joins += 1;
+                    }
+                    // A slow seek must never stall the audio clock. Only use
+                    // a cached picture at the exact current source frame. An
+                    // approximate thumbnail could show a discarded section.
+                    let table = &self.clip.media.video;
+                    let frame = table.partition_point(|f| f.end_us <= target);
+                    self.view.scrub = self
+                        .view
+                        .cache
+                        .as_ref()
+                        .filter(|cache| {
+                            table
+                                .get(frame)
+                                .is_some_and(|f| cache.has_frame(f.start_us))
+                        })
+                        .cloned();
+                }
+            }
             Err(e) => {
                 self.pause();
                 return Err(e);
@@ -1052,6 +1119,53 @@ mod tests {
                 media.video[range.last - 1].start_us
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn one_clock_preserves_overshoot_across_cuts_and_mid_frame_resumes() -> Result<()> {
+        let mut m = media();
+        m.audio.clear();
+        let mut edit = Edit::new(&m);
+        edit.insert_cut((300_000, 500_000))?;
+        edit.insert_cut((600_000, 800_000))?;
+        let parts = edit.plan(&m)?.intervals;
+        let clock = Transport::new(parts.clone(), &m, 120_000)?;
+        assert_eq!(
+            (clock.parts[0].first, clock.parts[0].start_sample),
+            (1, 5760)
+        );
+        for (elapsed, expected) in [
+            (0, 120_000),
+            (179_999, 299_999),
+            (180_000, 500_000),
+            (180_001, 500_001),
+            (280_000, 800_000),
+            (292_345, 812_345),
+            (480_000, 1_000_000),
+            (500_000, 1_000_000),
+        ] {
+            assert_eq!(clock.source_time(elapsed), expected);
+        }
+        let after = Transport::new(parts.clone(), &m, 312_000)?;
+        assert_eq!(&*after.parts, &parts[1..]);
+        let again = Transport::new(parts.clone(), &m, m.duration_us)?;
+        assert_eq!(&*again.parts, parts.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn audio_resume_never_starts_outside_the_last_kept_sample() -> Result<()> {
+        let mut m = media();
+        m.video.clear();
+        let mut edit = Edit::new(&m);
+        edit.insert_cut((200_000, 800_000))?;
+        let parts = edit.plan(&m)?.intervals;
+        let resumed = Transport::new(parts.clone(), &m, 199_999)?;
+        assert_eq!(resumed.parts[0].start_sample, 9599);
+        assert_eq!(resumed.parts[1], parts[1]);
+        let next = Transport::new(parts.clone(), &m, 200_000)?;
+        assert_eq!(&*next.parts, &parts[1..]);
         Ok(())
     }
 

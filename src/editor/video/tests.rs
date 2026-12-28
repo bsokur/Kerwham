@@ -6,6 +6,40 @@ use std::{
 };
 
 #[test]
+fn late_pictures_do_not_cross_part_boundaries() -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(BACKLOG);
+    let mut next = None;
+    let send = |index, part_end| {
+        tx.send(Timed {
+            index,
+            part_end,
+            frame: Frame {
+                pixels: vec![index as u8],
+            },
+        })
+        .map_err(|_| Error::Worker)
+    };
+    send(4, 6)?;
+    send(5, 6)?;
+    assert!(take_due(&rx, &mut next, 3).is_none());
+    // Both the held picture and the channel still belong to the old part.
+    assert!(take_due(&rx, &mut next, 80).is_none());
+    send(80, 83)?;
+    send(81, 83)?;
+    send(245, 246)?;
+    assert_eq!(
+        take_due(&rx, &mut next, 81).ok_or(Error::Worker)?.pixels,
+        [81]
+    );
+    assert!(take_due(&rx, &mut next, 82).is_none());
+    assert_eq!(
+        take_due(&rx, &mut next, 245).ok_or(Error::Worker)?.pixels,
+        [245]
+    );
+    Ok(())
+}
+
+#[test]
 fn sample_lookups_respect_variable_half_open_intervals() {
     let table = [
         Picture {
@@ -76,6 +110,39 @@ fn stream_seek_overview_and_cancel_with_backpressure() -> Result<()> {
         assert!(wave.iter().any(|&sample| sample > 0));
     }
     assert!(overview.waves.windows(2).all(|pair| pair[0] != pair[1]));
+    // A short skip after a nonzero seek and two longer gaps must all yield
+    // the same pictures as continuous decoding. The five-frame selection fits
+    // entirely in the queue, so the worker can finish before playback advances.
+    let plan = kerwham::edit::resolve(
+        &clip.media,
+        &kerwham::edit::Request {
+            mode: kerwham::edit::Mode::Precise,
+            format: kerwham::edit::Format::Mp4,
+            start_us: table[1].start_us,
+            end_us: table[599].end_us,
+            cuts: [(2, 59), (61, 245), (246, 599)]
+                .map(|(a, b)| (table[a].start_us, table[b].start_us))
+                .into(),
+            gains: vec![0; clip.media.audio.len()],
+        },
+    )?;
+    preview.play(plan.intervals.into());
+    let first = wait(|| preview.poll(markers[0].0))?;
+    assert!(first.pixels == markers[0].1.pixels);
+    wait(|| {
+        Decode::poll(&mut preview.decode)?;
+        Ok(preview.decode.is_none().then_some(()))
+    })?;
+    for (us, expected) in &markers[1..] {
+        let actual = preview.poll(*us)?.ok_or(Error::Worker)?;
+        assert!(
+            actual.pixels == expected.pixels,
+            "wrong retained picture at {us} µs"
+        );
+    }
+    let out = table[59].end_us;
+    preview.seek(out - 1, false);
+    assert!(wait(|| preview.poll(out))?.pixels == markers[1].1.pixels);
     for (us, expected) in markers {
         let started = Instant::now();
         preview.seek(0, true);
