@@ -87,6 +87,8 @@ unsafe extern "C" {
         duration: i64,
         idr: i32,
     ) -> i32;
+    #[cfg(test)]
+    fn kw_test_packet_reuse() -> i32;
     fn kw_finish(mux: *mut c_void) -> i32;
     fn kw_free(mux: *mut c_void);
     fn kw_verify(
@@ -483,6 +485,13 @@ mod tests {
         drop(temp);
         std::fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn packet_reuse_restores_padding_and_respects_shared_references() {
+        // SAFETY: uses only private synthetic packets allocated and freed
+        // within the synchronous call, with no callback or borrowed inputs.
+        assert_eq!(unsafe { kw_test_packet_reuse() }, 1);
     }
 
     #[test]

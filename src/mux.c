@@ -244,6 +244,23 @@ fail:
     return ret;
 }
 
+// The synchronous muxer borrows each packet. Reuse the private staging
+// allocation only while exclusive, and restore FFmpeg's zero padding even
+// when a short AAC packet follows a large video packet. Size is bounded by
+// kw_write. Release before growth so the writer never owns two buffers.
+static int stage_packet(AVPacket *p, const uint8_t *bytes, int size) {
+    if (!p->buf || p->data != p->buf->data || !av_buffer_is_writable(p->buf)
+        || p->buf->size < (size_t)size + AV_INPUT_BUFFER_PADDING_SIZE) {
+        av_packet_unref(p);
+        int ret = av_new_packet(p, size);
+        if (ret < 0) return ret;
+    }
+    p->size = size;
+    memcpy(p->data, bytes, (size_t)size);
+    memset(p->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    return 0;
+}
+
 int kw_write(Mux *m, uint32_t stream, const uint8_t *bytes, int size, int64_t pts, int64_t duration, int idr) {
     const int64_t limit = m->replay ? MAX_REPLAY : TARGET;
     if (stream >= m->format->nb_streams || size <= 0 || size > (m->replay ? 4*1024*1024 : MAX_PACKET)
@@ -252,11 +269,8 @@ int kw_write(Mux *m, uint32_t stream, const uint8_t *bytes, int size, int64_t pt
     AVStream *s = m->format->streams[stream];
     if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && size > 8192) return AVERROR(EINVAL);
     AVPacket *p = m->packet;
-    int ret = av_new_packet(p, size);
+    int ret = stage_packet(p, bytes, size);
     if (ret < 0) return ret;
-    // One bounded copy. av_write_frame borrows this padded reference-counted
-    // packet. Rust merges in DTS order so no interleaving queue is necessary.
-    memcpy(p->data, bytes, (size_t)size);
     p->pts = p->dts = pts;
     p->duration = duration;
     p->flags = idr ? AV_PKT_FLAG_KEY : 0;
@@ -264,11 +278,11 @@ int kw_write(Mux *m, uint32_t stream, const uint8_t *bytes, int size, int64_t pt
     av_packet_rescale_ts(p, clock_base, s->time_base);
     p->duration = av_rescale_q(pts + duration, clock_base, s->time_base) - p->pts;
     ret = p->duration > 0 ? av_write_frame(m->format, p) : AVERROR_INVALIDDATA;
-    av_packet_unref(p);
     return ret < 0 ? ret : m->io->error;
 }
 
 int kw_finish(Mux *m) {
+    av_packet_unref(m->packet);
     int ret = av_write_trailer(m->format);
     avio_flush(m->io);
     return ret < 0 ? ret : m->io->error;
@@ -575,6 +589,28 @@ done:
     if (ret >= 0 && io->error < 0 && io->error != AVERROR_EOF) ret = io->error;
     close_io(&io);
     return ret;
+}
+
+// Exercise the same staging helper with shrinking, shared and growing packets.
+int kw_test_packet_reuse(void) {
+    uint8_t bytes[256];
+    memset(bytes, 0xa5, sizeof(bytes));
+    AVPacket *p = av_packet_alloc();
+    AVBufferRef *held = NULL;
+    int ok = 0;
+    if (!p || stage_packet(p, bytes, 128) < 0) goto done;
+    uint8_t *first = p->data;
+    if (stage_packet(p, bytes, 5) < 0 || p->data != first || p->size != 5) goto done;
+    for (int i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; i++)
+        if (p->data[5+i]) goto done;
+    held = av_buffer_ref(p->buf);
+    bytes[0] = 0;
+    if (!held || stage_packet(p, bytes, 5) < 0 || held->data[0] != 0xa5) goto done;
+    ok = stage_packet(p, bytes, 256) >= 0 && p->size == 256 && !memcmp(p->data, bytes, 256);
+done:
+    av_buffer_unref(&held);
+    av_packet_free(&p);
+    return ok;
 }
 
 // Only linked from Rust tests. Flush prior content and report a full disk

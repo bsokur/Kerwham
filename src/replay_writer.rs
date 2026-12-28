@@ -189,7 +189,8 @@ fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
                 .mux
                 .write(0, packet.bytes(), pts, end - pts, packet.idr())?;
         }
-        // av_write_frame has returned and the padded staging packet was released.
+        // av_write_frame has returned. Only the writer's independent, bounded
+        // staging allocation can be reused on the next iteration.
         job.advance();
     }
     check_cancel(job)?;

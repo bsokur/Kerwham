@@ -513,6 +513,14 @@ impl<'a> Session<'a> {
         let limit = self.storage;
         self.worker = Some(thread::Builder::new().name("replay-writer".into()).spawn(
             move || {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: only this dedicated, single-job thread changes
+                // priority. It exits after verification, even on failure.
+                // Scheduling is a hint. Never skip validation if denied.
+                let _ =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                 let name = replay_writer::save_limited(&dir, &mut job, limit)?;
                 job.finish();
                 Ok(name)
