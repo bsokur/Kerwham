@@ -22,13 +22,14 @@ Kerwham keeps a rolling replay of one game in memory. Press **F8** to save a vid
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/editor.png">
-    <img src="docs/images/editing.gif" width="840" alt="Kerwham editor trimming the start of Sunset Ridge, balancing three audio tracks, removing a section and scrubbing past the cut">
+    <img src="docs/images/editing.gif" width="840" alt="Kerwham editing Sunset Sprint, trimming the start, balancing four tracks, removing a section and scrubbing past the cut">
   </picture>
 </p>
 
 <p align="center">
   <em>Trim a clip, balance game and voice levels, and cut a section across all tracks.</em><br>
   <a href="docs/images/editor.png">Full-size editor screenshot</a> ·
+  <a href="docs/images/export.png">Export panel</a> ·
   <a href="#gallery-and-clip-editor">Editing controls</a>
 </p>
 
@@ -339,15 +340,18 @@ Windows selected the mix automatically in [all six generated playback tests](evi
 
 ## Gallery and clip editor
 
-Choose **Open gallery** in settings or the tray. Click a clip’s thumbnail, title or **Edit** to open it. **Open folder** shows the clips in File Explorer. Closing the editor leaves replay running.
+Choose **Open gallery** in Settings or the tray. Click a clip’s thumbnail, title or **Edit** to open it. **Open folder** shows the clips in File Explorer.
+
+Drag the title to move the window. Minimize pauses preview playback. **Gallery** returns to your clips, while **×** closes the window and leaves replay running. Export a copy before leaving the editor to keep your edits.
 
 - Choose **All clips**, **Video** or **Audio**. Press **Ctrl+F** to search the current list by filename. **Enter** focuses the first match. **Esc** clears the search.
-- Open **Newest first** to sort by date, name, size or file type in either direction. Use the page arrows, mouse wheel or **Page Up** and **Page Down** to browse. **F5** refreshes the folder. Returning from the editor keeps the current filter, order and page when available.
+- Open **Newest first** to sort by date, name, size or file type in either direction. A check marks the current order. Use the arrow keys and **Enter** to choose a new order or **Esc** to dismiss the list.
+- Use the page arrows, mouse wheel or **Page Up** and **Page Down** to browse. **F5** refreshes the folder. Returning from the editor keeps the current filter, order and page when available.
 - Use **Tab** and **Enter** to reach controls by keyboard. The trash button asks for confirmation before permanently deleting the named file.
 
-The [Gallery checks](evidence/M4.md#gallery-redesign) cover filtering, thumbnail reuse and page timing.
+See the [window controls and rendering checks](evidence/M4.md#shared-window-controls-and-rendering) and the [Gallery tests](evidence/M4.md#gallery-redesign) for filtering and thumbnail reuse.
 
-Choose **Edit** to open the Side mixer. Striped areas are excluded from playback and export. The coral selection stays in the clip until you confirm removal. **Kept** shows the remaining duration. Thumbnails, waveforms and up to 600 small preview pictures load in the background. While the cache fills or on longer clips, the picture you see during a drag can be approximate.
+Choose **Edit** to open the Side mixer. Hover over an icon or focus it with **Tab** to see a hint in the footer. Striped areas are excluded from playback and export. The coral selection stays in the clip until you confirm removal. **Kept** shows the remaining duration. Thumbnails, waveforms and up to 600 small preview pictures load in the background. While the cache fills or on longer clips, the picture you see during a drag can be approximate.
 
 Press **Space** to preview the edit. Kerwham queues the next section while the current one plays and keeps the audio stream open across cuts. Playback from inside a removed section starts at the next kept frame or sample. See the [playback timing checks](evidence/M4.md#continuous-playback-across-cuts).
 

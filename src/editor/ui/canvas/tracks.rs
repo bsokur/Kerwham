@@ -1,7 +1,7 @@
 //! Source colors and names are shared between the mixer and waveform rows.
 use super::*;
 
-const CUT: COLORREF = rgb(0xff967f);
+const CUT: COLORREF = CORAL;
 const GAME: COLORREF = rgb(0x5accff);
 const MIC: COLORREF = rgb(0xffb86b);
 const VOICE: COLORREF = rgb(0xb59aff);
@@ -54,9 +54,8 @@ pub(super) fn mixer(p: &Paint, l: &Layout, v: &View) {
     let left = l.split;
     let w = l.w - left;
     let header = area(left, l.head, w, l.tools - l.transport);
-    p.fill(area(left, l.head, 1, l.tools - l.head), RULE);
-    p.fill(area(left, header.y + header.h - 1, w, 1), RULE);
-    p.icon(area(left + 12, header.y, 27, header.h), "\u{e9e9}", MUTED);
+    p.fill(area(left, l.head, 1, l.tools - l.head), LINE);
+    p.icon(area(left + 12, header.y, 27, header.h), "\u{e9e9}", MINT);
     p.label(
         area(left + 44, header.y, 145, header.h),
         "Audio mixer",
@@ -65,15 +64,18 @@ pub(super) fn mixer(p: &Paint, l: &Layout, v: &View) {
         DT_LEFT,
     );
     let n = v.tracks.len();
-    let count = if n == 1 {
-        "1 track".to_owned()
-    } else {
-        format!("{n} tracks")
-    };
-    p.label(header.inset(18, 0), &count, Small, MUTED, DT_RIGHT);
+    if n > 0 {
+        p.label(
+            header.inset(18, 0),
+            &readout(format_args!("{n} track{}", if n == 1 { "" } else { "s" })),
+            Label,
+            MUTED,
+            DT_RIGHT,
+        );
+    }
     if n == 0 {
         p.label(
-            area(left, l.head, w, l.transport - l.head),
+            area(left, l.head + header.h, w, l.transport - l.head - header.h),
             "This clip has no sound.",
             Label,
             MUTED,
@@ -90,23 +92,36 @@ pub(super) fn mixer(p: &Paint, l: &Layout, v: &View) {
         let solo = bounds(Action::Solo(i));
         let isolated = v.edit.solo == Some(i);
         let level = v.edit.gains[i];
-        if i != 0 {
-            p.fill(area(left + 18, row.y, w - 36, 1), rgb(0x26292f))
+        let compact = row.h < 60;
+        let background = if compact { BASE } else { CARD };
+        if !compact {
+            let card = row.inset(8, 4);
+            p.rounded(card, background, 17);
+        } else if i != 0 {
+            p.fill(area(left + 18, row.y, w - 36, 1), LINE)
         }
         p.icon(area(left + 13, mute.y, 26, mute.h), icon, color);
         p.label(
             area(left + 44, mute.y, w - 125, mute.h),
             label,
-            Strong,
+            if compact { Strong } else { Title },
             if on { TEXT } else { MUTED },
             DT_LEFT,
         );
+        highlight(p, l, v, Action::Mute(i));
         p.icon(
             mute,
             speaker(!v.edit.included(i)),
-            if !v.edit.included(i) { color } else { MUTED },
+            if !v.edit.included(i) { CORAL } else { TEXT },
         );
-        p.rounded(solo, if isolated { color } else { rgb(0x2b3039) }, 10);
+        let solo_fill = if isolated {
+            color
+        } else if hot(v, Action::Solo(i)) {
+            HOVER
+        } else {
+            CONTROL
+        };
+        p.tile(solo, solo_fill, if isolated { color } else { LINE }, 10);
         p.label(
             solo,
             "S",
@@ -118,35 +133,48 @@ pub(super) fn mixer(p: &Paint, l: &Layout, v: &View) {
         let rail = bounds(Action::Gain(i, level)).inset(7, 0);
         let y = rail.mid();
         let length = (rail.w * i32::from(level) + 100) / 200;
-        let tint = if on { color } else { DIM };
-        p.rounded(area(rail.x, y - 2, rail.w, 4), rgb(0x3b414c), 4);
+        let tint = if on { color } else { FAINT };
+        p.rounded(area(rail.x, y - 2, rail.w, 4), FIELD, 4);
         if length > 1 {
             p.rounded(area(rail.x, y - 2, length, 4), tint, 4)
         }
-        p.rounded(area(rail.x + length - 8, y - 8, 16, 16), PANEL, 16);
-        p.rounded(area(rail.x + length - 6, y - 6, 12, 12), tint, 12);
+        let active = hot(v, Action::Gain(i, level));
+        let d = if active { 7 } else { 6 };
+        p.rounded(
+            area(rail.x + length - d, y - d, d * 2, d * 2),
+            if active { TEXT } else { tint },
+            d * 2,
+        );
         p.label(
-            area(l.w - 56, rail.y, 39, rail.h),
-            &format!("{level}%"),
+            area(l.w - 57, rail.y, 41, rail.h),
+            &readout(format_args!("{level}%")),
             Strong,
             if on { TEXT } else { MUTED },
             DT_RIGHT,
         );
     }
     let protect = bounds(Action::Protect);
-    let color = if v.edit.protect { MINT } else { DIM };
+    let color = if v.edit.protect { MINT } else { FAINT };
+    highlight(p, l, v, Action::Protect);
     p.icon(area(left + 13, protect.y, 26, protect.h), "\u{ea18}", color);
     p.label(
-        area(left + 44, protect.y, w - 104, protect.h),
+        area(left + 44, protect.y, w - 142, protect.h),
         "Peak protection",
         Label,
         TEXT,
         DT_LEFT,
     );
-    p.rounded(area(l.w - 49, protect.mid() - 9, 32, 18), color, 18);
+    p.label(
+        area(l.w - 96, protect.y, 36, protect.h),
+        if v.edit.protect { "On" } else { "Off" },
+        Label,
+        color,
+        DT_RIGHT,
+    );
+    p.rounded(area(l.w - 50, protect.mid() - 9, 34, 18), color, 18);
     p.rounded(
         area(
-            l.w - if v.edit.protect { 33 } else { 46 },
+            l.w - if v.edit.protect { 31 } else { 47 },
             protect.mid() - 6,
             12,
             12,
@@ -176,11 +204,11 @@ fn ruler(p: &Paint, l: &Layout, v: &View) {
         }
         let x = l.x(t);
         if k % 4 != 0 {
-            p.fill(area(x, s.y - 6, 1, 3), RULE);
+            p.fill(area(x, s.y - 6, 1, 3), LINE);
             continue;
         }
-        p.fill(area(x, s.y - 9, 1, 6), DIM);
-        let width = if step < 1_000_000 { 56 } else { 33 };
+        p.fill(area(x, s.y - 9, 1, 6), FAINT);
+        let width = if step < 1_000_000 { 62 } else { 37 };
         let left = (x - width / 2).clamp(s.x, s.x + s.w - width);
         // Keep numbers clear of the needle and of labels pushed in from
         // either edge when the viewport starts between major ticks.
@@ -193,7 +221,7 @@ fn ruler(p: &Paint, l: &Layout, v: &View) {
         let label = if step < 1_000_000 {
             stamp(t)
         } else {
-            format!("{}:{:02}", t / 60_000_000, t / 1_000_000 % 60)
+            readout(format_args!("{}:{:02}", t / 60_000_000, t / 1_000_000 % 60))
         };
         p.label(
             area(left, s.y - 28, width, 18),
@@ -251,17 +279,25 @@ fn waveforms(p: &Paint, l: &Layout, v: &View) {
     for i in 0..v.tracks.len() {
         let (label, icon, accent) = source(v, i);
         let on = audible(v, i);
-        let tint = if on { accent } else { DIM };
+        let tint = if on { accent } else { FAINT };
         let r = l.wave(i);
         p.icon(area(13, r.y, 26, r.h), icon, tint);
         p.label(
-            area(42, r.y, 77, r.h),
+            area(39, r.y, 82, r.h),
             label,
             Strong,
             if on { TEXT } else { MUTED },
             DT_LEFT,
         );
-        p.icon(l.audio_mute(i), speaker(!v.edit.included(i)), MUTED);
+        let mute = l.audio_mute(i);
+        if hot(v, Action::Mute(i)) {
+            p.rounded(mute, HOVER, 10);
+        }
+        p.icon(
+            mute,
+            speaker(!v.edit.included(i)),
+            if v.edit.included(i) { MUTED } else { CORAL },
+        );
         let background = match tint {
             GAME => rgb(0x1d2c39),
             MIC => rgb(0x30261f),
@@ -332,7 +368,7 @@ fn shading(p: &Paint, l: &Layout, v: &View, end: i32) {
                 p.rounded(badge, if active { CUT } else { dark }, 8);
                 p.label(
                     badge,
-                    &format!("Cut {}", i + 1),
+                    &readout(format_args!("Cut {}", i + 1)),
                     Strong,
                     if active { INK } else { CUT },
                     DT_CENTER,
@@ -440,8 +476,16 @@ pub(super) fn timeline(p: &Paint, l: &Layout, v: &View) {
     if v.viewport.level > 0 {
         let rail = l.overview();
         let thumb = l.bounds(Action::Pan(0), v);
-        p.rounded(rail, RULE, 8);
-        p.rounded(thumb, rgb(0x56616f), 8);
+        p.rounded(rail, LINE, 8);
+        p.rounded(
+            thumb,
+            if hot(v, Action::Pan(0)) {
+                FAINT
+            } else {
+                rgb(0x56616f)
+            },
+            8,
+        );
         for offset in [-4, 0, 4] {
             p.fill(
                 area(thumb.x + thumb.w / 2 + offset, thumb.y + 3, 1, thumb.h - 6),

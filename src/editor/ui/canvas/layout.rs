@@ -46,8 +46,16 @@ pub(super) struct Layout {
 pub(super) const FOOTER: i32 = 26;
 pub(super) const LEFT: i32 = 155;
 
-impl Layout {
-    pub fn new(width: i32, height: i32, v: &View) -> Self {
+// The window procedure can be reentered while an edit is in progress.
+// Derive the title and drag regions from the client size alone.
+pub(in crate::ui) struct Header {
+    w: i32,
+    h: i32,
+    bar: i32,
+}
+
+impl Header {
+    pub(in crate::ui) fn new(width: i32, height: i32) -> Self {
         // Scale up only with room on both axes. Tight windows keep enough
         // logical space for five original sources and all four trim handles.
         let scale = (width / 10).min(height * 100 / 840);
@@ -56,9 +64,33 @@ impl Layout {
         } else {
             (width.max(900), height.max(650))
         };
+        let bar = (h / 16).clamp(41, 52);
+        Self { w, h, bar }
+    }
+
+    pub(in crate::ui) fn draggable(&self, width: i32, height: i32, x: i32, y: i32) -> bool {
+        let x = super::map(x, width, self.w);
+        let y = super::map(y, height, self.h);
+        (0..self.bar + 7).contains(&y) && (116..self.w - 305).contains(&x)
+    }
+
+    pub(in crate::ui) fn caption(&self, width: i32, height: i32, close: bool) -> [i32; 4] {
+        let x = self.w - if close { 53 } else { 93 };
+        let y = (self.bar + 7) / 2 - 17;
+        [
+            super::map(x, self.w, width),
+            super::map(y, self.h, height),
+            super::map(36, self.w, width),
+            super::map(34, self.h, height),
+        ]
+    }
+}
+
+impl Layout {
+    pub fn new(width: i32, height: i32, v: &View) -> Self {
+        let Header { w, h, bar } = Header::new(width, height);
         let split = w - (w / 4 + 36).clamp(284, 338);
         let row = (h / 21).clamp(30, 44);
-        let bar = (h / 16).clamp(41, 52);
         let high = if v.video { (h / 12).clamp(48, 72) } else { 39 };
         // Keep the preview, zoom controls and ruler fixed under the pointer
         // when the scrollbar appears or disappears.
@@ -145,10 +177,10 @@ impl Layout {
             )
         };
         match a {
-            Gallery => area(11, head, 86, 34),
-            Undo => area(w - 204, head, 35, 34),
-            Redo => area(w - 166, head, 35, 34),
-            Export => area(w - 116, head, 98, 34),
+            Gallery => area(16, head, 100, 34),
+            Undo => area(w - 305, head, 35, 34),
+            Redo => area(w - 267, head, 35, 34),
+            Export => area(w - 219, head, 106, 34),
             Play => area(m / 2 - 17, play - 17, 34, 34),
             First => area(m / 2 - 95, play - 16, 32, 32),
             Prev => area(m / 2 - 58, play - 16, 32, 32),
@@ -281,11 +313,50 @@ pub(super) fn can_confirm(v: &View) -> bool {
     v.selected > 0 && available(v, v.edit.format)
 }
 
-pub(super) fn controls(v: &View) -> Vec<Action> {
-    if v.busy {
-        return vec![Cancel];
+// A pointer move can hit-test every visible control. Keep the ordered
+// targets on the stack (at most 29 fixed targets plus three per source).
+const CAPACITY: usize = 32 + 3 * kerwham::Source::ALL.len();
+pub(super) struct Targets {
+    entries: [Action; CAPACITY],
+    len: usize,
+}
+
+impl Targets {
+    fn push(&mut self, action: Action) {
+        self.entries[self.len] = action;
+        self.len += 1;
     }
-    let mut list = Vec::with_capacity(40);
+    fn extend<const N: usize>(&mut self, actions: [Action; N]) {
+        for action in actions {
+            self.push(action);
+        }
+    }
+}
+
+impl std::ops::Deref for Targets {
+    type Target = [Action];
+    fn deref(&self) -> &[Action] {
+        &self.entries[..self.len]
+    }
+}
+
+impl IntoIterator for Targets {
+    type Item = Action;
+    type IntoIter = std::iter::Take<std::array::IntoIter<Action, CAPACITY>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter().take(self.len)
+    }
+}
+
+pub(super) fn controls(v: &View) -> Targets {
+    let mut list = Targets {
+        entries: [Cancel; CAPACITY],
+        len: 0,
+    };
+    if v.busy {
+        list.push(Cancel);
+        return list;
+    }
     if v.export {
         if v.video {
             list.push(Format(super::Format::Mp4))

@@ -1,8 +1,11 @@
 //! Owner-thread controls. Native buttons keep their names, focus and tab
 //! behavior. The callback never borrows App, including during modal menus.
+#[path = "choices.rs"]
+pub(super) mod choices;
 mod dropdown;
 mod layout;
 use super::*;
+use choices::{ID as DROPDOWN, repeated_activation};
 pub(super) use layout::{fields, number_box};
 use windows::Win32::{
     Graphics::Dwm::{
@@ -23,7 +26,6 @@ const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 const HEIGHT: i32 = 670;
 pub(super) const HEADER_HEIGHT: i32 = 74;
-const DROPDOWN: u16 = 223;
 const TABS: [(u16, &str); 6] = [
     (RECORDING, "Recording"),
     (MIXER, "Audio mixer"),
@@ -40,14 +42,6 @@ pub(super) fn adjacent_page(page: u16, reverse: bool) -> u16 {
 }
 fn number_field(id: u16) -> bool {
     matches!(id, HISTORY | GRACE | LIMIT | LEVEL_GAME..=LEVEL_TWO)
-}
-
-// Focus moves between the button and the popup while a key can still be
-// held. Bit 30 distinguishes auto-repeat from the first key press.
-fn repeated_activation(msg: &MSG) -> bool {
-    msg.message == WM_KEYDOWN
-        && msg.lParam.0 & (1 << 30) != 0
-        && matches!(VIRTUAL_KEY(msg.wParam.0 as u16), VK_RETURN | VK_SPACE)
 }
 
 pub(super) fn visible_in_mode(id: u16, system: bool) -> bool {
@@ -128,7 +122,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_MEASUREITEM if wp.0 == usize::from(DROPDOWN) && lp.0 != 0 => {
                 let item = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
                 if item.CtlType == ODT_LISTBOX {
-                    item.itemHeight = scale(dropdown::ROW, layout_dpi(hwnd)) as u32;
+                    item.itemHeight = scale(choices::ROW, layout_dpi(hwnd)) as u32;
                     return LRESULT(1);
                 }
             }

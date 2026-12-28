@@ -1,5 +1,6 @@
 //! Paint the complete frame into a private memory DC before presenting it.
-//! No drawing object survives a repaint or crosses the UI thread boundary.
+//! Form-owned fonts are shared across paints on the UI thread. Every memory
+//! DC and bitmap is local to one repaint and releases its font before return.
 use super::layout::{Area, Layout, area};
 use windows::{
     Win32::{
@@ -19,81 +20,33 @@ pub(super) enum Font {
     Icon,
 }
 
-pub(super) struct Paint {
-    dc: HDC,
-    bitmap: HBITMAP,
-    fonts: [HFONT; 6],
-    footer: i32,
-}
+pub(in crate::ui) struct Fonts([HFONT; 6]);
 
-impl Drop for Paint {
-    fn drop(&mut self) {
-        // SAFETY: the memory DC is the sole user of these private objects.
-        // Destroy it first to release selected objects even on early return.
-        unsafe {
-            let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(self.bitmap.into());
-            for font in &self.fonts {
-                if !font.is_invalid() {
-                    let _ = DeleteObject((*font).into());
-                }
-            }
-        }
-    }
-}
-
-fn rectangle(r: Area) -> RECT {
-    RECT {
-        left: r.x,
-        top: r.y,
-        right: r.x + r.w,
-        bottom: r.y + r.h,
-    }
-}
-
-impl Paint {
-    pub fn new(target: HDC, width: i32, height: i32, l: &Layout) -> Option<Self> {
-        // SAFETY: the form lends its paint DC for this synchronous call.
-        // Select only a private compatible bitmap or stock GDI objects.
-        unsafe {
-            let dc = CreateCompatibleDC(Some(target));
-            if dc.is_invalid() {
-                return None;
-            }
-            let mut p = Self {
-                dc,
-                bitmap: CreateCompatibleBitmap(target, width, height),
-                fonts: [HFONT::default(); 6],
-                footer: l.h - 6,
+impl Fonts {
+    pub(in crate::ui) fn new() -> Option<Self> {
+        let mut fonts = Self([HFONT::default(); 6]);
+        // Logical units scale with the canvas's anisotropic mapping, even
+        // when the gallery and editor use different client dimensions.
+        for (i, (size, weight)) in [
+            (13, 400),
+            (14, 400),
+            (14, 700),
+            (16, 700),
+            (20, 700),
+            (16, 400),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let family = if i == Font::Icon as usize {
+                w!("Segoe Fluent Icons")
+            } else {
+                w!("Space Grotesk")
             };
-            if p.bitmap.is_invalid() || SelectObject(dc, p.bitmap.into()).is_invalid() {
-                return None;
-            }
-            SetMapMode(dc, MM_ANISOTROPIC);
-            let _ = SetWindowExtEx(dc, l.w, l.h, None);
-            let _ = SetViewportExtEx(dc, width, height, None);
-            SetStretchBltMode(dc, HALFTONE);
-            let _ = SetBrushOrgEx(dc, 0, 0, None);
-            SetBkMode(dc, TRANSPARENT);
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SelectObject(dc, GetStockObject(DC_PEN));
-            for (i, (size, weight)) in [
-                (12, 400),
-                (13, 400),
-                (13, 700),
-                (15, 700),
-                (19, 700),
-                (15, 400),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let name = if i == Font::Icon as usize {
-                    w!("Segoe MDL2 Assets")
-                } else {
-                    w!("Space Grotesk")
-                };
-                p.fonts[i] = CreateFontW(
+            // SAFETY: each successful call with a static, terminated family
+            // name transfers one unique handle, including on partial failure.
+            fonts.0[i] = unsafe {
+                CreateFontW(
                     -size,
                     0,
                     0,
@@ -107,12 +60,84 @@ impl Paint {
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     0,
-                    name,
-                );
-                if p.fonts[i].is_invalid() {
-                    return None;
+                    family,
+                )
+            };
+            if fonts.0[i].is_invalid() {
+                return None;
+            }
+        }
+        Some(fonts)
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for font in &self.0 {
+            if !font.is_invalid() {
+                // SAFETY: the form outlives every Paint borrowing this font.
+                // No DC still selects it, and no native window retains it.
+                unsafe {
+                    let _ = DeleteObject((*font).into());
                 }
             }
+        }
+    }
+}
+
+pub(super) struct Paint<'a> {
+    dc: HDC,
+    bitmap: HBITMAP,
+    fonts: &'a Fonts,
+    footer: i32,
+}
+
+impl Drop for Paint<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the memory DC is the sole user of these private objects.
+        // Destroy it first to release selected objects even on early return.
+        unsafe {
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap.into());
+        }
+    }
+}
+
+fn rectangle(r: Area) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.w,
+        bottom: r.y + r.h,
+    }
+}
+
+impl<'a> Paint<'a> {
+    pub fn new(target: HDC, width: i32, height: i32, l: &Layout, fonts: &'a Fonts) -> Option<Self> {
+        // SAFETY: the form lends its paint DC for this synchronous call.
+        // Select only a private compatible bitmap or stock GDI objects.
+        unsafe {
+            let dc = CreateCompatibleDC(Some(target));
+            if dc.is_invalid() {
+                return None;
+            }
+            let p = Self {
+                dc,
+                bitmap: CreateCompatibleBitmap(target, width, height),
+                fonts,
+                footer: l.h - 6,
+            };
+            if p.bitmap.is_invalid() || SelectObject(dc, p.bitmap.into()).is_invalid() {
+                return None;
+            }
+            SetMapMode(dc, MM_ANISOTROPIC);
+            let _ = SetWindowExtEx(dc, l.w, l.h, None);
+            let _ = SetViewportExtEx(dc, width, height, None);
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            SetBkMode(dc, TRANSPARENT);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(DC_PEN));
             Some(p)
         }
     }
@@ -199,10 +224,14 @@ impl Paint {
     }
 
     pub fn rounded(&self, r: Area, color: COLORREF, radius: i32) {
+        self.tile(r, color, color, radius);
+    }
+
+    pub fn tile(&self, r: Area, color: COLORREF, edge: COLORREF, radius: i32) {
         // SAFETY: the stock pen and brush stay selected on the private DC.
         unsafe {
             SetDCBrushColor(self.dc, color);
-            SetDCPenColor(self.dc, color);
+            SetDCPenColor(self.dc, edge);
             let _ = RoundRect(self.dc, r.x, r.y, r.x + r.w, r.y + r.h, radius, radius);
         }
     }
@@ -231,10 +260,10 @@ impl Paint {
             buf[n] = unit;
             n += 1;
         }
-        // SAFETY: selected fonts belong to this paint frame. The counted
+        // SAFETY: selected fonts outlive this paint frame. The counted
         // UTF-16 buffer and stack rectangle outlive DrawTextW.
         unsafe {
-            SelectObject(self.dc, self.fonts[font as usize].into());
+            SelectObject(self.dc, self.fonts.0[font as usize].into());
             SetTextColor(self.dc, color);
             DrawTextW(
                 self.dc,
@@ -348,6 +377,6 @@ impl Paint {
                 },
             );
         }
-        self.fill(area(0, self.footer, 4, 4), super::PANEL);
+        self.fill(area(0, self.footer, 4, 4), super::BASE);
     }
 }

@@ -7,10 +7,6 @@ use windows::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 const fn rgb(hex: u32) -> COLORREF {
     COLORREF(hex.swap_bytes() >> 8)
 }
-const LINE: COLORREF = rgb(0x363b46);
-const HOVER: COLORREF = rgb(0x292e37);
-const FAINT: COLORREF = rgb(0x8893a6);
-const CORAL: COLORREF = rgb(0xff9187);
 const LILAC: COLORREF = rgb(0xc6b0ff);
 const PLUM: COLORREF = rgb(0x332e48);
 const DEEP: COLORREF = rgb(0x101318);
@@ -126,6 +122,8 @@ struct Ink<'a> {
     skin: &'a Assets,
     rect: RECT,
     hot: bool,
+    pressed: bool,
+    expanded: bool,
     focus: bool,
     disabled: bool,
 }
@@ -241,12 +239,28 @@ impl Ink<'_> {
             }
         } else {
             self.block(r, PLUM, PLUM, 6);
-            // A decorative equalizer, never a decoded waveform.
-            for (n, h) in [3, 6, 10, 5, 13, 18, 10, 15, 8, 4, 9, 6, 3]
-                .into_iter()
-                .enumerate()
-            {
-                self.tile([30 + n as i32 * 6, 41 - h, 3, 2 * h], LILAC, 0);
+            // Batch the decorative equalizer in one call per audio card.
+            const HEIGHTS: [i32; 13] = [3, 6, 10, 5, 13, 18, 10, 15, 8, 4, 9, 6, 3];
+            let bars: [[POINT; 4]; HEIGHTS.len()] = std::array::from_fn(|n| {
+                let h = HEIGHTS[n];
+                let r = self.rect([30 + n as i32 * 6, 41 - h, 3, 2 * h]);
+                let (x, y) = (r.right - 1, r.bottom - 1);
+                [
+                    POINT {
+                        x: r.left,
+                        y: r.top,
+                    },
+                    POINT { x, y: r.top },
+                    POINT { x, y },
+                    POINT { x: r.left, y },
+                ]
+            });
+            // SAFETY: each polygon consumes four stack points. The borrowed
+            // DC has a stock brush and pen selected until draw restores it.
+            unsafe {
+                SetDCBrushColor(self.dc, LILAC);
+                SetDCPenColor(self.dc, LILAC);
+                let _ = PolyPolygon(self.dc, bars.as_flattened().as_ptr(), &[4; HEIGHTS.len()]);
             }
         }
     }
@@ -282,11 +296,7 @@ impl Ink<'_> {
             DT_LEFT,
         );
         let ink = if active { BASE } else { MINT };
-        self.tile(
-            [714, 23, 88, 36],
-            if active { MINT } else { rgb(0x233b36) },
-            8,
-        );
+        self.tile([714, 23, 88, 36], if active { MINT } else { ACCENT }, 8);
         self.icon([723, 23, 27, 36], '\u{e70f}', ink);
         self.label([750, 23, 42, 36], "Edit", 0, ink);
     }
@@ -300,7 +310,11 @@ impl Ink<'_> {
             self.tile([x, 0, 14, 12], BASE, 0);
             self.tile([x, 70, 14, 14], BASE, 0);
         }
-        let edge = if self.focus { MINT } else { LINE };
+        let edge = if self.focus || self.expanded {
+            MINT
+        } else {
+            LINE
+        };
         let fg = if self.disabled {
             FAINT
         } else if self.hot {
@@ -308,8 +322,33 @@ impl Ink<'_> {
         } else {
             TEXT
         };
-        let fill = if self.hot { HOVER } else { CARD };
+        let fill = if self.pressed {
+            FIELD
+        } else if self.hot {
+            HOVER
+        } else {
+            CARD
+        };
         match id {
+            MINIMIZE_WINDOW | CLOSE_WINDOW => {
+                let close = id == CLOSE_WINDOW;
+                let bg = if self.hot {
+                    caption_fill(close, self.pressed)
+                } else {
+                    BASE
+                };
+                if self.hot || self.focus {
+                    self.block(self.rect, bg, if self.focus { MINT } else { bg }, 8);
+                }
+                self.text(
+                    self.rect,
+                    &[if close { 0xe8bb } else { 0xe921 }],
+                    4,
+                    if self.hot { TEXT } else { MUTED },
+                    DT_CENTER,
+                );
+            }
+            HEADER_RULE => self.block(self.rect, LINE, LINE, 0),
             OPEN..=54 => {
                 let i = usize::from(id - OPEN);
                 if let Some(row) = &self.skin.rows[i] {
@@ -357,14 +396,27 @@ impl Ink<'_> {
                 } else {
                     MUTED
                 };
-                let bg = if active {
+                let bg = if active && self.pressed {
+                    rgb(0x41be91)
+                } else if active && self.hot {
+                    rgb(0x8efad0)
+                } else if active {
                     MINT
                 } else if self.hot {
                     HOVER
                 } else {
                     BASE
                 };
-                self.block(self.rect, bg, if self.focus { TEXT } else { bg }, 9);
+                self.block(
+                    self.rect,
+                    bg,
+                    if self.focus {
+                        if active { TEXT } else { MINT }
+                    } else {
+                        bg
+                    },
+                    8,
+                );
                 if id == ALL {
                     self.text(self.rect, text, 0, tint, DT_CENTER);
                 } else {
@@ -411,7 +463,7 @@ impl Ink<'_> {
                     ),
                     FOLDER | REFRESH => {
                         self.icon(
-                            [8, 0, 28, 37],
+                            [8, 0, 28, 39],
                             if id == REFRESH {
                                 '\u{e72c}'
                             } else {
@@ -419,12 +471,20 @@ impl Ink<'_> {
                             },
                             fg,
                         );
-                        self.text(self.rect([41, 0, 110, 37]), text, 0, fg, DT_LEFT);
+                        self.text(self.rect([41, 0, 110, 39]), text, 0, fg, DT_LEFT);
                     }
                     SORT => {
                         self.icon([7, 0, 26, 38], '\u{e8cb}', MUTED);
                         self.text(self.rect([39, 0, 108, 38]), text, 0, fg, DT_LEFT);
-                        self.icon([140, 0, 25, 38], '\u{e70d}', fg);
+                        self.icon(
+                            [140, 0, 25, 38],
+                            if self.expanded {
+                                '\u{e70e}'
+                            } else {
+                                '\u{e70d}'
+                            },
+                            if self.expanded { MINT } else { fg },
+                        );
                     }
                     _ => self.text(self.rect, text, 0, MINT, DT_CENTER),
                 }
@@ -432,6 +492,22 @@ impl Ink<'_> {
             _ => {}
         }
     }
+}
+
+pub(super) fn choice(item: &DRAWITEMSTRUCT) -> LRESULT {
+    let assets = ASSETS
+        .try_with(|state| {
+            state
+                .try_borrow()
+                .ok()?
+                .as_ref()
+                .map(|a| (a.dpi, a.fonts[0], a.fonts[4]))
+        })
+        .ok()
+        .flatten();
+    assets.map_or(LRESULT(0), |(dpi, text, icon)| {
+        choices::draw(item, dpi, text, icon)
+    })
 }
 
 pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
@@ -473,6 +549,8 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
                     skin,
                     rect: item.rcItem,
                     hot: flags & 2 != 0 || item.itemState.0 & ODS_SELECTED.0 != 0,
+                    pressed: item.itemState.0 & ODS_SELECTED.0 != 0,
+                    expanded: flags & 4 != 0,
                     focus: item.itemState.0 & ODS_FOCUS.0 != 0,
                     disabled: item.itemState.0 & ODS_DISABLED.0 != 0,
                 }

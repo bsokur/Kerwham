@@ -52,6 +52,102 @@ fn fixture() -> View {
 }
 
 #[test]
+fn header_drag_never_intercepts_actions_or_preview() {
+    let v = fixture();
+    for (w, h) in [
+        (850, 610),
+        (900, 650),
+        (1100, 854),
+        (1650, 1281),
+        (1920, 1080),
+    ] {
+        let header = layout::Header::new(w, h);
+        let draggable = |x, y| header.draggable(w, h, x, y);
+        assert!(draggable(w / 3, 22));
+        assert!(!draggable(w / 3, h / 3));
+        for a in [Action::Gallery, Action::Undo, Action::Redo, Action::Export] {
+            let (x, y) = center(w, h, &v, a).unwrap_or_default();
+            assert!(!draggable(x, y));
+            assert_eq!(hit(w, h, x, y, &v), Some(a));
+        }
+        let [left, y, size, height] = header.caption(w, h, false);
+        let [right, _, size2, _] = header.caption(w, h, true);
+        assert!(left + size < right && right + size2 <= w);
+        for x in [left, right] {
+            assert!(!draggable(x, y));
+            assert_eq!(hit(w, h, x, y + height / 2, &v), None);
+        }
+    }
+}
+
+#[test]
+fn hover_changes_only_when_the_pointer_changes_controls() {
+    let mut v = fixture();
+    let (w, h) = (1100, 854);
+    let at = |a| center(w, h, &v, a).unwrap_or_default();
+    let (low, y) = at(Action::Gain(1, 10));
+    let (high, _) = at(Action::Gain(1, 185));
+    assert_ne!(low, high);
+    assert_eq!(hover(w, h, low, y, &v), Some(Action::Gain(1, 0)));
+    assert_eq!(hover(w, h, low, y, &v), hover(w, h, high, y, &v));
+    assert_eq!(hover(w, h, 60, 110, &v), None);
+    let (x, y) = at(Action::Undo);
+    assert_eq!(hover(w, h, x, y, &v), Some(Action::Undo));
+    v.undo = false;
+    assert_eq!(hover(w, h, x, y, &v), None);
+    v.export = true;
+    assert_eq!(hover(w, h, low, y, &v), None);
+}
+
+#[test]
+#[ignore = "native editor focus after canceling a caption button, no media"]
+fn releasing_off_close_returns_space_to_playback() -> crate::Result<()> {
+    use super::super::{CLOSE_WINDOW, Event, Form, REFRESH, form};
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    };
+    let form = Form::new()?;
+    let v = fixture();
+    form.switch(true)?;
+    let close = form.child(CLOSE_WINDOW)?;
+    // SAFETY: only scalar messages to this test's own form and button.
+    // The native button updates its pressed state on the move outside
+    // its client rectangle, before the release at (-1, -1).
+    unsafe {
+        let _ = ShowWindow(form.hwnd, SW_SHOW);
+        let _ = SetFocus(Some(close));
+        PostMessageW(Some(close), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0x50005))?;
+        PostMessageW(Some(close), WM_MOUSEMOVE, WPARAM(1), LPARAM(-1))?;
+        PostMessageW(Some(close), WM_LBUTTONUP, WPARAM(0), LPARAM(-1))?;
+        PostMessageW(
+            Some(form.hwnd),
+            form::COMMAND,
+            WPARAM(REFRESH.into()),
+            LPARAM(0),
+        )?;
+        form.timer(true)?;
+        for _ in 0..24 {
+            let event = form.next(Some(&v), None)?;
+            assert_ne!(event, Event::Command(super::super::CLOSE));
+            if event == Event::Command(REFRESH) {
+                assert_eq!(GetFocus(), form.hwnd);
+                PostMessageW(
+                    Some(GetFocus()),
+                    WM_KEYDOWN,
+                    WPARAM(VK_SPACE.0.into()),
+                    LPARAM(0),
+                )?;
+            }
+            if event == Event::Activate(Action::Play) {
+                return Ok(());
+            }
+        }
+    }
+    Err(crate::Error::Worker)
+}
+
+#[test]
 fn keyboard_targets_match_pointer_bounds_at_normal_and_scaled_sizes() {
     let mut v = fixture();
     for (w, h) in [(900, 650), (1100, 840), (1920, 1080)] {
@@ -61,7 +157,7 @@ fn keyboard_targets_match_pointer_bounds_at_normal_and_scaled_sizes() {
             let list = controls(&v);
             v.focus = None;
             assert_eq!(tab(&v, true), list.last().copied());
-            for &a in &list {
+            for &a in list.iter() {
                 assert_eq!(tab(&v, false), Some(a));
                 v.focus = Some(a);
                 let target = center(w, h, &v, a);
@@ -145,13 +241,16 @@ fn an_export_panel_blocks_timeline_input_and_hides_invalid_formats() {
     assert!(!controls(&v).contains(&Action::Format(Format::Mp4)));
     v.edit.format = Format::M4a;
     v.edit.gains.fill(0);
-    assert_eq!(controls(&v), [Action::Cancel]);
+    assert_eq!(&*controls(&v), &[Action::Cancel]);
     v.video = true;
-    assert_eq!(controls(&v), [Action::Format(Format::Mp4), Action::Cancel]);
+    assert_eq!(
+        &*controls(&v),
+        &[Action::Format(Format::Mp4), Action::Cancel]
+    );
     v.edit.format = Format::Mp4;
     assert_eq!(
-        controls(&v),
-        [
+        &*controls(&v),
+        &[
             Action::Format(Format::Mp4),
             Action::Mode(Mode::Fast),
             Action::Mode(Mode::Precise),
@@ -162,5 +261,5 @@ fn an_export_panel_blocks_timeline_input_and_hides_invalid_formats() {
     v.selected = 0;
     assert!(!controls(&v).contains(&Action::Confirm));
     v.busy = true;
-    assert_eq!(controls(&v), [Action::Cancel]);
+    assert_eq!(&*controls(&v), &[Action::Cancel]);
 }

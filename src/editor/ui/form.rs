@@ -1,13 +1,18 @@
+use super::library_actions::choices;
 use super::*;
+use canvas::layout::Header;
 use std::{
     cell::{Cell, RefCell},
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+    Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    },
     System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, WM_MOUSELEAVE},
+        Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, MEASUREITEMSTRUCT, ODT_LISTBOX, WM_MOUSELEAVE},
         HiDpi::*,
         Input::KeyboardAndMouse::*,
     },
@@ -17,10 +22,48 @@ mod tiles;
 
 const WIDTH: i32 = 920;
 const HEIGHT: i32 = 644;
-const SEARCH_DELAY: usize = 2;
-const COMMAND: u32 = WM_APP + 1;
+pub(super) const SEARCH_DELAY: usize = 2;
+pub(super) const COMMAND: u32 = WM_APP + 1;
 thread_local! {
     pub(super) static PICTURES:RefCell<[Option<Vec<u8>>;COUNT]>=const{RefCell::new([const{None};COUNT])};
+    // Updating an accessible Delete name changes no pixels. Suppress only
+    // that button's synchronous draw, never a pending or future WM_PAINT.
+    static RENAMING: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+fn gallery_dpi(width: i32) -> i32 {
+    (width * 96 + WIDTH / 2) / WIDTH
+}
+
+fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    let mut point = POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
+    };
+    let mut rect = RECT::default();
+    // SAFETY: WM_NCHITTEST lends this live HWND. Use only stack coordinates
+    // and the scalar mode flag. No access to App during modal window drags.
+    let drag = unsafe {
+        if GetCapture() == hwnd
+            || !ScreenToClient(hwnd, &mut point).as_bool()
+            || GetClientRect(hwnd, &mut rect).is_err()
+        {
+            false
+        } else if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
+            Header::new(rect.right, rect.bottom).draggable(
+                rect.right,
+                rect.bottom,
+                point.x,
+                point.y,
+            )
+        } else if (0..scale(74, gallery_dpi(rect.right))).contains(&point.y) {
+            let child = ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE);
+            child == hwnd || matches!(GetDlgCtrlID(child) as u16, TITLE | HEADER_RULE)
+        } else {
+            false
+        }
+    };
+    LRESULT(if drag { HTCAPTION } else { HTCLIENT } as isize)
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -31,12 +74,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = PostMessageW(Some(hwnd), COMMAND, WPARAM(id.into()), LPARAM(0));
         };
         match msg {
+            // Keep the shell caption, system menu and Alt+F4. Draw the full
+            // client area ourselves, including the draggable header.
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCHITTEST => return hit_test(hwnd, lp),
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, LPARAM(-1)),
             WM_CAPTURECHANGED => post(LOST),
             WM_CLOSE => post(CLOSE),
             WM_SIZE => post(VISIBILITY),
             WM_COMMAND if lp.0 != 0 => {
                 let code = (wp.0 >> 16) as u32;
-                if wp.0 as u16 == SEARCH {
+                if wp.0 as u16 == choices::ID {
+                    if code == LBN_KILLFOCUS {
+                        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                } else if wp.0 as u16 == SEARCH {
                     if code == EN_CHANGE {
                         // A one-shot delay coalesces fast typing and avoids
                         // starting a thumbnail process for every keystroke.
@@ -53,8 +105,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_MOUSEWHEEL => post(if (wp.0 >> 16) as i16 > 0 { PREV } else { NEXT }),
+            WM_MEASUREITEM if wp.0 == usize::from(choices::ID) && lp.0 != 0 => {
+                let item = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+                let mut r = RECT::default();
+                if item.CtlType == ODT_LISTBOX && GetClientRect(hwnd, &mut r).is_ok() {
+                    item.itemHeight = scale(choices::ROW, gallery_dpi(r.right)) as u32;
+                    return LRESULT(1);
+                }
+            }
             WM_DRAWITEM if lp.0 != 0 && wp.0 != 0 => {
-                return tiles::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                if wp.0 >= usize::from(DELETE) && RENAMING.get() == item.hwndItem {
+                    return LRESULT(1);
+                }
+                if item.CtlType == ODT_LISTBOX && wp.0 == usize::from(choices::ID) {
+                    return tiles::choice(item);
+                }
+                return tiles::draw(item);
             }
             WM_ERASEBKGND => {
                 let mut r = RECT::default();
@@ -63,7 +130,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 return LRESULT(1);
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 use palette::*;
                 let dc = HDC(wp.0 as *mut _);
                 let color = TEXT;
@@ -91,8 +158,9 @@ impl Drop for Class {
 pub(super) struct Form {
     pub(super) hwnd: HWND,
     _class: Class,
-    fonts: palette::Fonts,
-    dpi: i32,
+    canvas_fonts: canvas::Fonts,
+    pub(super) fonts: palette::Fonts,
+    pub(super) dpi: i32,
     controls: Vec<u16>,
     last_paint: Cell<Option<Instant>>,
     wheel_remainder: Cell<i32>,
@@ -141,25 +209,14 @@ impl Form {
             )?;
             let (width, height) = (area.right - area.left, area.bottom - area.top);
             let dpi = (GetDpiForSystem() as i32)
-                .min((width - 28) * 96 / WIDTH)
-                .min((height - 68) * 96 / HEIGHT)
+                .min((width - 8) * 96 / WIDTH)
+                .min((height - 8) * 96 / HEIGHT)
                 .clamp(64, 384);
             let fonts = palette::Fonts::new(dpi)?;
-            let mut r = RECT {
-                left: 0,
-                top: 0,
-                right: scale(WIDTH, dpi),
-                bottom: scale(HEIGHT, dpi),
-            };
+            let canvas_fonts =
+                canvas::Fonts::new().ok_or(Error::Settings("Cannot create editor fonts."))?;
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            AdjustWindowRectExForDpi(
-                &mut r,
-                style,
-                false,
-                WINDOW_EX_STYLE::default(),
-                GetDpiForSystem(),
-            )?;
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (w, h) = (scale(WIDTH, dpi), scale(HEIGHT, dpi));
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
@@ -177,6 +234,7 @@ impl Form {
             let mut form = Self {
                 hwnd,
                 _class: class,
+                canvas_fonts,
                 fonts,
                 dpi,
                 controls: Vec::new(),
@@ -189,6 +247,13 @@ impl Form {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark).cast(),
                 4,
+            );
+            let corners = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corners).cast(),
+                size_of_val(&corners) as u32,
             );
             form.layout()?;
             tiles::install(&form)?;
@@ -209,7 +274,7 @@ impl Form {
             ),
             Kind::Button => (
                 w!("BUTTON"),
-                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                WS_TABSTOP | WS_CLIPSIBLINGS | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 if (OPEN..OPEN + COUNT as u16).contains(&id) {
                     2
                 } else {
@@ -249,9 +314,12 @@ impl Form {
 
     fn layout(&mut self) -> Result<()> {
         use Kind::*;
-        self.add(TITLE, Graphic(3), "Gallery", [26, 16, 540, 43])?;
-        self.add(REFRESH, Button, "Refresh", [620, 19, 114, 37])?;
-        self.add(FOLDER, Button, "Open folder", [744, 19, 150, 37])?;
+        self.add(TITLE, Graphic(3), "Gallery", [26, 16, 462, 43])?;
+        self.add(REFRESH, Button, "Refresh", [516, 18, 114, 39])?;
+        self.add(FOLDER, Button, "Open folder", [640, 18, 150, 39])?;
+        self.add(HEADER_RULE, Graphic(1), "", [804, 25, 1, 25])?;
+        self.add(MINIMIZE_WINDOW, Button, "Minimize", [818, 18, 36, 39])?;
+        self.add(CLOSE_WINDOW, Button, "Close window", [858, 18, 36, 39])?;
         self.add(ALL, Button, "All clips", [26, 76, 102, 38])?;
         self.add(VIDEO, Button, "Video", [134, 76, 96, 38])?;
         self.add(AUDIO, Button, "Audio", [236, 76, 96, 38])?;
@@ -319,11 +387,23 @@ impl Form {
     }
     pub(super) fn text(&self, id: u16, value: &str) -> Result<()> {
         let hwnd = self.child(id)?;
-        // SAFETY: the child copies the borrowed text before returning.
+        let text = HSTRING::from(value);
+        // SAFETY: this thread owns the live control. It copies the label
+        // before returning. Restore the previous marker even on error.
         unsafe {
-            SetWindowTextW(hwnd, &HSTRING::from(value))?;
-            if id < OPEN {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+            if (DELETE..DELETE + COUNT as u16).contains(&id)
+                && IsWindowVisible(hwnd).as_bool()
+                && !GetUpdateRect(hwnd, None, false).as_bool()
+            {
+                let old = RENAMING.replace(hwnd);
+                let result = SetWindowTextW(hwnd, &text);
+                RENAMING.set(old);
+                result?;
+            } else {
+                SetWindowTextW(hwnd, &text)?;
+                if id < OPEN {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
         }
         Ok(())
@@ -366,15 +446,29 @@ impl Form {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
+    pub(super) fn minimize(&self, editing: bool) {
+        // SAFETY: return keyboard focus to the editor canvas before minimizing.
+        // WM_SIZE still pauses playback and releases visible thumbnails.
+        unsafe {
+            if editing {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
     pub(super) fn switch(&self, editing: bool) -> Result<()> {
         self.wheel_remainder.set(0);
         for &id in &self.controls {
+            if matches!(id, MINIMIZE_WINDOW | CLOSE_WINDOW) {
+                continue;
+            }
             self.visible(
                 id,
                 !editing
                     && matches!(
                         id,
                         TITLE
+                            | HEADER_RULE
                             | REFRESH
                             | FOLDER
                             | ALL
@@ -400,20 +494,26 @@ impl Form {
             }
             let work = info.rcWork;
             let (width, height) = (work.right - work.left, work.bottom - work.top);
-            let dpi = GetDpiForSystem();
             if editing {
-                let fit = (dpi as i32)
-                    .min((width - 28) * 96 / 1100)
-                    .min((height - 65) * 96 / 854);
-                area.right = scale(1100, fit).max(940).min(width - 24);
-                area.bottom = scale(854, fit).max(650).min(height - 56);
+                let fit = (GetDpiForSystem() as i32)
+                    .min((width - 8) * 96 / 1100)
+                    .min((height - 8) * 96 / 854);
+                area.right = scale(1100, fit).max(940).min(width - 8);
+                area.bottom = scale(854, fit).max(650).min(height - 8);
             } else {
                 area.right = scale(WIDTH, self.dpi);
                 area.bottom = scale(HEIGHT, self.dpi);
             }
-            let style = WINDOW_STYLE(GetWindowLongW(self.hwnd, GWL_STYLE) as u32);
-            AdjustWindowRectExForDpi(&mut area, style, false, WINDOW_EX_STYLE::default(), dpi)?;
-            let (w, h) = (area.right - area.left, area.bottom - area.top);
+            let (w, h) = (area.right, area.bottom);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, isize::from(editing));
+            SetWindowTextW(
+                self.hwnd,
+                if editing {
+                    w!("Kerwham · Editor")
+                } else {
+                    w!("Kerwham · Gallery")
+                },
+            )?;
             SetWindowPos(
                 self.hwnd,
                 None,
@@ -423,6 +523,24 @@ impl Form {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+            for id in [MINIMIZE_WINDOW, CLOSE_WINDOW] {
+                let close = id == CLOSE_WINDOW;
+                let [x, y, width, height] = if editing {
+                    Header::new(w, h).caption(w, h, close)
+                } else {
+                    [if close { 858 } else { 818 }, 18, 36, 39].map(|n| scale(n, self.dpi))
+                };
+                let child = self.child(id)?;
+                SetWindowPos(
+                    child,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )?;
+            }
             let _ = SetFocus(Some(if editing { self.hwnd } else { self.child(ALL)? }));
         }
         self.redraw();
@@ -450,7 +568,7 @@ impl Form {
         unsafe {
             let dc = BeginPaint(self.hwnd, &mut ps);
             if !dc.is_invalid() && w > 0 && h > 0 {
-                canvas::draw(dc, w, h, view);
+                canvas::draw(dc, w, h, view, &self.canvas_fonts);
             }
             let _ = EndPaint(self.hwnd, &ps);
         }
@@ -470,6 +588,7 @@ impl Form {
                     None
                 }
                 WM_LBUTTONDOWN => {
+                    let _ = SetFocus(Some(self.hwnd));
                     let (w, h) = self.size()?;
                     let action = canvas::hit(w, h, x, y, view);
                     if action.is_some_and(Action::draggable) {
@@ -480,7 +599,7 @@ impl Form {
                 WM_MOUSEMOVE if GetCapture() == self.hwnd => Some(Event::Move(x)),
                 WM_MOUSEMOVE => {
                     let (w, h) = self.size()?;
-                    let hover = canvas::hit(w, h, x, y, view).filter(|a| a.handle());
+                    let hover = canvas::hover(w, h, x, y, view);
                     if hover.is_some() && view.hover.is_none() {
                         // User32 copies this request. It retains no Rust pointer.
                         let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -490,7 +609,7 @@ impl Form {
                             dwHoverTime: 0,
                         });
                     }
-                    if hover.is_some()
+                    if hover.is_some_and(Action::handle)
                         && let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE)
                     {
                         SetCursor(Some(cursor));
@@ -569,7 +688,7 @@ impl Form {
         image: Option<std::os::windows::io::BorrowedHandle<'_>>,
     ) -> Result<Event> {
         use std::os::windows::io::AsRawHandle;
-        let command = |id| Ok(Event::Command(id));
+        let command = |id| Ok(Event::Command(if id == CLOSE_WINDOW { CLOSE } else { id }));
         let mut m = MSG::default();
         loop {
             // SAFETY: UI thread owns this queue and its stack message. The
@@ -641,14 +760,20 @@ impl Form {
                         _ => {}
                     }
                 }
-                if view.is_none()
-                    && matches!(m.message, WM_MOUSEMOVE | WM_MOUSELEAVE)
+                if matches!(m.message, WM_MOUSEMOVE | WM_MOUSELEAVE)
                     && GetParent(m.hwnd).ok() == Some(self.hwnd)
                 {
                     let id = GetDlgCtrlID(m.hwnd) as u16;
                     if !matches!(
                         id,
-                        SEARCH | SEARCH_FRAME | TITLE | EMPTY | PAGE | BUDGET | NOTICE
+                        SEARCH
+                            | SEARCH_FRAME
+                            | TITLE
+                            | HEADER_RULE
+                            | EMPTY
+                            | PAGE
+                            | BUDGET
+                            | NOTICE
                     ) {
                         let over = m.message == WM_MOUSEMOVE;
                         let old = GetWindowLongPtrW(m.hwnd, GWLP_USERDATA);
@@ -667,6 +792,15 @@ impl Form {
                     }
                 }
                 if m.message == WM_KEYDOWN {
+                    if choices::repeated_activation(&m)
+                        && GetParent(m.hwnd).ok() == Some(self.hwnd)
+                        && matches!(
+                            GetDlgCtrlID(m.hwnd) as u16,
+                            SORT | MINIMIZE_WINDOW | CLOSE_WINDOW
+                        )
+                    {
+                        continue;
+                    }
                     match VIRTUAL_KEY(m.wParam.0 as u16) {
                         VK_F if view.is_none() && GetKeyState(i32::from(VK_CONTROL.0)) < 0 => {
                             self.focus_search()?;
@@ -685,9 +819,18 @@ impl Form {
                         _ => {}
                     }
                 }
+                let caption_up = view.is_some()
+                    && m.message == WM_LBUTTONUP
+                    && GetParent(m.hwnd).ok() == Some(self.hwnd)
+                    && matches!(GetDlgCtrlID(m.hwnd) as u16, MINIMIZE_WINDOW | CLOSE_WINDOW);
                 if !IsDialogMessageW(self.hwnd, &m).as_bool() {
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
+                }
+                // Releasing outside a caption button cancels its click. Give
+                // Space and Enter back to the canvas while we still own focus.
+                if caption_up && GetFocus() == m.hwnd {
+                    let _ = SetFocus(Some(self.hwnd));
                 }
             }
         }

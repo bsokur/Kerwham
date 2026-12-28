@@ -271,6 +271,75 @@ fn zoom_timeline(app: &mut App) -> Result<()> {
 }
 
 #[test]
+#[ignore = "native header controls and system menu on a disposable window"]
+fn gallery_and_editor_share_window_controls() -> Result<()> {
+    let form = Form::new()?;
+    // SAFETY: query only the temporary window and its own native children.
+    // All notifications are scalar and handled on this thread.
+    unsafe {
+        let _ = ShowWindow(form.hwnd, SW_SHOWNOACTIVATE);
+        let target = |p: POINT| {
+            let location = (u32::from(p.x as u16) | (u32::from(p.y as u16) << 16)) as isize;
+            SendMessageW(form.hwnd, WM_NCHITTEST, None, Some(LPARAM(location))).0 as u32
+        };
+        let mut rect = RECT::default();
+        for editing in [false, true, false] {
+            form.switch(editing)?;
+            GetWindowRect(form.hwnd, &mut rect)?;
+            let (w, h) = form.size()?;
+            assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (w, h));
+            assert!(!GetSystemMenu(form.hwnd, false).is_invalid());
+            assert_eq!(
+                target(POINT {
+                    x: rect.left + w / 3,
+                    y: rect.top + h / 30
+                }),
+                HTCAPTION
+            );
+            let buttons: &[u16] = if editing {
+                &[CLOSE_WINDOW, MINIMIZE_WINDOW]
+            } else {
+                &[CLOSE_WINDOW, MINIMIZE_WINDOW, FOLDER, REFRESH, SORT]
+            };
+            for &id in buttons {
+                let child = form.child(id)?;
+                assert!(IsWindowVisible(child).as_bool());
+                let mut button = RECT::default();
+                GetWindowRect(child, &mut button)?;
+                assert!(button.right <= rect.right && button.top >= rect.top);
+                assert_eq!(
+                    target(POINT {
+                        x: (button.left + button.right) / 2,
+                        y: (button.top + button.bottom) / 2
+                    }),
+                    HTCLIENT
+                );
+            }
+            SendMessageW(form.child(MINIMIZE_WINDOW)?, BM_CLICK, None, None);
+            form.timer(true)?;
+            let mut minimized = false;
+            for _ in 0..24 {
+                if form.next(None, None)? == Event::Command(MINIMIZE_WINDOW) {
+                    form.minimize(editing);
+                    minimized = true;
+                    break;
+                }
+            }
+            assert!(minimized && IsIconic(form.hwnd).as_bool());
+            let _ = ShowWindow(form.hwnd, SW_RESTORE);
+            assert!(!IsIconic(form.hwnd).as_bool());
+        }
+        SendMessageW(form.child(CLOSE_WINDOW)?, BM_CLICK, None, None);
+        for _ in 0..24 {
+            if form.next(None, None)? == Event::Command(CLOSE) {
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::Worker)
+}
+
+#[test]
 #[ignore = "native Gallery controls with disposable local files"]
 fn gallery_search_sort_and_refresh_keep_controls_on_the_right_files() -> Result<()> {
     fn visible(app: &App, id: u16) -> Result<bool> {

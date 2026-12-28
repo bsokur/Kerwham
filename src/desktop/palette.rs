@@ -10,8 +10,24 @@ pub(crate) const MINT: COLORREF = rgb(0x58f5b5);
 pub(crate) const TEXT: COLORREF = rgb(0xf5f7fa);
 pub(crate) const MUTED: COLORREF = rgb(0xb5bfce);
 pub(crate) const STRIP: COLORREF = rgb(0x1a302d);
+pub(crate) const LINE: COLORREF = rgb(0x363b46);
+pub(crate) const HOVER: COLORREF = rgb(0x303641);
+pub(crate) const FAINT: COLORREF = rgb(0x939eb1);
+pub(crate) const WELL: COLORREF = rgb(0x171a20);
+pub(crate) const CONTROL: COLORREF = rgb(0x282c35);
+pub(crate) const ACCENT: COLORREF = rgb(0x233b36);
+pub(crate) const CORAL: COLORREF = rgb(0xff9187);
 const fn rgb(hex: u32) -> COLORREF {
     COLORREF(hex.swap_bytes() >> 8)
+}
+
+pub(crate) fn caption_fill(close: bool, pressed: bool) -> COLORREF {
+    match (close, pressed) {
+        (true, true) => rgb(0x982a36),
+        (true, false) => rgb(0xc42b3b),
+        (false, true) => FIELD,
+        (false, false) => HOVER,
+    }
 }
 
 struct Typeface(HANDLE);

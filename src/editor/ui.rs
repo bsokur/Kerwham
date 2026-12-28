@@ -29,6 +29,9 @@ const VIDEO: u16 = 21;
 const AUDIO: u16 = 22;
 const CLEAR: u16 = 23;
 const APPLY_QUERY: u16 = 24;
+const MINIMIZE_WINDOW: u16 = 25;
+const CLOSE_WINDOW: u16 = 26;
+const HEADER_RULE: u16 = 27;
 const OPEN: u16 = 50;
 const DELETE: u16 = 60;
 const ORDER: [(Sort, bool, &str); 8] = [
@@ -258,6 +261,10 @@ impl App {
         let Event::Command(id) = event else {
             return self.interact(event);
         };
+        if id == MINIMIZE_WINDOW {
+            self.form.minimize(self.session.is_some());
+            return Ok(());
+        }
         if id == VISIBILITY {
             // SAFETY: query only this form, which outlives dispatch.
             let hidden = unsafe { IsIconic(self.form.hwnd) }.as_bool();

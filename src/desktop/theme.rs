@@ -9,13 +9,6 @@ use windows::Win32::UI::{
 const fn rgb(hex: u32) -> COLORREF {
     COLORREF(hex.swap_bytes() >> 8)
 }
-const LINE: COLORREF = rgb(0x363b46);
-const HOVER: COLORREF = rgb(0x303641);
-const FAINT: COLORREF = rgb(0x939eb1);
-const WELL: COLORREF = rgb(0x171a20);
-const CONTROL: COLORREF = rgb(0x282c35);
-const ACCENT: COLORREF = rgb(0x233b36);
-const CORAL: COLORREF = rgb(0xff9187);
 
 // There is one registered Settings class per process. Copy handles on the
 // owner STA instead of retaining a borrow of Form across window callbacks.
@@ -503,120 +496,11 @@ fn equals(value: &[u16], s: &str) -> bool {
     value.iter().copied().eq(s.encode_utf16())
 }
 
-// Includes the terminator. Allow long executable paths plus audio details.
-pub(super) const CHOICE_CAPACITY: usize = 8192;
-
-pub(super) fn choice_thumb(
-    panel: RECT,
-    dpi: i32,
-    visible: i32,
-    count: i32,
-    top: i32,
-) -> Option<RECT> {
-    if count <= visible || visible <= 0 {
-        return None;
-    }
-    let px = |v| scale(v, dpi);
-    let track = panel.bottom - px(9) * 2;
-    let length = (track * visible / count).max(px(22));
-    let y = px(9) + (track - length) * top / (count - visible);
-    Some(RECT {
-        left: panel.right - px(7),
-        right: panel.right - px(4),
-        top: y,
-        bottom: y + length,
-    })
-}
-
 pub(super) fn choice(item: &DRAWITEMSTRUCT) -> LRESULT {
     let Some(skin) = assets() else {
         return LRESULT(0);
     };
-    let list = item.hwndItem;
-    let dc = item.hDC;
-    let r = item.rcItem;
-    let index = WPARAM(item.itemID as usize);
-    let mut text = [0u16; CHOICE_CAPACITY];
-    // SAFETY: this STA populates the private LBS_HASSTRINGS control once,
-    // before showing it. Labels are immutable throughout drawing. Check the
-    // UTF-16 length including space for the terminator before LB_GETTEXT.
-    // Clip the common outline and scroll marker to this row, then restore
-    // the borrowed DC before returning to the Windows listbox.
-    unsafe {
-        let n = SendMessageW(list, LB_GETTEXTLEN, Some(index), None).0 as usize;
-        if n >= text.len() {
-            return LRESULT(0);
-        }
-        let copied = SendMessageW(
-            list,
-            LB_GETTEXT,
-            Some(index),
-            Some(LPARAM(text.as_mut_ptr() as isize)),
-        )
-        .0;
-        let mut panel = RECT::default();
-        if copied != n as isize || GetClientRect(list, &mut panel).is_err() {
-            return LRESULT(0);
-        }
-        let count = SendMessageW(list, LB_GETCOUNT, None, None).0 as i32;
-        let top = SendMessageW(list, LB_GETTOPINDEX, None, None).0 as i32;
-        let checked = GetWindowLongPtrW(list, GWLP_USERDATA) == index.0 as isize + 1;
-        let hot = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let saved = SaveDC(dc);
-        if saved == 0 {
-            return LRESULT(0);
-        }
-        let ink = Ink {
-            dc,
-            font: skin.regular,
-            icons: skin.icons,
-            r,
-            dpi: skin.dpi,
-            disabled: false,
-        };
-        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SelectObject(dc, ink.font);
-        SetBkMode(dc, TRANSPARENT);
-        ink.block(panel, rgb(0x191c23), rgb(0x464d5b), 19);
-        let visible = panel.bottom / (r.bottom - r.top).max(1);
-        let thumb = choice_thumb(panel, skin.dpi, visible, count, top);
-        let mut inset = r;
-        let _ = InflateRect(&mut inset, -ink.px(5), -ink.px(3));
-        if thumb.is_some() {
-            inset.right -= ink.px(5);
-        }
-        if hot || checked {
-            let fill = if checked { ACCENT } else { HOVER };
-            ink.block(inset, fill, fill, 12);
-        }
-        let mut bounds = r;
-        bounds.left += ink.px(15);
-        bounds.right = inset.right - ink.px(34);
-        ink.text(
-            bounds,
-            &mut text[..n],
-            if checked { MINT } else { TEXT },
-            DT_LEFT | DT_PATH_ELLIPSIS,
-        );
-        if checked {
-            ink.glyph(
-                RECT {
-                    left: bounds.right,
-                    right: inset.right,
-                    ..r
-                },
-                0xe73e,
-                MINT,
-            );
-        }
-        if let Some(thumb) = thumb {
-            ink.block(thumb, FAINT, FAINT, 3);
-        }
-        let _ = RestoreDC(dc, saved);
-    }
-    LRESULT(1)
+    window::choices::draw(item, skin.dpi, skin.regular, skin.icons)
 }
 
 pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
@@ -724,12 +608,8 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
                 (CONTROL, CONTROL, TEXT)
             };
             if (hover || pressed) && !disabled {
-                fill = if id == CLOSE_SETTINGS {
-                    if pressed {
-                        rgb(0x982a36)
-                    } else {
-                        rgb(0xc42b3b)
-                    }
+                fill = if caption {
+                    caption_fill(id == CLOSE_SETTINGS, pressed)
                 } else if fg == BASE {
                     if pressed {
                         rgb(0x41be91)

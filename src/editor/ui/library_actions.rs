@@ -34,54 +34,69 @@ impl App {
     }
 }
 
-struct Popup(HMENU);
+#[path = "../../desktop/choices.rs"]
+pub(super) mod choices;
 
-impl Drop for Popup {
-    fn drop(&mut self) {
-        // SAFETY: The unattached popup is owned here and modal tracking has
-        // ended. This also handles errors while building the menu.
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
-}
+use choices::{Dropdown, Route};
 
 impl form::Form {
+    fn order_list(&self, active: usize) -> Result<Dropdown> {
+        let labels = ORDER.map(|(_, _, label)| label);
+        Dropdown::open(
+            self.hwnd,
+            self.child(SORT)?,
+            &self.fonts,
+            self.dpi,
+            &labels,
+            Some(active),
+        )
+    }
+
     pub(super) fn choose_order(&self, active: usize) -> Result<Option<usize>> {
-        let button = self.child(SORT)?;
-        let mut bounds = RECT::default();
-        // SAFETY: The window thread owns both HWNDs throughout modal tracking.
-        // AppendMenuW copies each label. The procedure posts close requests,
-        // and TPM_NONOTIFY keeps selection dispatch outside this modal loop.
-        let choice = unsafe {
-            GetWindowRect(button, &mut bounds)?;
-            let menu = Popup(CreatePopupMenu()?);
-            for (i, &(_, _, label)) in ORDER.iter().enumerate() {
-                if i > 0 && i.is_multiple_of(2) {
-                    AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
+        self.track_order(self.order_list(active)?)
+    }
+
+    fn track_order(&self, popup: Dropdown) -> Result<Option<usize>> {
+        // Thumbnail polling resumes on the next ordinary timer tick. If a
+        // search delay expires in this loop, apply it once after dismissal.
+        let mut pending_search = false;
+        let choice = popup.track(
+            self.hwnd,
+            || false,
+            |msg, focused| {
+                if msg.hwnd == self.hwnd {
+                    match msg.message {
+                        form::COMMAND | WM_CLOSE => return Ok(Route::Defer),
+                        WM_TIMER if msg.wParam.0 == form::SEARCH_DELAY => {
+                            // SAFETY: this timer belongs to the live owner window.
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), form::SEARCH_DELAY);
+                            }
+                            pending_search = true;
+                            return Ok(Route::Handled);
+                        }
+                        _ => {}
+                    }
                 }
-                let mark = if i == active {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-                AppendMenuW(menu.0, MF_STRING | mark, i + 1, &HSTRING::from(label))?;
+                if !focused {
+                    return Ok(Route::Dismiss);
+                }
+                Ok(Route::Dispatch)
+            },
+        );
+        drop(popup);
+        if pending_search {
+            // SAFETY: scalar command for the owner's outer dispatch loop.
+            unsafe {
+                PostMessageW(
+                    Some(self.hwnd),
+                    form::COMMAND,
+                    WPARAM(usize::from(APPLY_QUERY)),
+                    LPARAM(0),
+                )?;
             }
-            TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
-                bounds.right,
-                bounds.bottom,
-                None,
-                self.hwnd,
-                None,
-            )
-            .0
-        };
-        // IDs start at one. Zero indicates dismissal.
-        Ok((1..=ORDER.len() as i32)
-            .contains(&choice)
-            .then(|| choice as usize - 1))
+        }
+        choice
     }
 
     pub(super) fn query(&self) -> Result<String> {
@@ -101,6 +116,78 @@ impl form::Form {
             let _ = SetFocus(Some(edit));
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    fn post(hwnd: HWND, message: u32, value: usize, point: isize) -> Result<()> {
+        // SAFETY: scalar test input to controls on this thread only.
+        unsafe { PostMessageW(Some(hwnd), message, WPARAM(value), LPARAM(point))? };
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "native Gallery popup and queued input, no library scan or media"]
+    fn gallery_sort_popup() -> Result<()> {
+        let form = Form::new()?;
+        form.switch(false)?;
+        let button = form.child(SORT)?;
+        // SAFETY: the disposable window is owned by this test thread.
+        unsafe {
+            let _ = ShowWindow(form.hwnd, SW_SHOW);
+        }
+        // Drain any initial WM_SIZE commands before opening the popup.
+        post(form.hwnd, form::COMMAND, REFRESH.into(), 0)?;
+        while form.next(None, None)? == Event::Command(VISIBILITY) {}
+
+        let key = |list, key: VIRTUAL_KEY| post(list, WM_KEYDOWN, key.0.into(), 0);
+        let menu = form.order_list(0)?;
+        assert_eq!(menu.visible, ORDER.len() as i32);
+        // SAFETY: our list is live and the query has only scalar arguments.
+        let row = unsafe { SendMessageW(menu.list, LB_GETITEMHEIGHT, None, None).0 };
+        assert_eq!(row, scale(choices::ROW, form.dpi) as isize);
+        key(menu.list, VK_DOWN)?;
+        key(menu.list, VK_RETURN)?;
+        assert_eq!(form.track_order(menu)?, Some(1));
+        // SAFETY: the form still owns the anchor after the list is destroyed.
+        unsafe {
+            assert_eq!(GetFocus(), button);
+            assert_eq!(GetWindowLongPtrW(button, GWLP_USERDATA) & 4, 0);
+            assert!(GetDlgItem(Some(form.hwnd), choices::ID.into()).is_err());
+        }
+
+        let menu = form.order_list(1)?;
+        let point = ((row * 6 + row / 2) << 16) | 20;
+        for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            post(menu.list, message, 0, point)?;
+        }
+        key(menu.list, VK_ESCAPE)?;
+        assert_eq!(form.track_order(menu)?, Some(6));
+
+        let menu = form.order_list(6)?;
+        post(form.hwnd, WM_TIMER, form::SEARCH_DELAY, 0)?;
+        key(menu.list, VK_HOME)?;
+        post(menu.list, WM_KEYDOWN, VK_RETURN.0.into(), 1 << 30)?;
+        key(menu.list, VK_ESCAPE)?;
+        assert_eq!(form.track_order(menu)?, None);
+        post(button, WM_KEYDOWN, VK_RETURN.0.into(), 1 << 30)?;
+        post(form.hwnd, form::COMMAND, REFRESH.into(), 0)?;
+        assert_eq!(form.next(None, None)?, Event::Command(APPLY_QUERY));
+        assert_eq!(form.next(None, None)?, Event::Command(REFRESH));
+
+        let menu = form.order_list(6)?;
+        post(form.hwnd, WM_LBUTTONDOWN, 0, 0)?;
+        key(menu.list, VK_ESCAPE)?;
+        assert_eq!(form.track_order(menu)?, None);
+        let menu = form.order_list(6)?;
+        post(form.hwnd, WM_CLOSE, 0, 0)?;
+        assert_eq!(form.track_order(menu)?, None);
+        assert_eq!(form.next(None, None)?, Event::Command(CLOSE));
         Ok(())
     }
 }
