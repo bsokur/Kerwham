@@ -29,6 +29,8 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. [Automatic game recording](#automatic-game-recording), Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
+[Recording quality](#recording-quality) defaults to **1080p60 with Auto bitrate**. Choose Native to keep the game's resolution up to 4K, or cap the output to save GPU work and replay memory.
+
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
@@ -158,15 +160,13 @@ Start-Process .\target\release\kerwham.exe
 
 The status strip shows whether capture is off, recording or frozen. The capture controls, clips folder and **Open gallery** stay visible on all six tabs. Use **Ctrl+Tab** and **Ctrl+Shift+Tab** to change tabs without losing edits. **Tab** moves between controls. Switches show **On** or **Off**, and a down arrow opens a menu. See the [Settings checks and timings](evidence/M3.md#settings-redesign).
 
-1. In **Recording**, set **Replay length** from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track and any playback mix. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
+1. In **Recording**, set **Replay length** from 15 to 300 seconds. Choose [resolution, frame rate and bitrate](#recording-quality) in **Advanced**. The estimate includes the enabled audio tracks and any playback mix. Live status shows playable history.
 2. Review **Audio tracks**. Game audio includes in-game voices. Choose [what to record](#choose-an-audio-mode) and enable your microphone only with consent. Under [**F9 audio sources**](#f9-audio-sources), check the tracks to save together and choose **Done**.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
-
-**Auto 60 → 30 fps** is off by default. When enabled, capacity skips above 5% in each of two consecutive five-second intervals restart recording at 30 fps. This clears live replay history and preserves the source, audio choices, size and bitrate. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
 
 On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
 
@@ -175,6 +175,26 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 **Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+
+### Recording quality
+
+Open **Settings → Advanced → Size** while idle. **Standard** caps recordings at 1080p and 60 fps. **Economy** caps them at 720p and 30 fps. Both use **Auto** bitrate. Changing a video setting selects **Custom**. Click **Save settings** to keep your choices.
+
+| Size | Maximum output | Auto at 30 fps | Auto at 60 fps |
+| --- | --- | ---: | ---: |
+| Native | Window size up to 3840 × 2160 | Based on actual size | Based on actual size |
+| 720p | 1280 × 720 | 4 Mb/s | 6 Mb/s |
+| 1080p | 1920 × 1080 | 6 Mb/s | 10 Mb/s |
+| 1440p | 2560 × 1440 | 12 Mb/s | 18 Mb/s |
+| 4K | 3840 × 2160 | 30 Mb/s | 45 Mb/s |
+
+Kerwham fits both axes without enlarging the image. A 1440p game records at 1080p under Standard, while a 720p game stays at 720p. An ultrawide 3440 × 1440 window fits the 1080p cap at 1920 × 804. The GPU preserves the aspect ratio to the nearest even dimensions required by the video format.
+
+**Video bitrate → Auto** chooses a target from the actual pixel count and frame rate when capture starts. For intermediate sizes Kerwham interpolates between the [rate targets](docs/10-budgets.md). To set a fixed bitrate, choose 1–20 Mb/s in single steps or 25–60 Mb/s in steps of five. Existing numeric custom settings stay manual. Higher bitrates shorten the history that fits in memory. The estimate uses the maximum size while idle and the resolved target during capture. The status strip shows the output dimensions, frame rate and target bitrate.
+
+**Auto 60 → 30 fps** is a separate, optional overload control. Capacity skips above 5% in two consecutive five-second intervals restart recording at 30 fps and clear live history. Auto recalculates the bitrate. A manual target stays fixed. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
+
+Keep the SDR window at a fixed size while recording. For a source wider than 3840 or taller than 2160, choose a cap instead of Native. Inputs are limited to 5,120 pixels per side and 8,847,360 pixels total. The capture GPU must accept the exact hardware H.264 format. If it cannot, try a lower cap or 30 fps. See the [hardware checks and limitations](evidence/M3.md#dynamic-resolution-and-automatic-bitrate).
 
 ### Automatic game recording
 
@@ -325,7 +345,7 @@ The editor targets local Kerwham recordings up to ten minutes long. It supports 
 
 ## Live replay
 
-Build the Windows diagnostic, then run these commands in PowerShell 7 from the checkout. The new console uses a fresh local folder for clips. Keep that console focused until the Windows picker appears. Select one non-sensitive, visible SDR window up to 1920 × 1080. Keep its size and display fixed.
+Build the Windows diagnostic, then run these commands in PowerShell 7 from the checkout. The new console uses a fresh local folder for clips. Keep that console focused until the Windows picker appears. Select one non-sensitive, visible SDR window. Console replay uses the [Standard recording limits](#recording-quality). Keep the window size and display fixed.
 
 ```powershell
 $exe = (Resolve-Path .\target\release\kerwham.exe).Path
