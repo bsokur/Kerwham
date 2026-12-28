@@ -303,6 +303,16 @@ fn thirty_desktop_saves_and_full_decodes() -> Result<(), Error> {
 #[test]
 #[ignore = "generated WGC window and silent game audio, no global keys"]
 fn desktop_game_audio_survives_a_video_thread_stall() -> Result<(), Error> {
+    game_audio_during_stall(true, 75)
+}
+
+#[test]
+#[ignore = "console replay of generated WGC motion and silent process audio, no global keys"]
+fn console_game_audio_survives_a_video_thread_stall() -> Result<(), Error> {
+    game_audio_during_stall(false, 175)
+}
+
+fn game_audio_during_stall(desktop: bool, hold_ms: u64) -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let child = Window::silent_motion()?;
     let source = child.source()?;
@@ -311,7 +321,7 @@ fn desktop_game_audio_survives_a_video_thread_stall() -> Result<(), Error> {
     let bridge = desktop::Bridge::default();
     let mut session =
         Session::with_controls(&options, env::temp_dir(), Controls::notifications_only()?)?;
-    session.desktop = Some(&bridge);
+    session.desktop = desktop.then_some(&bridge);
     let mut before = None;
     let mut resumed = false;
     let run = session.record(&source, None, |s| {
@@ -330,7 +340,7 @@ fn desktop_game_audio_survives_a_video_thread_stall() -> Result<(), Error> {
                 before = Some(audio.end().0);
                 // Block only the video coordinator, just after it drains audio.
                 // Use real WASAPI packets and keep the normal 40 ms drift guard.
-                thread::sleep(Duration::from_millis(75));
+                thread::sleep(Duration::from_millis(hold_ms));
             }
         }
         Ok(())

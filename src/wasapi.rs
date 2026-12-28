@@ -16,8 +16,9 @@ use windows::core::{Error as Native, HRESULT};
 
 #[cfg(test)]
 thread_local! {
-    // A one-shot failure on the capture MTA. Never changes the device.
-    pub(crate) static INVALIDATE_NEXT_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Only the fixture and its own audio MTA share this one-shot signal.
+    // Unrelated concurrent tests must never invalidate one another.
+    pub(crate) static INVALIDATE_NEXT_POLL: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> = Default::default();
 }
 #[cfg(test)]
 pub(crate) const DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32; // AUDCLNT_E_DEVICE_INVALIDATED
@@ -305,7 +306,10 @@ impl Input {
             )
         };
         #[cfg(test)]
-        let status = if INVALIDATE_NEXT_POLL.replace(false) && status >= 0 {
+        let status = if status >= 0
+            && INVALIDATE_NEXT_POLL
+                .with_borrow(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel))
+        {
             DEVICE_INVALIDATED
         } else {
             status
@@ -445,7 +449,8 @@ mod tests {
         assert!(earliest >= -400_000 && latest <= 2_500_000);
         assert!((86_400..=105_600).contains(&frames));
         // Exercise the error on this input without changing a Windows device.
-        INVALIDATE_NEXT_POLL.set(true);
+        INVALIDATE_NEXT_POLL
+            .with_borrow(|flag| flag.store(true, std::sync::atomic::Ordering::Release));
         let result = input.poll(&mut scratch);
         scratch.fill(0);
         assert!(matches!(result, Err(Error::Native(_, e)) if e.code().0 == DEVICE_INVALIDATED));

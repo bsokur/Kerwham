@@ -65,15 +65,19 @@ fn losing_an_endpoint_stops_the_whole_session() -> Result<(), Error> {
         if s.start.elapsed() > Duration::from_secs(10) {
             return Err(Error::Clock);
         }
-        if s.replay.state() == State::Ready {
-            assert!(!triggered);
+        if !triggered && s.replay.state() == State::Ready {
             triggered = true;
-            wasapi::INVALIDATE_NEXT_POLL.set(true);
+            wasapi::INVALIDATE_NEXT_POLL
+                .with_borrow(|flag| flag.store(true, std::sync::atomic::Ordering::Release));
         }
         Ok(())
     });
     session.close()?;
-    assert!(triggered && !wasapi::INVALIDATE_NEXT_POLL.get());
+    assert!(
+        triggered
+            && !wasapi::INVALIDATE_NEXT_POLL
+                .with_borrow(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    );
     assert!(
         matches!(
             outcome,

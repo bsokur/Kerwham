@@ -1,5 +1,5 @@
 //! A video transform can block the coordinator longer than Windows retains
-//! process audio, regardless of how the window was selected. Desktop inputs
+//! process audio, regardless of how the window was selected. All live inputs
 //! own their WASAPI clients and encoders on a dedicated MTA. Only encoded
 //! units and bounded track metadata cross back to the replay owner.
 mod automatic;
@@ -60,7 +60,6 @@ impl Bank {
     fn open(
         devices: Vec<Device>,
         plan: AudioPlan,
-        background: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut streams = Vec::with_capacity(devices.len());
@@ -72,7 +71,7 @@ impl Bank {
             let (source, input) = match device {
                 Device::Microphone(id) => (Source::Microphone, Input::microphone(&id)?),
                 Device::System(id) => (Source::Game, Input::system(&id)?),
-                Device::Process(source, pid) if background && streams.is_empty() => {
+                Device::Process(source, pid) if streams.is_empty() => {
                     (source, Input::notified_process(pid)?)
                 }
                 Device::Process(source, pid) => (source, Input::process(pid)?),
@@ -149,14 +148,18 @@ impl Worker {
         let (start, commands) = mpsc::sync_channel(1);
         let (ready, opened) = mpsc::sync_channel(1);
         let (send, packets) = mpsc::sync_channel(SLOTS);
+        #[cfg(test)]
+        let invalidate = wasapi::INVALIDATE_NEXT_POLL.with_borrow(Arc::clone);
         let thread = thread::Builder::new()
             .name("replay-audio".into())
             .spawn(move || {
                 let _mta = crate::initialize()?;
+                #[cfg(test)]
+                wasapi::INVALIDATE_NEXT_POLL.set(invalidate);
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
                     let config = plan.automatic.take();
-                    let mut bank = Bank::open(devices, plan, true, cancelled)?;
+                    let mut bank = Bank::open(devices, plan, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
@@ -252,12 +255,7 @@ impl Drop for Worker {
     }
 }
 
-enum Owner {
-    Local(Box<Bank>),
-    Background(Worker),
-}
-
-pub(super) struct Inputs(Owner);
+pub(super) struct Inputs(Option<Worker>);
 
 impl Inputs {
     pub(super) fn open(
@@ -275,88 +273,80 @@ impl Inputs {
                 .then(|| automatic::Config::new(game, session.desktop.ok_or(Error::NoAudio)?))
                 .transpose()?,
         };
-        if let Some(ui) = session.desktop
-            && !devices.is_empty()
-        {
-            return Worker::open(devices, plan, Arc::clone(&ui.stop))
-                .map(Owner::Background)
-                .map(Self);
+        if devices.is_empty() {
+            return Ok(Self(None));
         }
-        Ok(Self(Owner::Local(Box::new(Bank::open(
-            devices,
-            plan,
-            false,
-            || session.controls.stopped(),
-        )?))))
+        // Console cancellation is process-wide. Desktop workers also
+        // observe the stop flag for their particular selection.
+        let stop = session
+            .desktop
+            .map(|ui| Arc::clone(&ui.stop))
+            .unwrap_or_default();
+        Ok(Self(Some(Worker::open(devices, plan, stop)?)))
     }
 
     pub(super) fn start(&mut self, controls: &Controls) -> Result<(), Error> {
-        match &mut self.0 {
-            Owner::Local(bank) => bank.start(|| controls.stopped()),
-            Owner::Background(worker) => {
-                if worker
-                    .start
-                    .as_ref()
-                    .ok_or(Error::NoAudio)?
-                    .try_send(())
-                    .is_err()
-                    || worker.ready.recv().is_err()
-                {
-                    return Err(worker.failure());
-                }
-                Ok(())
-            }
+        if controls.stopped() {
+            return Err(Error::Cancelled);
         }
+        let Some(worker) = &mut self.0 else {
+            return Ok(());
+        };
+        if worker
+            .start
+            .as_ref()
+            .ok_or(Error::NoAudio)?
+            .try_send(())
+            .is_err()
+            || worker.ready.recv().is_err()
+        {
+            return Err(worker.failure());
+        }
+        Ok(())
     }
 
     pub(super) fn pump(&mut self, session: &mut Session<'_>) -> Result<(), Error> {
-        match &mut self.0 {
-            Owner::Local(bank) => {
-                bank.pump(stop::cancelled, |t, p, d, b| admit(session, t, p, d, b))
-            }
-            Owner::Background(worker) => {
-                if worker.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-                    return Err(worker.failure());
+        let Some(worker) = &mut self.0 else {
+            return Ok(());
+        };
+        if worker.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(worker.failure());
+        }
+        for _ in 0..SLOTS {
+            match worker.packets.try_recv() {
+                Ok(Message::Packet(unit)) => {
+                    admit(session, unit.track, unit.pts, unit.duration, &unit.data)?
                 }
-                for _ in 0..SLOTS {
-                    match worker.packets.try_recv() {
-                        Ok(Message::Packet(unit)) => {
-                            admit(session, unit.track, unit.pts, unit.duration, &unit.data)?
-                        }
-                        Ok(Message::Assigned(source, name)) => {
-                            session.replay.assign_application(source, &name)?;
-                            let index = Source::AUTOMATIC
-                                .iter()
-                                .position(|s| *s == source)
-                                .ok_or(Error::NoAudio)?;
-                            session.assigned[index] = true;
-                            if let Some(ui) = session.desktop {
-                                let row = session.assigned[..index]
-                                    .iter()
-                                    .filter(|&&assigned| assigned)
-                                    .count();
-                                ui.status().automatic_apps.insert(row, name);
-                            }
-                        }
-                        Ok(Message::Full) => {
-                            if let Some(ui) = session.desktop {
-                                ui.status().automatic_full = true;
-                            }
-                        }
-                        Ok(Message::Unavailable) => {
-                            if let Some(ui) = session.desktop {
-                                ui.notice(
-                                    "Some app audio was unavailable. Check Audio mixer.".into(),
-                                );
-                            }
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return Err(worker.failure()),
+                Ok(Message::Assigned(source, name)) => {
+                    session.replay.assign_application(source, &name)?;
+                    let index = Source::AUTOMATIC
+                        .iter()
+                        .position(|s| *s == source)
+                        .ok_or(Error::NoAudio)?;
+                    session.assigned[index] = true;
+                    if let Some(ui) = session.desktop {
+                        let row = session.assigned[..index]
+                            .iter()
+                            .filter(|&&assigned| assigned)
+                            .count();
+                        ui.status().automatic_apps.insert(row, name);
                     }
                 }
-                Ok(())
+                Ok(Message::Full) => {
+                    if let Some(ui) = session.desktop {
+                        ui.status().automatic_full = true;
+                    }
+                }
+                Ok(Message::Unavailable) => {
+                    if let Some(ui) = session.desktop {
+                        ui.notice("Some app audio was unavailable. Check Audio mixer.".into());
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(worker.failure()),
             }
         }
+        Ok(())
     }
 }
 
