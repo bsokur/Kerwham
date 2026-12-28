@@ -342,6 +342,7 @@ impl<'a> Session<'a> {
                             Save::Audio(Source::Game) => "game audio",
                             Save::Audio(Source::Microphone) => "microphone",
                             Save::Audio(Source::Discord) => "Discord audio",
+                            Save::Audio(Source::App1 | Source::App2) => "application audio",
                         };
                         format!("Saved {name} · {track} · {:.3} s", seconds(range.ticks()))
                     }
@@ -559,7 +560,7 @@ impl<'a> Session<'a> {
                 // This encoder and its PCM queues belong to this generation
                 // alone. Drop them with the inputs on stop or a rate change.
                 let mut mixer = opts.contributors().map(Mixer::new).transpose()?;
-                for s in Source::ALL {
+                for s in Source::BASE {
                     if !opts.enabled[s as usize] {
                         continue;
                     }
@@ -568,6 +569,7 @@ impl<'a> Session<'a> {
                     }
                     let input = match s {
                         Source::Game => Input::process(game.pid())?,
+                        Source::App1 | Source::App2 => return Err(Error::Identity),
                         Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
                         Source::Discord => {
                             Input::process(discord.as_ref().ok_or(Error::Identity)?.pid())?

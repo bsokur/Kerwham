@@ -14,11 +14,49 @@ pub enum Source {
     Microphone,
     /// Authorized desktop Discord process.
     Discord,
+    /// First selected application process tree.
+    App1,
+    /// Second selected application process tree.
+    App2,
 }
 
 impl Source {
+    /// Fixed sources understood by older recordings and the console probes.
+    pub const BASE: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
+    /// Stable slots for explicitly selected application trees.
+    pub const APPS: [Self; 2] = [Self::App1, Self::App2];
     /// Iterate in file order, skipping disabled sources at the call site.
-    pub const ALL: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
+    pub const ALL: [Self; 5] = [
+        Self::Game,
+        Self::Microphone,
+        Self::Discord,
+        Self::App1,
+        Self::App2,
+    ];
+
+    /// Recognize original handler names in a clip. Application labels are
+    /// display text only and must never be used to authorize capture.
+    pub fn from_label(label: &str) -> Option<Self> {
+        let (slot, name) = match label {
+            "Game" => return Some(Self::Game),
+            "Microphone" => return Some(Self::Microphone),
+            "Discord" => return Some(Self::Discord),
+            _ => label.split_once(" - ")?,
+        };
+        if !(5..=80).contains(&name.len())
+            || !name.to_ascii_lowercase().ends_with(".exe")
+            || name
+                .chars()
+                .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        {
+            return None;
+        }
+        match slot {
+            "App 1" => Some(Self::App1),
+            "App 2" => Some(Self::App2),
+            _ => None,
+        }
+    }
 }
 
 /// One encoded timeline. Only original sources can be selected by F9.
@@ -74,6 +112,7 @@ pub struct Format {
     size: [u16; 2],
     avcc: Box<[u8]>,
     audio: [Option<[u8; 2]>; 3],
+    applications: [Option<String>; 2],
     mix: bool,
 }
 
@@ -98,11 +137,12 @@ impl Format {
             size,
             avcc: Box::default(),
             audio,
+            applications: [None, None],
             mix: false,
         })
     }
 
-    /// Copy the decoder configuration once. `audio` follows [Source::ALL].
+    /// Copy the decoder configuration once. `audio` follows [Source::BASE].
     ///
     /// # Errors
     /// Requires 720p or 1080p, one SPS/PPS pair and raw 48 kHz stereo AAC-LC
@@ -121,13 +161,43 @@ impl Format {
         Ok(format)
     }
 
+    /// Enable a separate 48 kHz stereo AAC-LC stream in a stable app slot.
+    /// Only the executable basename travels with a sealed job.
+    ///
+    /// # Errors
+    /// Rejects fixed sources, duplicate slots and invalid executable names.
+    pub fn with_application(mut self, source: Source, name: &str) -> Result<Self, Error> {
+        let slot = Source::APPS
+            .iter()
+            .position(|&s| s == source)
+            .ok_or(Error::Format)?;
+        let label = format!("App {} - {name}", slot + 1);
+        if self.applications[slot].is_some() || Source::from_label(&label) != Some(source) {
+            return Err(Error::Format);
+        }
+        self.applications[slot] = Some(label);
+        Ok(self)
+    }
+
+    /// MP4 handler name, or an empty string for an unassigned app slot.
+    pub fn label(&self, source: Source) -> &str {
+        match source {
+            Source::Game => "Game",
+            Source::Microphone => "Microphone",
+            Source::Discord => "Discord",
+            Source::App1 => self.applications[0].as_deref().unwrap_or_default(),
+            Source::App2 => self.applications[1].as_deref().unwrap_or_default(),
+        }
+    }
+
     /// Require an additional 48 kHz stereo AAC-LC stream (ASC 11 90) on F8.
     /// The producer must supply [Track::Mix] alongside the original sources.
     ///
     /// # Errors
-    /// Returns [Error::Format] if fewer than two sources are enabled.
+    /// Returns [Error::Format] if there are no originals. A single input can
+    /// need a separate playback level while retaining its original samples.
     pub fn with_mix(mut self) -> Result<Self, Error> {
-        if self.audio.iter().flatten().count() < 2 {
+        if !Source::ALL.into_iter().any(|s| self.audio(s).is_some()) {
             return Err(Error::Format);
         }
         self.mix = true;
@@ -141,6 +211,7 @@ impl Format {
 
     pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
         let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
+        format.applications.clone_from(&self.applications);
         format.mix = self.mix;
         Ok(format)
     }
@@ -167,7 +238,10 @@ impl Format {
     }
     /// Return the named track's AudioSpecificConfig, or absence if disabled.
     pub fn audio(&self, source: Source) -> Option<[u8; 2]> {
-        self.audio[source as usize]
+        match source {
+            Source::App1 | Source::App2 => (!self.label(source).is_empty()).then_some([0x11, 0x90]),
+            _ => self.audio[source as usize],
+        }
     }
 
     pub(crate) fn check(&self, sample: Sample<'_>) -> Result<bool, Error> {

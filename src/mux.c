@@ -109,21 +109,24 @@ void kw_free(Mux *m) {
 
 // This proof accepts only two-byte AAC-LC AudioSpecificConfig at 48 kHz,
 // stereo. Keep one independent configuration and timeline per input.
+// Rust validates each handler against its source before handing off the
+// bounded UTF-8 buffer. av_dict_set copies the name during kw_open.
 typedef struct {
     uint32_t source, start_sample, units;
     uint8_t asc[2];
+    char label[90];
 } Audio;
-_Static_assert(sizeof(Audio) == 16, "Rust Audio layout");
-enum { PLAYBACK_MIX = 3, AUDIO_LIMIT = 4 };
-static const char *const labels[] = { "Game", "Microphone", "Discord", "Playback Mix" };
+_Static_assert(sizeof(Audio) == 104, "Rust Audio layout");
+enum { PLAYBACK_MIX = 5, AUDIO_LIMIT = PLAYBACK_MIX + 1 };
 
 static int valid_audio(const Audio *a, uint32_t n, int video) {
     if (n > AUDIO_LIMIT || (!video && n != 1)) return 0;
     const uint32_t first_source = (n && a[0].source == PLAYBACK_MIX) ? 1 : 0;
-    if (first_source && (!video || n < 3)) return 0;
+    if (first_source && (!video || n < 2)) return 0;
     for (uint32_t i = 0; i < n; ++i) {
         if ((i >= first_source && a[i].source >= PLAYBACK_MIX)
             || (i > first_source && a[i-1].source >= a[i].source)
+            || !a[i].label[0] || !memchr(a[i].label, 0, sizeof a[i].label)
             || a[i].asc[0] != 0x11 || a[i].asc[1] != 0x90 || !a[i].units
             || a[i].units > 302*48000/1024 || a[i].start_sample > 302*48000 - 1024*a[i].units
             || (!video && (a[i].start_sample || a[i].units > 703))) return 0;
@@ -182,7 +185,7 @@ static int add_audio(AVFormatContext *fmt, const Audio *a, int first) {
     if (!p->extradata) return AVERROR(ENOMEM);
     memcpy(p->extradata, a->asc, 2);
     p->extradata_size = 2;
-    return av_dict_set(&s->metadata, "handler_name", labels[a->source], 0);
+    return av_dict_set(&s->metadata, "handler_name", a->label, 0);
 }
 
 int kw_open(HANDLE file, const uint8_t *avcc, int size, const Audio *audio,
@@ -427,7 +430,7 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
         AVCodecParameters *par = s->codecpar;
         const AVDictionaryEntry *tag = av_dict_get(s->metadata, "handler_name", NULL, 0);
         if (s->id != s->index + 1 || s->disposition != (i ? 0 : AV_DISPOSITION_DEFAULT)
-            || !tag || strcmp(tag->value, labels[audio[i].source])
+            || !tag || strcmp(tag->value, audio[i].label)
             || par->codec_type != AVMEDIA_TYPE_AUDIO || par->codec_id != AV_CODEC_ID_AAC
             || par->sample_rate != 48000 || par->ch_layout.nb_channels != 2
             || par->extradata_size != 2 || !par->extradata || memcmp(par->extradata, audio[i].asc, 2)

@@ -1,7 +1,10 @@
 //! Inspect a read-pinned clip. Use FFprobe for the demuxer's packet positions,
 //! then check the original AVC bytes at those positions, not just key flags.
 use crate::{Error, Job, Result, Tool};
-use kerwham::edit::{Frame, Media, Plan, Track};
+use kerwham::{
+    Source,
+    edit::{Frame, Media, Plan, Track},
+};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -15,14 +18,14 @@ mod avc_sample;
 
 const INVALID: Error = Error::Invalid("The clip has invalid or unsupported stream timing.");
 const UNSUPPORTED: Error = Error::Invalid(
-    "Choose H.264 without B-frames, AAC, PCM 16-bit WAV or MP3 with up to three mono or stereo tracks.",
+    "Choose H.264 without B-frames, AAC, PCM 16-bit WAV or MP3 with up to five mono or stereo tracks.",
 );
 const PICTURE: Error = Error::Invalid(
     "The H.264 stream needs one stable SPS/PPS pair and an independent first frame.",
 );
 const LIMIT: Error = Error::Invalid("This clip exceeds the editor's size or duration limits.");
-// One video, one playback mix and up to three editable sources.
-pub(super) const MAX_STREAMS: &str = "5";
+// One video, one playback mix and up to five editable sources.
+pub(super) const MAX_STREAMS: &str = "7";
 
 fn probe(path: &Path, job: &Job, packets: bool) -> Result<String> {
     let suffix = path
@@ -152,6 +155,14 @@ struct Input {
     streams: Vec<Stream>,
 }
 
+// Flat output quotes $ and backtick even inside otherwise legal filenames.
+// All remaining escapes (including control characters) fail label validation.
+// Display these labels only. FFmpeg receives numeric stream ordinals.
+fn original_label(name: &str) -> Option<(Source, String)> {
+    let label = name.replace("\\$", "$").replace("\\`", "`");
+    Some((Source::from_label(&label)?, label))
+}
+
 fn metadata(flat: &str) -> Result<Input> {
     let fields: BTreeMap<_, _> = flat
         .lines()
@@ -167,8 +178,8 @@ fn metadata(flat: &str) -> Result<Input> {
     let mut audio = Vec::new();
     let mut picture = false;
     let mut mix = false;
-    let mut source_order = ["Game", "Microphone", "Discord"].into_iter();
-    for n in 0..5 {
+    let mut source_order = Source::ALL.into_iter();
+    for n in 0..Source::ALL.len() + 2 {
         let field = |key: &str| {
             fields
                 .get(format!("streams.stream.{n}.{key}").as_str())
@@ -203,7 +214,7 @@ fn metadata(flat: &str) -> Result<Input> {
                 picture = true;
             }
             (Some("audio"), Some(codec @ ("aac" | "mp3" | "pcm_s16le")))
-                if audio.len() < 3
+                if audio.len() < Source::ALL.len()
                     && matches!(field("sample_rate"), Some("44100" | "48000"))
                     && matches!(field("channels"), Some("1" | "2")) =>
             {
@@ -226,19 +237,19 @@ fn metadata(flat: &str) -> Result<Input> {
                     streams.push(Stream::PlaybackMix);
                     continue;
                 }
+                let source = name.and_then(original_label);
                 if mix
                     && (!aac
                         || field("channels") != Some("2")
                         || field("disposition.default") != Some("0")
-                        || !source_order.any(|expected| name == Some(expected)))
+                        || !source
+                            .as_ref()
+                            .is_some_and(|(id, _)| source_order.any(|expected| *id == expected)))
                 {
                     return Err(UNSUPPORTED);
                 }
                 let index = audio.len();
-                let label = match name {
-                    Some(name @ ("Game" | "Microphone" | "Discord")) => name.to_owned(),
-                    _ => format!("Audio {}", index + 1),
-                };
+                let label = source.map_or_else(|| format!("Audio {}", index + 1), |(_, name)| name);
                 let start_us = time(field("start_time").ok_or(INVALID)?)? - origin_us;
                 let copy_span = if aac {
                     let start = field("start_pts").and_then(|v| v.parse::<i64>().ok());
@@ -260,7 +271,10 @@ fn metadata(flat: &str) -> Result<Input> {
             _ => return Err(UNSUPPORTED),
         }
     }
-    if streams.is_empty() || (mix && audio.len() < 2) {
+    if streams.is_empty()
+        || (mix && audio.is_empty())
+        || fields.contains_key(format!("streams.stream.{MAX_STREAMS}.index").as_str())
+    {
         return Err(UNSUPPORTED);
     }
     Ok(Input {
@@ -495,14 +509,24 @@ streams.stream.0.extradata="\n00000000: 0164 002a ffe1 0005 6764 002a 8001 0002\
                  {prefix}.disposition.default={}\n",
                 u8::from(n == 1)
             ));
-            if n == 2 {
+            if n == 1 {
                 assert!(metadata(&flat).is_err());
+            } else if n == 2 {
+                // A single application can have a non-unity playback level.
+                let one = metadata(&flat.replace("Game", "App 2 - Solo.exe"))?;
+                assert_eq!(one.media.audio[0].audio_index, 1);
             }
         }
         let tracks = metadata(&flat)?.media.audio;
         assert_eq!(tracks.len(), 2);
         assert_eq!((tracks[0].audio_index, tracks[1].audio_index), (1, 2));
         assert!(metadata(&flat.replace("Microphone", "Discord")).is_ok());
+        let apps = flat
+            .replace("Game", "App 1 - Notes & Calls.exe")
+            .replace("Microphone", r"App 2 - 音\$.exe");
+        let tracks = metadata(&apps)?.media.audio;
+        assert_eq!(tracks[0].label, "App 1 - Notes & Calls.exe");
+        assert_eq!(tracks[1].label, "App 2 - 音$.exe");
         for changed in [
             flat.replace("default=0", "default=1"),
             flat.replace("default=1", "default=0"),
@@ -511,6 +535,10 @@ streams.stream.0.extradata="\n00000000: 0164 002a ffe1 0005 6764 002a 8001 0002\
             flat.replace("Microphone", "Playback Mix"),
             flat.replace("Microphone", "Unknown"),
             flat.replace("channels=2", "channels=1"),
+            apps.replace("App 2", "App 1"),
+            apps.replace("App 2", "App 3"),
+            apps.replace("Notes & Calls", r"folder\app"),
+            apps.replace("Notes & Calls", r"bad\ntext"),
         ] {
             assert!(metadata(&changed).is_err());
         }
@@ -533,6 +561,12 @@ format.duration="6.000000""#;
         assert_eq!(info.streams.len(), 1);
         assert_eq!(info.media.audio[0].start_us, 125_000);
         assert_eq!(info.media.audio[0].label, "Audio 1");
+        let app = flat.replace(r"Game\nstreams.stream.1.index=1", "App 2 - Chat.exe");
+        let solo = metadata(&app)?.media.audio;
+        assert_eq!(
+            (solo[0].label.as_str(), solo[0].audio_index),
+            ("App 2 - Chat.exe", 0)
+        );
         assert!(metadata(&flat.replace("aac", "ac3")).is_err());
         assert!(metadata(&flat.replace("channels=2", "channels=6")).is_err());
         Ok(())

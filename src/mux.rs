@@ -10,7 +10,11 @@ use std::{
     ptr::{self, NonNull},
 };
 
-/// Optional playback mix (3) followed by 0 Game, 1 Microphone, 2 Discord.
+// Must agree with mux.c. No selectable source uses the derived mix ID.
+pub(crate) const PLAYBACK_MIX: u32 = kerwham::Source::ALL.len() as u32;
+pub(crate) const AUDIO_LIMIT: usize = kerwham::Source::ALL.len() + 1;
+
+/// Optional playback mix, then enabled originals in stable source order.
 /// The verifier expects these exact raw AAC units and offsets at 48 kHz.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -18,14 +22,45 @@ pub(crate) struct Audio {
     pub(crate) source: u32,
     pub(crate) start_sample: u32,
     pub(crate) units: u32,
-    pub(crate) asc: [u8; 2],
+    asc: [u8; 2],
+    // "App 1 - " plus up to 80 UTF-8 bytes, terminator and alignment.
+    label: [u8; 90],
+}
+
+const _: () = assert!(size_of::<Audio>() == 104 && PLAYBACK_MIX == 5);
+
+impl Audio {
+    pub(crate) fn new(
+        source: u32,
+        label: &str,
+        start_sample: u32,
+        units: u32,
+        asc: [u8; 2],
+    ) -> Result<Self, Error> {
+        let id = match label {
+            "Playback Mix" => PLAYBACK_MIX,
+            _ => kerwham::Source::from_label(label).ok_or(Error::InvalidLabel)? as u32,
+        };
+        let mut handler = [0; 90];
+        if id != source || label.len() >= handler.len() || label.contains('\0') {
+            return Err(Error::InvalidLabel);
+        }
+        handler[..label.len()].copy_from_slice(label.as_bytes());
+        Ok(Self {
+            source,
+            start_sample,
+            units,
+            asc,
+            label: handler,
+        })
+    }
 }
 
 fn track_count(tracks: &[Audio]) -> Result<u32, Error> {
-    u32::try_from(tracks.len())
-        .ok()
-        .filter(|&n| n <= 4)
-        .ok_or(Error::InvalidSize)
+    if tracks.len() > AUDIO_LIMIT {
+        return Err(Error::InvalidSize);
+    }
+    u32::try_from(tracks.len()).map_err(|_| Error::InvalidSize)
 }
 
 unsafe extern "C" {
@@ -74,6 +109,7 @@ unsafe extern "system" {
 pub(crate) enum Error {
     Native(&'static str, i32),
     InvalidSize,
+    InvalidLabel,
     File(&'static str, io::Error),
 }
 
@@ -93,6 +129,7 @@ impl fmt::Display for Error {
             }
             Self::Native(stage, code) => write!(f, "{stage} failed (FFmpeg {code})"),
             Self::InvalidSize => f.write_str("invalid media size or track count"),
+            Self::InvalidLabel => f.write_str("invalid or mismatched audio track label"),
             Self::File(stage, cause) => write!(f, "{stage} failed ({cause})"),
         }
     }
@@ -102,7 +139,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File(_, source) => Some(source),
-            Self::Native(..) | Self::InvalidSize => None,
+            Self::Native(..) | Self::InvalidSize | Self::InvalidLabel => None,
         }
     }
 }
@@ -309,7 +346,7 @@ mod tests {
     use std::{env, fs::OpenOptions, os::windows::fs::OpenOptionsExt, process};
 
     #[test]
-    fn malformed_header_and_empty_output_are_rejected_and_closed() -> io::Result<()> {
+    fn malformed_header_and_empty_output_are_rejected_and_closed() -> Result<(), crate::Error> {
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         let path = env::temp_dir().join(format!("kerwham-mux-{}.tmp", process::id()));
         let create = || {
@@ -325,14 +362,10 @@ mod tests {
             Mux::new(create()?, &[1, 2], &[]),
             Err(Error::Native("container header", _))
         ));
-        let mix = Audio {
-            source: 3,
-            ..MICROPHONE
-        };
-        let game = Audio {
-            source: 0,
-            ..MICROPHONE
-        };
+        let mix = audio(PLAYBACK_MIX, "Playback Mix")?;
+        let game = audio(0, "Game")?;
+        let mic = audio(1, "Microphone")?;
+        let app = audio(4, "App 2 - Talks.exe")?;
         assert!(matches!(
             Mux::new(create()?, &[], &[mix]),
             Err(Error::Native("container header", _))
@@ -341,11 +374,17 @@ mod tests {
             1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
         ];
         for invalid in [
-            &[mix, game][..],
-            &[game, mix, MICROPHONE],
+            &[mix][..],
+            &[game, mix, mic],
             &[mix, mix, game],
-            &[mix, MICROPHONE, game],
-            &[mix, game, MICROPHONE, MICROPHONE],
+            &[mix, mic, game],
+            &[mix, game, mic, mic],
+            &[app, app],
+            &[app, mic],
+            &[Audio {
+                label: [b'x'; 90],
+                ..app
+            }],
         ] {
             assert!(matches!(
                 Mux::replay(create()?, &avcc, invalid, [1920, 1080]),
@@ -360,12 +399,27 @@ mod tests {
         Ok(())
     }
 
-    const MICROPHONE: Audio = Audio {
-        source: 1,
-        start_sample: 0,
-        units: 2,
-        asc: [0x11, 0x90],
-    };
+    fn audio(source: u32, label: &str) -> Result<Audio, Error> {
+        Audio::new(source, label, 0, 2, [0x11, 0x90])
+    }
+
+    #[test]
+    fn application_handlers_are_bounded_and_match_the_source() -> Result<(), Error> {
+        let app = audio(3, &format!("App 1 - {}.exe", "é".repeat(38)))?;
+        assert_eq!(app.label[88], 0);
+        assert!(track_count(&[app; AUDIO_LIMIT + 1]).is_err());
+        for invalid in [
+            "Discord",
+            "Playback Mix",
+            "App 1 - a\0b.exe",
+            "App 1 - ../other.exe",
+            "App 2 - other.exe",
+            &format!("App 1 - {}.exe", "é".repeat(39)),
+        ] {
+            assert!(matches!(audio(3, invalid), Err(Error::InvalidLabel)));
+        }
+        Ok(())
+    }
     // One stereo AAC-LC silence unit from the pinned SDK's anullsrc fixture.
     const SILENCE: &[u8] = &[0x21, 0x10, 0, 0, 0, 0x1c];
 
@@ -378,11 +432,12 @@ mod tests {
         // Use the verifier's read-only handle to make the actual WriteFile
         // call fail. AVIO may buffer writes until the packet or trailer.
         let file = temp.reopen()?;
-        let result = Mux::replay(file, &[], &[MICROPHONE], [1280, 720]).and_then(|mut mux| {
-            mux.write(0, SILENCE, 0, 213333, true)?;
-            mux.write(0, SILENCE, 213333, 213334, true)?;
-            mux.finish()
-        });
+        let result =
+            Mux::replay(file, &[], &[audio(1, "Microphone")?], [1280, 720]).and_then(|mut mux| {
+                mux.write(0, SILENCE, 0, 213333, true)?;
+                mux.write(0, SILENCE, 213333, 213334, true)?;
+                mux.finish()
+            });
         assert!(
             matches!(result, Err(Error::Native(_, ACCESS_DENIED))),
             "{result:?}"
@@ -398,9 +453,10 @@ mod tests {
         use crate::output::Temp;
         let dir = env::temp_dir().join(format!("kerwham-audio-{}", process::id()));
         std::fs::create_dir(&dir)?;
+        let mic = audio(1, "Microphone")?;
         for fail in [true, false] {
             let (temp, file) = Temp::create(&dir)?;
-            let mut mux = Mux::new(file, &[], &[MICROPHONE])?;
+            let mut mux = Mux::new(file, &[], &[mic])?;
             mux.write(0, SILENCE, 0, 213333, true)?;
             mux.write(0, SILENCE, 213333, 213334, true)?;
             if fail {
@@ -411,17 +467,8 @@ mod tests {
                 ));
             } else {
                 mux.finish()?;
-                verify(temp.reopen()?, 0, &[MICROPHONE])?;
-                for wrong in [
-                    Audio {
-                        source: 0,
-                        ..MICROPHONE
-                    },
-                    Audio {
-                        units: 1,
-                        ..MICROPHONE
-                    },
-                ] {
+                verify(temp.reopen()?, 0, &[mic])?;
+                for wrong in [audio(0, "Game")?, Audio { units: 1, ..mic }] {
                     assert!(verify(temp.reopen()?, 0, &[wrong]).is_err());
                 }
             }

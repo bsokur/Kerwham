@@ -2,7 +2,7 @@
 //! hardware handles, interleave queue, live inputs or publication on failure.
 use crate::{
     Error,
-    mux::{self, Audio, Mux},
+    mux::{self, AUDIO_LIMIT, Audio, Mux, PLAYBACK_MIX},
     output::Temp,
     stop,
     storage::Reservation,
@@ -15,8 +15,6 @@ use std::{path::Path, time::SystemTime};
 pub(crate) const RESERVE: usize = 4 * 1024 * 1024 + 64 + 65_536;
 const RATE: i64 = 48_000;
 const UNIT: i64 = 1_024;
-// Mirrors the playback-only handler in mux.c. Never a selectable F9 source.
-const PLAYBACK_MIX: u32 = 3;
 
 fn relative(time: Time, origin: Time) -> Result<i64, Error> {
     time.0
@@ -37,14 +35,22 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
         }
         Save::Audio(_) => 0,
     };
-    let mut tracks = Vec::with_capacity(4);
+    let mut tracks = Vec::with_capacity(AUDIO_LIMIT);
     let mix = (
         Track::Mix,
         PLAYBACK_MIX,
+        "Playback Mix",
         job.format().has_mix().then_some([0x11, 0x90]),
     );
-    let sources = Source::ALL.map(|s| (Track::Audio(s), s as u32, job.format().audio(s)));
-    for (track, id, asc) in std::iter::once(mix).chain(sources) {
+    let sources = Source::ALL.map(|s| {
+        (
+            Track::Audio(s),
+            s as u32,
+            job.format().label(s),
+            job.format().audio(s),
+        )
+    });
+    for (track, id, label, asc) in std::iter::once(mix).chain(sources) {
         let enabled = match job.kind() {
             Save::Video => asc.is_some(),
             Save::Audio(chosen) => track == Track::Audio(chosen),
@@ -55,13 +61,13 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
         }
         if let Some((first, count)) = info {
             let offset = relative(first, origin)?;
-            tracks.push(Audio {
-                source: id,
-                start_sample: u32::try_from((offset * RATE + SECOND / 2) / SECOND)
-                    .map_err(|_| Error::Clock)?,
-                units: u32::try_from(count).map_err(|_| Error::NoAudio)?,
-                asc: asc.ok_or(Error::NoAudio)?,
-            });
+            tracks.push(Audio::new(
+                id,
+                label,
+                u32::try_from((offset * RATE + SECOND / 2) / SECOND).map_err(|_| Error::Clock)?,
+                u32::try_from(count).map_err(|_| Error::NoAudio)?,
+                asc.ok_or(Error::NoAudio)?,
+            )?);
         }
     }
     Ok((video, tracks))
@@ -143,7 +149,7 @@ fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
 
 fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
     let origin = job.range().start();
-    let mut sent = [0; 4];
+    let mut sent = [0; AUDIO_LIMIT];
     while let Some(packet) = job.front() {
         check_cancel(job)?;
         let pts = relative(packet.pts(), origin)?;
@@ -209,7 +215,7 @@ mod tests {
     }
 
     fn audio(replay: &mut Replay, mask: u8, end: i64) -> Test {
-        for s in Source::ALL {
+        for s in Source::BASE {
             if mask & (1 << s as u8) == 0 {
                 continue;
             }
@@ -227,6 +233,54 @@ mod tests {
                 ))?;
             }
         }
+        Ok(())
+    }
+
+    fn application_audio(replay: &mut Replay, full: bool) -> Test {
+        if full {
+            audio(replay, 7, 2 * SECOND)?;
+        }
+        // Include a non-contiguous selection where only the second app and
+        // its adjusted playback mix are present. F9 must still address App2.
+        for track in [
+            Track::Audio(Source::App1),
+            Track::Audio(Source::App2),
+            Track::Mix,
+        ] {
+            if !full && track == Track::Audio(Source::App1) {
+                continue;
+            }
+            let tick = |i| i * UNIT * SECOND / RATE;
+            for i in 0..94_i64 {
+                let at = Time(tick(i));
+                replay.push(Sample::new(KEY, track, at, at, tick(i + 1) - at.0, SILENCE))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn application_f9_preserves_the_specific_second_app_label() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-app-sound-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], [None; 3])?
+                .with_application(Source::App2, "Réunion.exe")?
+                .with_mix()?,
+            Policy::default(),
+        )?;
+        application_audio(&mut replay, false)?;
+        replay.request(Save::Audio(Source::App2), Time(2 * SECOND), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let path = dir.join(save(&dir, &mut job)?);
+        job.finish();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("m4a"));
+        let header = |label| Audio::new(Source::App2 as u32, label, 0, 93, ASC);
+        mux::verify(fs::File::open(&path)?, 0, &[header("App 2 - Réunion.exe")?])?;
+        assert!(mux::verify(fs::File::open(&path)?, 0, &[header("App 2 - Other.exe")?]).is_err());
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
         Ok(())
     }
 
@@ -497,6 +551,49 @@ mod tests {
         Ok(())
     }
 
+    fn generated_video(replay: &mut Replay, quality: crate::quality::Quality) -> Test {
+        let mut avc = Avc::default();
+        let mut bytes = Vec::new();
+        let mut frame = 0_i64;
+        hardware::synthetic_profile(quality, 2, None, |packet| {
+            avc.convert(&packet.bytes, &mut bytes)?;
+            if frame == 0 {
+                replay.configure_video(KEY, &avc.config()?)?;
+            }
+            let at = Time(packet.pts);
+            frame += 1;
+            let duration = frame * SECOND / i64::from(quality.fps()) - at.0;
+            replay.push(Sample::new(KEY, Track::Video, at, at, duration, &bytes))?;
+            Ok(())
+        })?;
+        assert_eq!(frame, 2 * i64::from(quality.fps()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 on the capture adapter, generated video and AAC only"]
+    fn application_mp4_decodes_and_seeks_full_and_sparse_mixes() -> Test {
+        use crate::quality::Quality;
+        let dir = std::env::temp_dir().join(format!("kerwham-app-video-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        for full in [false, true] {
+            let quality = Quality::Standard;
+            let mut format = Format::awaiting_video(KEY, quality.size(), [full.then_some(ASC); 3])?
+                .with_application(Source::App2, "Réunion.exe")?;
+            if full {
+                format = format.with_application(Source::App1, "Chat.exe")?;
+            }
+            let mut replay = Replay::new(Limits::default());
+            replay.start(format.with_mix()?, Policy::default())?;
+            generated_video(&mut replay, quality)?;
+            application_audio(&mut replay, full)?;
+            trial(&mut replay, &dir, Save::Video, 2 * SECOND)?;
+            trial(&mut replay, &dir, Save::Audio(Source::App2), 2 * SECOND)?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires same-adapter D3D11 video processing and H.264 hardware"]
     fn hardware_quality_matrix_decodes_all_tracks_and_seeks() -> Test {
@@ -524,24 +621,13 @@ mod tests {
                 Format::awaiting_video(KEY, quality.size(), [Some(ASC); 3])?,
                 Policy::new(15, 0)?,
             )?;
-            let mut avc = Avc::default();
-            let mut bytes = Vec::new();
-            let mut frame = 0_i64;
-            hardware::synthetic_profile(quality, 2, None, |packet| {
-                avc.convert(&packet.bytes, &mut bytes)?;
-                if frame == 0 {
-                    replay.configure_video(KEY, &avc.config()?)?;
-                }
-                let at = Time(packet.pts);
-                frame += 1;
-                let duration = frame * SECOND / i64::from(quality.fps()) - at.0;
-                replay.push(Sample::new(KEY, Track::Video, at, at, duration, &bytes))?;
-                Ok(())
-            })?;
-            assert_eq!(frame, 2 * i64::from(quality.fps()));
+            generated_video(&mut replay, quality)?;
             audio(&mut replay, 7, 2 * SECOND)?;
             trial(&mut replay, &dir, Save::Video, 2 * SECOND)?;
-            println!("Verified {quality:?}, {frame} video frames, three AAC tracks");
+            println!(
+                "Verified {quality:?}, {} video frames, three AAC tracks",
+                2 * quality.fps()
+            );
         }
         fs::remove_dir(dir)?;
         Ok(())
@@ -581,7 +667,7 @@ mod tests {
                 ))?;
             }
             audio(&mut replay, mask, 2 * SECOND)?;
-            let sources = Source::ALL
+            let sources = Source::BASE
                 .into_iter()
                 .filter(|s| mask & (1 << *s as u8) != 0)
                 .collect::<Vec<_>>();

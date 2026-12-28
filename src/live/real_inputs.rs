@@ -48,7 +48,7 @@ fn simultaneous_inputs_in_memory() -> Result<(), Error> {
             // This measures progression of finalized AAC timestamps. Source
             // latency or signal isolation cannot be inferred from these edges.
             let mut ends = [0i64; 3];
-            for input in Source::ALL {
+            for input in Source::BASE {
                 let idx = input as usize;
                 ends[idx] = s.replay.coverage(Save::Audio(input))?.end().0;
                 if ends[idx] <= last[idx] {

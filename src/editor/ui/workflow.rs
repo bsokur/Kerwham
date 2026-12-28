@@ -70,6 +70,8 @@ fn page_change_preview_cancel_and_publish() -> Result<()> {
             "lavfi",
             "-i",
             "anullsrc=r=48000:cl=stereo:d=6",
+            "-map",
+            "0:v:0",
             "-c:v",
             "libx264",
             "-bf",
@@ -80,11 +82,26 @@ fn page_change_preview_cancel_and_publish() -> Result<()> {
             "0",
             "-c:a",
             "aac",
-            "-metadata:s:a:0",
-            "handler_name=Game",
+            "-disposition:a:0",
+            "default",
         ]
         .map(OsString::from),
     );
+    for (i, label) in [
+        "Playback Mix",
+        "Game",
+        "Microphone",
+        "Discord",
+        "App 1 - Talk.exe",
+        "App 2 - Call.exe",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        args.extend(["-map", "1:a:0"].map(OsString::from));
+        args.push(format!("-metadata:s:a:{i}").into());
+        args.push(format!("handler_name={label}").into());
+    }
     args.push(source.clone().into());
     Job::default().run(Tool::Ffmpeg, &args, 0)?;
     let bytes = fs::read(&source)?;
@@ -118,16 +135,27 @@ fn page_change_preview_cancel_and_publish() -> Result<()> {
     click(&mut app, OPEN)?;
     pump(&mut app, |a| !a.worker.busy())?;
     assert_eq!(app.form.read(TRACK)?, "Game");
+    assert_eq!(app.form.read(TRACK + 3)?, "App 1 - Talk.exe");
+    assert_eq!(app.form.read(TRACK + 4)?, "App 2 - Call.exe");
+    app.form.text(GAIN + 3, "25")?;
+    app.form.text(GAIN + 4, "80")?;
+    let plan = app.plan(app.clip.as_ref().ok_or(Error::Worker)?)?;
+    assert_eq!(plan.gains, [100, 100, 100, 25, 80]);
     assert!(fs::remove_file(&source).is_err());
     app.form.text(FROM, "0.25")?;
     app.form.text(CUT_FROM, "2.5")?;
     app.form.text(CUT_TO, "3.25")?;
     click(&mut app, PRECISE)?;
-    click(&mut app, ACTIVE)?;
+    for i in 0..SOURCES as u16 {
+        click(&mut app, ACTIVE + i)?;
+    }
     assert_eq!(app.form.read(ACTIVE)?, "Muted");
+    assert_eq!(app.form.read(ACTIVE + 4)?, "Muted");
     // SAFETY: borrow our M4A control. All muted forbids audio extraction.
     assert!(!unsafe { IsWindowEnabled(app.form.child(FORMAT + 1)?) }.as_bool());
     click(&mut app, PREVIEW)?;
+    // SAFETY: borrow this test form's final source switch during the render.
+    assert!(!unsafe { IsWindowEnabled(app.form.child(ACTIVE + 4)?) }.as_bool());
     click(&mut app, CANCEL)?;
     assert!(matches!(
         pump(&mut app, |a| !a.worker.busy()),

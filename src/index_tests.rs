@@ -170,9 +170,9 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
     let estimate = p.estimate(20, 3, Limits::default())?;
     assert!((724_000_000..725_000_000).contains(&estimate));
     assert!(p.estimate(21, 0, Limits::default()).is_err());
-    assert!(p.estimate(10, 4, Limits::default()).is_err());
+    assert!(p.estimate(10, 6, Limits::default()).is_err());
     assert!(
-        p.estimate_replay(1, 1, true, 30, Limits::default())
+        p.estimate_replay(1, 0, true, 30, Limits::default())
             .is_err()
     );
     assert!(p.estimate_replay(1, 3, true, 0, Limits::default()).is_err());

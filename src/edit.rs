@@ -51,7 +51,7 @@ pub struct Media {
     pub duration_us: i64,
     /// Continuous video samples, or empty for an audio file.
     pub video: Vec<Frame>,
-    /// Up to three separately selectable sources.
+    /// Up to five separately selectable originals, excluding the playback mix.
     pub audio: Vec<Track>,
 }
 
@@ -245,7 +245,7 @@ fn aligned_aac(media: &Media, gains: &[u16], ranges: &[Interval]) -> bool {
 /// result after applying frame, independent-start or sample constraints.
 pub fn resolve(media: &Media, request: &Request) -> Result<Plan, EditError> {
     if !(1..=i64::MAX / 1000).contains(&media.duration_us)
-        || media.audio.len() > 3
+        || media.audio.len() > crate::Source::ALL.len()
         || media
             .video
             .iter()
@@ -353,6 +353,36 @@ mod tests {
         assert_eq!(resolve(&media, &request).err(), Some(EditError::Gains));
         media.duration_us = i64::MAX;
         assert_eq!(resolve(&media, &request).err(), Some(EditError::Media));
+    }
+
+    #[test]
+    fn app_gains_are_independent_and_the_playback_mix_has_no_control() -> Result<(), EditError> {
+        let (mut media, mut request) = example();
+        media.audio = [
+            "Game",
+            "Microphone",
+            "Discord",
+            "App 1 - Talk.exe",
+            "App 2 - Call.exe",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| Track {
+            audio_index: i + 1,
+            label: label.into(),
+            ..media.audio[0].clone()
+        })
+        .collect();
+        request.gains = vec![0, 50, 0, 125, 200];
+        assert_eq!(resolve(&media, &request)?.gains, request.gains);
+        request.gains[4] = 201;
+        assert_eq!(resolve(&media, &request).err(), Some(EditError::Gains));
+        request.gains[4] = 100;
+        request.gains.insert(0, 100);
+        assert_eq!(resolve(&media, &request).err(), Some(EditError::Gains));
+        media.audio.push(media.audio[0].clone());
+        assert_eq!(resolve(&media, &request).err(), Some(EditError::Media));
+        Ok(())
     }
 
     #[test]

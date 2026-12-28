@@ -166,7 +166,7 @@ fn run(
         },
         Policy::new(15, 0)?,
     )?;
-    let mut devices = Source::ALL
+    let mut devices = Source::BASE
         .into_iter()
         .filter(|s| asc[*s as usize].is_some())
         .map(Device::new)
@@ -250,7 +250,7 @@ fn run(
     )?;
     finished(&mut replay, video_save)?;
     if mask == 7 && !mix_discord {
-        for source in Source::ALL {
+        for source in Source::BASE {
             let audio_save = save(
                 &mut replay,
                 &root.join(format!("{source:?}")),

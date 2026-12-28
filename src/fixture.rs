@@ -34,6 +34,8 @@ pub fn audio(source: Source, unit: i64, origin: i64) -> Sample<'static> {
         Source::Game => &[1],
         Source::Microphone => &[2],
         Source::Discord => &[3],
+        Source::App1 => &[5],
+        Source::App2 => &[6],
     };
     Sample::new(
         Key::new(1, 1),

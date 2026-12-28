@@ -365,13 +365,13 @@ impl Form {
             self.add(FROM + i as u16, Input, "", [x, 202, 190, 30])?;
         }
         self.add(EFFECT, Label(0), "", [27, 246, 827, 24])?;
-        self.add(166, Label(2), "Audio mix", [27, 291, 200, 29])?;
-        self.add(167, Label(1), "Level  ·  0–200%", [263, 297, 180, 23])?;
-        for i in 0..3 {
-            let y = 333 + i32::from(i) * 51;
-            self.add(TRACK + i, Label(0), "", [27, y + 8, 131, 28])?;
-            self.add(ACTIVE + i, Button, "On", [166, y, 74, 36])?;
-            self.add(GAIN + i, Input, "100", [266, y + 3, 114, 30])?;
+        self.add(166, Label(2), "Audio mix", [27, 278, 200, 29])?;
+        self.add(167, Label(1), "Level  ·  0–200%", [307, 284, 136, 23])?;
+        for i in 0..SOURCES as u16 {
+            let y = 315 + i32::from(i) * 39;
+            self.add(TRACK + i, Label(0), "", [27, y + 5, 218, 26])?;
+            self.add(ACTIVE + i, Button, "On", [255, y, 76, 32])?;
+            self.add(GAIN + i, Input, "100", [343, y + 1, 78, 30])?;
         }
         self.add(
             168,
@@ -379,18 +379,18 @@ impl Form {
             "No audio tracks in this clip.",
             [27, 350, 350, 28],
         )?;
-        self.add(169, Label(2), "Output", [451, 291, 200, 30])?;
+        self.add(169, Label(2), "Output", [451, 278, 200, 30])?;
         for (i, label) in ["MP4", "M4A", "WAV", "MP3"].into_iter().enumerate() {
             self.add(
                 FORMAT + i as u16,
                 Button,
                 label,
-                [451 + i as i32 * 103, 333, 94, 36],
+                [451 + i as i32 * 103, 315, 94, 36],
             )?;
         }
-        self.add(FAST, Button, "Fast", [451, 384, 197, 36])?;
-        self.add(PRECISE, Button, "Precise", [657, 384, 197, 36])?;
-        self.add(ENCODING, Label(1), "", [451, 440, 403, 24])?;
+        self.add(FAST, Button, "Fast", [451, 366, 197, 36])?;
+        self.add(PRECISE, Button, "Precise", [657, 366, 197, 36])?;
+        self.add(ENCODING, Label(1), "", [451, 422, 403, 24])?;
         self.add(
             170,
             Label(1),

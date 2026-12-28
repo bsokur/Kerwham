@@ -30,10 +30,58 @@ fn mix(unit: i64) -> Sample<'static> {
 }
 
 #[test]
-fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), Error> {
-    for mask in [0, 1, 2, 4] {
-        assert!(matches!(format(1, mask)?.with_mix(), Err(Error::Format)));
+fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze()
+-> Result<(), Error> {
+    for name in [
+        "",
+        "a",
+        "app.exe\n",
+        "x/y.exe",
+        "x\\y.exe",
+        "D:foo.exe",
+        &format!("{}.exe", "a".repeat(77)),
+    ] {
+        assert!(format(1, 0)?.with_application(Source::App1, name).is_err());
     }
+    let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
+        .with_application(Source::App1, "Team.exe")?
+        .with_application(Source::App2, "通信.EXE")?
+        .with_mix()?;
+    assert_eq!(Source::from_label("App 3 - bad.exe"), None);
+    assert_eq!(Source::from_label("Playback Mix"), None);
+    let mut replay = Replay::new(Limits::default());
+    replay.start(config, Policy::default())?;
+    replay.configure_video(KEY, AVC)?;
+    replay.push(video(1, 0, true))?;
+    for i in 0..47 {
+        for s in Source::ALL {
+            replay.push(audio(s, i, 0))?;
+        }
+        replay.push(mix(i))?;
+    }
+    replay.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    for kind in [Save::Video, Save::Audio(Source::App2)] {
+        let id = replay.request(kind, at(1), ZERO)?;
+        let job = replay.seal(ZERO)?;
+        assert_eq!(job.format().label(Source::App2), "App 2 - 通信.EXE");
+        for s in Source::ALL {
+            assert_eq!(Source::from_label(job.format().label(s)), Some(s));
+            assert_eq!(
+                job.track_info(Track::Audio(s)).is_some(),
+                kind == Save::Video || kind == Save::Audio(s)
+            );
+        }
+        assert_eq!(job.track_info(Track::Mix).is_some(), kind == Save::Video);
+        drain(job);
+        check(&mut replay, id, Outcome::Drained)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), Error> {
+    assert!(matches!(format(1, 0)?.with_mix(), Err(Error::Format)));
+    assert!(format(1, 4)?.with_mix()?.has_mix());
     let mut legacy = live(7)?;
     assert_eq!(legacy.push(mix(0)), Err(Error::Disabled));
     assert_eq!(legacy.usage(), Usage::default());
@@ -44,7 +92,7 @@ fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), 
     r.configure_video(KEY, AVC)?;
     r.push(video(1, 0, true))?;
     for i in 0..47 {
-        for source in Source::ALL {
+        for source in Source::BASE {
             r.push(audio(source, i, 0))?;
         }
     }
@@ -59,7 +107,7 @@ fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), 
     let job = r.seal(ZERO)?;
     assert!(job.format().has_mix());
     assert_eq!(job.track_info(Track::Mix), Some((at(0), 46)));
-    for source in Source::ALL {
+    for source in Source::BASE {
         assert_eq!(job.track_info(Track::Audio(source)), Some((at(0), 46)));
     }
     assert_eq!(job.payload_bytes(), IDR.len() + 4 * 46);
@@ -195,7 +243,7 @@ fn all_masks_preserve_offsets_and_interleave_without_outside_packets() -> Result
         let mut r = live(mask)?;
         r.push(video(1, 0, true))?;
         r.push(video(1, 1, false))?;
-        for s in Source::ALL {
+        for s in Source::BASE {
             if mask & (1 << s as u8) != 0 {
                 for i in 0..100 {
                     r.push(audio(s, i, 90_000 - 213_333))?;
@@ -232,7 +280,7 @@ fn all_masks_preserve_offsets_and_interleave_without_outside_packets() -> Result
             job.advance();
         }
         assert_eq!(counts[0], 2);
-        for s in Source::ALL {
+        for s in Source::BASE {
             assert_eq!(
                 counts[s as usize + 1],
                 if mask & (1 << s as u8) != 0 { 47 } else { 0 }

@@ -40,6 +40,8 @@ const PRECISE: u16 = 111;
 const TRACK: u16 = 120;
 const GAIN: u16 = 130;
 const ACTIVE: u16 = 140;
+const SOURCES: usize = kerwham::Source::ALL.len();
+const LAST_ACTIVE: u16 = ACTIVE + SOURCES as u16 - 1;
 const FORMAT: u16 = 150;
 const PREVIEW: u16 = 155;
 const EXPORT: u16 = 156;
@@ -86,7 +88,7 @@ struct App {
     clip: Option<Arc<Clip>>,
     format: Format,
     mode: Mode,
-    enabled: [bool; 3],
+    enabled: [bool; SOURCES],
     preview: bool,
     minimized: bool,
 }
@@ -222,7 +224,7 @@ impl App {
         let f = &self.form;
         let media = &clip.media;
         PICTURES.replace(Default::default());
-        self.enabled = [true; 3];
+        self.enabled = [true; SOURCES];
         self.format = if media.video.is_empty() {
             Format::M4a
         } else {
@@ -248,7 +250,7 @@ impl App {
             },
         )?;
         f.visible(168, media.audio.is_empty())?;
-        for i in 0..3u16 {
+        for i in 0..SOURCES as u16 {
             let track = media.audio.get(usize::from(i));
             for base in [TRACK, ACTIVE, GAIN] {
                 f.visible(base + i, track.is_some())?;
@@ -330,9 +332,15 @@ impl App {
             }
             FAST => self.mode = Mode::Fast,
             PRECISE => self.mode = Mode::Precise,
-            ACTIVE..=142 => {
-                let on = &mut self.enabled[usize::from(id - ACTIVE)];
+            ACTIVE..=LAST_ACTIVE => {
+                let index = usize::from(id - ACTIVE);
+                let Some(track) = clip.media.audio.get(index) else {
+                    return Ok(());
+                };
+                let on = &mut self.enabled[index];
                 *on = !*on;
+                let state = if *on { "On" } else { "Muted" };
+                f.text(NOTICE, &format!("{state}    /    {}", track.label))?;
             }
             FORMAT..=153 => self.format = FORMATS[usize::from(id - FORMAT)],
             TIMELINE => self.move_handle(duration)?,
@@ -404,8 +412,8 @@ impl App {
             .into_iter()
             .chain(FROM..=CUT_TO)
             .chain(FORMAT..=153)
-            .chain(ACTIVE..=142)
-            .chain(GAIN..=132)
+            .chain(ACTIVE..=LAST_ACTIVE)
+            .chain(GAIN..GAIN + SOURCES as u16)
         {
             self.form.enable(id, !locked)?;
         }
@@ -523,7 +531,7 @@ fn create(folder: PathBuf, clip: Option<Entry>) -> Result<App> {
         clip: None,
         format: Format::Mp4,
         mode: Mode::Fast,
-        enabled: [true; 3],
+        enabled: [true; SOURCES],
         preview: false,
         minimized: false,
     };

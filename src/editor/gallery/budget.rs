@@ -85,7 +85,12 @@ fn read_limit(folder: &Path, input: impl Read) -> Result<Option<u64>> {
 }
 
 pub(crate) fn limit(folder: &Path) -> Result<Option<u64>> {
-    let dir = settings_dir()?;
+    // Gallery fixtures must never read personal microphone or app permissions.
+    let dir = if cfg!(test) {
+        folder.join("test-settings")
+    } else {
+        settings_dir()?
+    };
     let _pins = match storage::Folder::pin(&dir) {
         Ok(folder) => folder,
         Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),

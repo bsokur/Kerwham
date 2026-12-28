@@ -78,7 +78,7 @@ fn long_replay() -> Result<(), Error> {
             let a = tick(units);
             let b = tick(units + 1);
             let size = ((units + 1) * 1024 / 3 - units * 1024 / 3) as usize;
-            for s in Source::ALL {
+            for s in Source::BASE {
                 submit(&mut r, Track::Audio(s), a, b, &audio[..size])?;
                 copied += size;
                 peak = peak.max(r.usage().bytes());
@@ -163,7 +163,7 @@ fn three_sources_and_mix_hit_record_limit_before_payload_limit() -> Result<(), E
         while tick(unit) < end {
             let start = tick(unit);
             unit += 1;
-            for s in Source::ALL {
+            for s in Source::BASE {
                 submit(&mut r, Track::Audio(s), start, tick(unit), &[1])?;
             }
             submit(&mut r, Track::Mix, start, tick(unit), &[2])?;
@@ -181,7 +181,7 @@ fn three_sources_and_mix_hit_record_limit_before_payload_limit() -> Result<(), E
     assert!(r.usage().bytes() < 1_000_000);
     r.request(Save::Video, range.end(), Duration::ZERO)?;
     let job = r.seal(Duration::ZERO)?;
-    for s in Source::ALL {
+    for s in Source::BASE {
         assert_eq!(job.track_info(Track::Audio(s)), job.track_info(Track::Mix));
     }
     assert_eq!(job.track_info(Track::Mix).map(|(_, n)| n), Some(12_374));

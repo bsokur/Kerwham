@@ -264,7 +264,9 @@ impl Drop for Job {
 }
 
 enum Phase {
-    Pending(Pending),
+    // One allocation per accepted save. Keep the per-track selection out of
+    // the idle coordinator and move its packet queues into the sealed job.
+    Pending(Box<Pending>),
     Writing {
         writer: Arc<WriterState>,
         result: Receiver<Outcome>,
@@ -286,7 +288,7 @@ impl Flight {
             key,
             kind: pending.kind,
             range: None,
-            phase: Phase::Pending(pending),
+            phase: Phase::Pending(Box::new(pending)),
         }
     }
     pub fn pending(&self) -> Option<&Pending> {

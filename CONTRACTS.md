@@ -8,6 +8,7 @@ A design aid for future Rust work. Names describe ownership and behavior. They d
 | --- | --- | --- |
 | Session | Unique generation, chosen source identity, approved identity, effective preset, enabled source set, timestamp origin | Monotonically advance the generation on restart. Revalidate both the window and owning process. |
 | Codec configuration | Generation and format ID, dimensions, pixel aspect and color metadata, H.264 SPS/PPS, AAC configuration and label per enabled source | Immutable. A format change cannot affect a sealed snapshot. |
+| Application audio | Two stable application slots after Game, Microphone and Discord. Store only the slot and executable basename in each clip. | Five independent stereo originals at most. The optional playback mix comes first. F9 and the editor address originals only. Media labels never authorize recording. |
 | Packet | Session, format ID, track, PTS, DTS, duration, independent-start metadata and a charged shared byte handle | One access unit. Times use signed 100 ns ticks. Accept no invalid duration into the finalized index. |
 | Group | First video packet ID, start and end times, packet range, independent-start proof | A closed group describes a decodable interval. Only the open tail can gain packets. |
 | Replay index | Time-ordered video groups, ordered audio, one generation and accounting | Only its coordinator mutates it. Releasing an index entry does not imply that its bytes are free. |

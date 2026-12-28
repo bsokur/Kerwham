@@ -114,17 +114,17 @@ impl Track {
             Segment::Audio { .. } => 0,
         };
         Ok(Span {
-            header: Audio {
-                source: self.source as u32,
+            header: Audio::new(
+                self.source as u32,
+                ["Game", "Microphone", "Discord"][self.source as usize],
                 start_sample,
-                units: u32::try_from(packets.len()).map_err(|_| Error::Clock)?,
-                asc: self
-                    .encoded
+                u32::try_from(packets.len()).map_err(|_| Error::Clock)?,
+                self.encoded
                     .config
                     .as_slice()
                     .try_into()
                     .map_err(|_| Error::NoAudio)?,
-            },
+            )?,
             packets,
         })
     }

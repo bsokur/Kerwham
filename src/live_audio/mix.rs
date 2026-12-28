@@ -27,7 +27,7 @@ struct Alignment {
 
 impl Alignment {
     fn new(enabled: [bool; 3]) -> Result<Self, Error> {
-        let inputs: Vec<_> = Source::ALL
+        let inputs: Vec<_> = Source::BASE
             .into_iter()
             .filter(|s| enabled[*s as usize])
             .map(|source| Input {
@@ -204,7 +204,7 @@ mod tests {
         let mut align = Alignment::new([true; 3])?;
         let mut output = [0; 2048];
         for peak in [i16::MIN, i16::MAX] {
-            for source in Source::ALL {
+            for source in Source::BASE {
                 let time = align.push(source, SECOND, &[peak; 2048], &mut output)?;
                 assert_eq!(time, (source == Source::Discord).then_some(SECOND));
             }

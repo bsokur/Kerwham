@@ -148,6 +148,7 @@ impl Settings {
             Source::Game => "game",
             Source::Microphone => "mic",
             Source::Discord => "discord",
+            Source::App1 | Source::App2 => return Err(INVALID),
         };
         let mut text = format!(
             "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
@@ -440,7 +441,7 @@ mod tests {
         s.video_key = 1;
         s.audio_key = 11;
         s.enabled = [false, true, true];
-        for source in Source::ALL {
+        for source in Source::BASE {
             s.chosen = source;
             s.save(&path)?;
             let loaded = Settings::load(&path, env::temp_dir())?;

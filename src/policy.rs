@@ -49,7 +49,7 @@ impl Policy {
     /// Estimated retained time for source tracks alone at 60 fps in 100 ns ticks.
     ///
     /// # Errors
-    /// Accepts 1–20 decimal Mb/s of video and up to three AAC sources.
+    /// Accepts 1–20 decimal Mb/s of video and up to five AAC sources.
     pub fn estimate(self, mbps: u8, tracks: u8, limits: crate::Limits) -> Result<i64, Error> {
         self.estimate_replay(mbps, tracks, false, 60, limits)
     }
@@ -59,8 +59,8 @@ impl Policy {
     /// packets, IDR alignment and actual frame rates can change retention.
     ///
     /// # Errors
-    /// Accepts 1–20 decimal Mb/s at 30 or 60 fps, up to three original sources
-    /// and a playback mix if at least two sources are recorded.
+    /// Accepts 1–20 decimal Mb/s at 30 or 60 fps, up to five original sources
+    /// and a playback mix if at least one source is recorded.
     pub fn estimate_replay(
         self,
         mbps: u8,
@@ -70,8 +70,8 @@ impl Policy {
         limits: crate::Limits,
     ) -> Result<i64, Error> {
         if !(1..=20).contains(&mbps)
-            || sources > 3
-            || (mix && sources < 2)
+            || usize::from(sources) > Source::ALL.len()
+            || (mix && sources == 0)
             || !matches!(fps, 30 | 60)
         {
             return Err(Error::Settings);

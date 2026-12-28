@@ -332,6 +332,111 @@ fn playback_mix_is_excluded_from_edits_and_packet_copies() -> Result<()> {
 
 #[test]
 #[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn five_originals_mix_and_copy_the_selected_application() -> Result<()> {
+    let job = Job::default();
+    let dir = std::env::temp_dir().join(format!("Kerwham five sources {}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let fixture = Fixture(dir);
+    let source = fixture.input();
+    // The first audio track carries its own marker to detect any playback
+    // mix leaking into the editor. Each following original has a unique tone.
+    let mut command = args(&[
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=64x48:r=10:d=2[out0];\
+         sine=f=3200:r=48000:d=2[out1];sine=f=500:r=48000:d=2[out2];\
+         sine=f=1100:r=48000:d=2[out3];sine=f=1600:r=48000:d=2[out4];\
+         sine=f=2000:r=48000:d=2[out5];sine=f=2600:r=48000:d=2[out6]",
+        "-map",
+        "0",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-g",
+        "10",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-disposition:a:0",
+        "default",
+    ]);
+    let labels = [
+        "Playback Mix",
+        "Game",
+        "Microphone",
+        "Discord",
+        "App 1 - Talk & 音.exe",
+        "App 2 - Call$.exe",
+    ];
+    for (i, label) in labels.iter().enumerate() {
+        command.push(format!("-metadata:s:a:{i}").into());
+        command.push(format!("handler_name={label}").into());
+    }
+    command.push(source.clone().into());
+    job.run(Tool::Ffmpeg, &command, 0)?;
+    let media = inspect::inspect(&source, &job)?;
+    assert_eq!(media.audio.len(), 5);
+    for (i, track) in media.audio.iter().enumerate() {
+        assert_eq!(track.audio_index, i + 1);
+        assert_eq!(track.label, labels[i + 1]);
+    }
+    let mut edit = Request {
+        format: Format::Mp4,
+        mode: Mode::Fast,
+        start_us: 0,
+        end_us: 1_000_000,
+        cut: None,
+        gains: vec![0, 0, 0, 50, 100],
+    };
+    let copy = fixture.export(&media, &edit, "apps.mp4", &job)?;
+    let samples = pcm(&job, &copy)?;
+    for hz in [500, 1100, 1600, 3200] {
+        assert!(tone(&samples, 4800, hz) < 0.005, "{hz} Hz leaked");
+    }
+    assert!((0.05..0.075).contains(&tone(&samples, 4800, 2000)));
+    assert!((0.10..0.15).contains(&tone(&samples, 4800, 2600)));
+
+    edit.format = Format::M4a;
+    edit.gains[3] = 0;
+    edit.start_us = 512_000;
+    edit.end_us = 1_024_000;
+    assert!(resolve(&media, &edit)?.copy_audio);
+    let single = fixture.export(&media, &edit, "call.m4a", &job)?;
+    assert_eq!(
+        decode(
+            &job,
+            &source,
+            &[
+                "-map",
+                "0:a:5",
+                "-ss",
+                "0.512",
+                "-t",
+                "0.512",
+                "-c:a",
+                "copy",
+                "-f",
+                "streamhash"
+            ]
+        )?,
+        decode(
+            &job,
+            &single,
+            &["-map", "0:a:0", "-c:a", "copy", "-f", "streamhash"]
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
 fn generated_cuts_mix_copies_padding_and_original_integrity() -> Result<()> {
     let job = Job::default();
     let fixture = Fixture::create(&job)?;
