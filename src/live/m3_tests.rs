@@ -15,9 +15,10 @@ fn decode(
     clip: &Path,
     [width, height]: [u16; 2],
     audio_only: bool,
+    automatic: bool,
 ) -> Result<(), Error> {
     // Inspect the published path with a fresh demuxer, independent of the
-    // writer's handles and counters. The fixture has exactly one AAC track.
+    // writer's handles and counters. Unassigned apps must stay out of F8.
     let probe = Command::new(bin.join("ffprobe.exe"))
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
@@ -39,6 +40,8 @@ fn decode(
     let names = streams.lines().collect::<Vec<_>>();
     let valid = if audio_only {
         names == ["aac"]
+    } else if automatic {
+        names == [video.as_str(), "aac", "aac"]
     } else {
         names == [video.as_str(), "aac"]
     };
@@ -82,10 +85,12 @@ fn preset(
     expected: ([u16; 2], u32),
     count: usize,
     all: &mut Timings,
+    automatic: bool,
 ) -> Result<(), Error> {
     let source = child.source()?;
     let mut options = Options::parse(["--history", "15"].into_iter().map(Into::into))?;
     options.quality = quality;
+    options.automatic = automatic;
     assert_eq!(options.enabled, [true, false, false]);
     let dir = env::temp_dir().join(format!("kerwham-m3-saves-{}", std::process::id()));
     let bridge = desktop::Bridge::default();
@@ -98,9 +103,13 @@ fn preset(
     let mut sent: Option<Instant> = None;
     let mut completed = 0;
     let mut peak_pinned = 0;
+    let mut trace = Trace::default();
     let audio = |i: usize| (i % 2 == 1) ^ (quality == Quality::Economy);
     let run = session.record(&source, None, |s| {
         let elapsed = started.get_or_insert_with(Instant::now).elapsed();
+        if automatic {
+            trace.sample(elapsed, s)?;
+        }
         peak_pinned = peak_pinned.max(s.replay.pinned_bytes());
         if elapsed > Duration::from_secs(60) {
             return Err(Error::Clock);
@@ -119,7 +128,8 @@ fn preset(
                 return Err(Error::Writer);
             }
         }
-        if sent.is_none() && elapsed.as_secs() >= 2 + completed as u64 {
+        let warmup = if automatic { 18 } else { 2 };
+        if sent.is_none() && elapsed.as_secs() >= warmup + completed as u64 {
             let posted = Instant::now();
             if bridge.save(audio(completed), false, options.quality.fps()) {
                 let snapshot = bridge.status();
@@ -150,6 +160,7 @@ fn preset(
                 &dir.join(name),
                 expected.0,
                 audio(i),
+                automatic,
             )?;
         }
         Ok(())
@@ -172,6 +183,72 @@ fn preset(
     Ok(())
 }
 
+// Test process only, excluding the generated game. Sample once a second
+// from 3 s to 18 s, before saves and external decode start.
+#[derive(Default)]
+struct Trace {
+    start: Option<(Duration, u64, u64)>,
+    samples: usize,
+    peak: usize,
+    passes: usize,
+}
+
+impl Trace {
+    fn sample(&mut self, elapsed: Duration, session: &Session<'_>) -> Result<(), Error> {
+        self.passes += 1;
+        if elapsed.as_secs() < 3 + self.samples as u64 || self.samples == 16 {
+            return Ok(());
+        }
+        let (cpu, private) = crate::desktop::process_sample()?;
+        let (time, ticks, inputs) = *self
+            .start
+            .get_or_insert((elapsed, cpu, session.stats.inputs));
+        self.peak = self.peak.max(private);
+        self.samples += 1;
+        if self.samples == 1 {
+            self.passes = 0;
+        } else if self.samples == 16 {
+            let seconds = (elapsed - time).as_secs_f64();
+            let cores = thread::available_parallelism()?.get();
+            let percent = (cpu - ticks) as f64 / 100_000. / seconds / cores as f64;
+            let fps = (session.stats.inputs - inputs) as f64 / seconds;
+            let sample = metrics::Sample::read(session);
+            println!(
+                "Trace cpu={percent:.4}% private_peak={} passes={} fps={fps:.2} retained={} bytes={} skips={} repeats={}",
+                self.peak,
+                self.passes,
+                sample.retained,
+                sample.total,
+                session.stats.skips,
+                session.stats.repeats
+            );
+            assert_eq!(session.assigned, [false; 3]);
+            assert!(sample.retained >= 14 * SECOND);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "generated motion, 1080p60, game audio and three empty automatic slots, no global keys"]
+fn automatic_replay_trace() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let mut times = Timings::default();
+    preset(
+        Window::silent_qhd()?,
+        Quality::Standard,
+        ([1920, 1080], 10),
+        2,
+        &mut times,
+        true,
+    )?;
+    println!(
+        "F8/F9 ack {:?} receipt {:?}",
+        times.accepted, times.published
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "generated 2560x1440 WGC window and silent game track, no global keys"]
 fn larger_window_keeps_native_or_scales_to_the_default() -> Result<(), Error> {
@@ -190,7 +267,7 @@ fn larger_window_keeps_native_or_scales_to_the_default() -> Result<(), Error> {
         let child = Window::silent_qhd()?;
         let size = child.source()?.item().Size()?;
         assert_eq!([size.Width, size.Height], [2560, 1440]);
-        preset(child, quality, expected, 1, &mut all)?;
+        preset(child, quality, expected, 1, &mut all, false)?;
     }
     Ok(())
 }
@@ -207,6 +284,7 @@ fn thirty_desktop_saves_and_full_decodes() -> Result<(), Error> {
             ([320, 180], 1),
             15,
             &mut all,
+            false,
         )?;
     }
     assert_eq!((all.accepted.len(), all.published.len()), (30, 30));

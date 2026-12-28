@@ -2,6 +2,10 @@
 //! selection at a time runs on a joined MTA, with no UI references.
 mod apps;
 mod diagnostics;
+#[cfg(test)]
+pub(crate) fn process_sample() -> Result<(u64, usize), Error> {
+    diagnostics::process()
+}
 mod folders;
 mod games;
 mod palette;
