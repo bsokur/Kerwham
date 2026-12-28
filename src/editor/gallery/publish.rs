@@ -154,6 +154,9 @@ impl Drop for Output {
 }
 
 #[cfg(test)]
+mod interruption;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::gallery::{tests::scratch, usage};

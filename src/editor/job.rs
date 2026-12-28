@@ -1,11 +1,11 @@
 //! One child per job, no shell or inherited stdin. Drain both pipes while
 //! polling cancellation. Join readers and reap before the output guard drops.
 use super::{Error, Result, sdk};
+mod helper;
+use helper::Helper;
 use std::{
     ffi::OsString,
-    io::{self, Read},
-    os::windows::process::CommandExt,
-    process::{Child, ChildStdout, Command, Stdio},
+    io::{self, PipeReader, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -13,7 +13,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Tool {
@@ -32,14 +31,6 @@ impl Tool {
 pub(crate) struct Job {
     stop: AtomicBool,
     percent: Arc<AtomicU8>,
-}
-
-struct Reap(Child);
-impl Drop for Reap {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 impl Job {
@@ -71,7 +62,7 @@ impl Job {
     pub(crate) fn stream<T: Send + 'static>(
         &self,
         args: &[OsString],
-        read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+        read: impl FnOnce(PipeReader) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.execute(Tool::Ffmpeg, args, read)
     }
@@ -90,36 +81,13 @@ impl Job {
         &self,
         tool: Tool,
         args: &[OsString],
-        read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+        read: impl FnOnce(PipeReader) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.check()?;
         let bin = sdk::verified_bin()?;
         self.check()?;
-        let mut cmd = Command::new(bin.join(tool.name()));
-        cmd.current_dir(bin)
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_clear()
-            .env("PATH", bin);
-        for k in [
-            "SystemRoot",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "LOCALAPPDATA",
-            "USERPROFILE",
-        ] {
-            if let Some(value) = std::env::var_os(k) {
-                cmd.env(k, value);
-            }
-        }
         let start = Instant::now();
-        let mut child = Reap(cmd.spawn()?);
-        let stdout = child.0.stdout.take().ok_or(Error::Worker)?;
-        let stderr = child.0.stderr.take().ok_or(Error::Worker)?;
+        let (child, stdout, stderr) = Helper::spawn(bin, tool, args)?;
         let out = thread::Builder::new().spawn(move || read(stdout))?;
         let err = match thread::Builder::new()
             .spawn(move || read_pipe(stderr, 65536, None, &AtomicU8::new(0)))
@@ -143,10 +111,10 @@ impl Job {
             {
                 break Err(Error::Invalid("The media operation timed out."));
             }
-            match child.0.try_wait() {
+            match child.poll() {
                 Ok(Some(s)) => break Ok(s),
-                Err(e) => break Err(e.into()),
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(e) => break Err(e),
+                Ok(None) => {}
             }
         };
         drop(child);
@@ -155,8 +123,8 @@ impl Job {
         let status = status?;
         let (detail, _) = diagnostics.map_err(|_| Error::Worker)??;
         self.check()?;
-        if !status.success() {
-            return Err(Error::Tool(tool, status.code(), detail));
+        if status != 0 {
+            return Err(Error::Tool(tool, Some(status as i32), detail));
         }
         bytes.map_err(|_| Error::Worker)?
     }
