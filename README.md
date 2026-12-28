@@ -196,7 +196,7 @@ Choose dedicated desktop apps on a local drive. Kerwham filters common browsers 
 
 One checked source keeps its original audio. Two to five sources contribute equally to one **Sound Mix** track. F8 volume and **In mix** controls have no effect on F9. Use F8 if you want separate tracks for editing.
 
-Game starts selected. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. The [M3 report](evidence/M3.md) covers the generated audio and settings tests.
+Game starts selected. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
 
 ### F8 playback mix
 
