@@ -159,7 +159,7 @@ While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\setti
 
 Saved inputs apply to manual recordings and to approved games when **Record approved games** is on, including after Windows sign-in. Saving an input leaves those startup switches unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
 
-Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. You can also click **Microphone** to forget the missing device. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags.
+Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. You can also click **Microphone** to forget the missing device. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](evidence/M3.md#saved-voice-settings).
 
 ### F8 playback mix
 
