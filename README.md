@@ -24,7 +24,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 ## Status
 
-**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** The Side mixer plays your clip inside the editor. Drag the trim handles, cut out a section and adjust individual tracks while listening. Preview starts from the original after inspection, without rendering a temporary copy. See the [Side mixer checks](evidence/M4.md#side-mixer) for playback, export and hardware results.
+**M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** In the Side mixer, scrub through your clip, zoom in on a moment, preview both trim edges and remove a section across all tracks. Adjust individual tracks while listening. The editor reads the original without rendering a temporary movie. See the [timeline checks](evidence/M4.md#interactive-timeline) for playback, scrubbing and export results.
 
 Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
@@ -197,19 +197,22 @@ Windows selected the mix automatically in [all six generated playback tests](evi
 
 Choose **Open gallery** in settings or the tray. The gallery lists completed files in your clips folder, newest first. Cycle the sort button through date, name, size and type. Switch direction independently. Use **Page Up**, **Page Down** or the mouse wheel to browse, **F5** to refresh, and **Tab** and **Enter** to select an action. **Delete** asks for confirmation and permanently removes the named file. Closing the editor leaves replay running.
 
-Choose **Edit** to open the Side mixer. The preview, track controls and timeline share one window. The thumbnails and colored waveforms load in the background.
+Choose **Edit** to open the Side mixer. Striped areas are excluded from playback and export. The coral selection stays in the clip until you confirm removal. **Kept** shows the remaining duration. Thumbnails, waveforms and up to 600 small preview pictures load in the background. While the cache fills or on longer clips, the picture you see during a drag can be approximate.
 
 | To do this | In the editor |
 | --- | --- |
-| Play or pause | Click the picture or press **Space**. Click or drag along the timeline to seek. Playback skips removed sections. |
-| Choose the part to keep | Drag the mint handles or press **I** and **O** at the playhead. Use **←** and **→** to step by a frame, or 10 ms for audio. **Home** and **End** jump to the selected edges. |
-| Remove a section | Choose **Cut middle** and drag the two red handles. **Trim** restores the middle. **Reset** clears all cuts. |
+| Play or scrub | Click the picture or press **Space**. Drag the white playhead along the ruler in either direction. Release to load the exact picture and resume if you were playing. |
+| Trim the ends | Drag a mint handle to preview the first or last frame you’ll keep. Hold it still for an exact preview. The white playhead stays put. Release to return to that position. **I** and **O** set the edges at the playhead. |
+| Zoom and pan | Scroll over the timeline to zoom around the pointer, or use **+**, **−** or the slider. Drag the bar below the tracks to pan. **Fit** or **0** shows the whole clip. |
+| Remove a section | Choose **Select range** and drag across the tracks in either direction, or mark the range with **I** and **O**. Fine-tune the coral handles, then choose **Remove section** or press **Delete**. Keep at least one complete frame or audio sample on each side. |
+| Change your mind | **Esc** cancels a drag or pending selection. **Restore** brings back the removed section. **Reset** clears all cuts. One middle section can be removed at a time. |
+| Navigate | **←** and **→** step by one frame or 10 ms for audio. **Home** and **End** jump to the first and last retained frames. |
 | Balance sound | Drag a track slider from 0 to 200%. Click its speaker to mute or **S** to solo. Changes affect playback and export. The speaker under the video mutes only your preview. |
 | Undo or redo | Use **Ctrl+Z** or **Ctrl+Y**. A drag counts as one edit. Use **Tab** or **Shift+Tab** to focus controls, **Enter** to activate and the arrows to adjust a focused handle or level. |
 
 **Check the mix before sharing.** Each clip opens with up to five original sources at 100%, including any recorded voices. The editor skips the file’s Playback Mix. Solo exports only that source. Keep **Peak protection** on to limit combined levels. Edits apply to this session and leave your recording settings unchanged.
 
-Choose **Export** to review the duration, included sources and format. **Precise** keeps whole frames and re-encodes H.264 on the CPU. **Fast** copies video, moving each start forward to an independent frame. Check the effective ranges in the footer. Audio-only edits use 48 kHz sample boundaries.
+Choose **Export** to review the duration, included sources and format. For MP4, **Precise** keeps whole frames and re-encodes H.264 on the CPU. **Fast** copies video and can shorten the result by moving each start forward to an independent frame. Check the effective ranges in the footer before saving. Closing the dialog returns to the original trim points. Audio-only exports use 48 kHz sample boundaries.
 
 - **MP4** includes one stereo AAC mix. Mute all sources for video only.
 - **M4A**, **WAV** and **MP3** export sound alone. M4A can copy unchanged AAC when a single source and continuous selection align to whole packets.
