@@ -199,6 +199,16 @@ impl Worker {
     pub fn images_only(&self) -> bool {
         self.imaging && matches!(self.pending, None | Some(Task::Image(..)))
     }
+    /// The UI can wait for the current thumbnail alongside window messages.
+    /// Its borrow ends before poll can join or replace this worker.
+    pub fn image_thread(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::AsHandle;
+        if self.imaging {
+            self.handle.as_ref().map(AsHandle::as_handle)
+        } else {
+            None
+        }
+    }
     pub fn progress(&self) -> u8 {
         self.job.percent()
     }

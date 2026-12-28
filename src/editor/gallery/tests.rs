@@ -48,6 +48,57 @@ fn scan_filters_ambiguous_items_and_orders_equal_sizes_by_name() -> Result<()> {
 }
 
 #[test]
+fn filtering_uses_only_scan_metadata_and_preserves_sorted_entry_identity() -> Result<()> {
+    let dir = scratch("filter")?;
+    let names = ["A-RUN.MP4", "B-Run.wav", "C.mp3", "D-run.M4A", "Élan.Mp4"];
+    for name in names {
+        fs::write(dir.join(name), b"fixture")?;
+    }
+    let mut rows = scan(&dir, &Job::default())?;
+    // Search must work from the scan, without opening or inspecting any clip.
+    for name in names {
+        fs::remove_file(dir.join(name))?;
+    }
+    fs::remove_dir(dir)?;
+    sort(&mut rows, Sort::Name, false);
+    let mut matches = Matches::default();
+    matches.rebuild(&rows, Filter::All, "  ");
+    assert_eq!(matches.len(&rows), 5);
+    assert_eq!(matches.indices.capacity(), 0);
+    matches.rebuild(&rows, Filter::Audio, "");
+    assert_eq!(matches.indices, [1, 2, 3]);
+    let storage = matches.indices.as_ptr();
+    matches.rebuild(&rows, Filter::Audio, "  rUn ");
+    assert_eq!(matches.indices.as_ptr(), storage);
+    assert_eq!(matches.len(&rows), 2);
+    assert!(std::ptr::eq(
+        matches.get(&rows, 1).ok_or(Error::Worker)?,
+        &rows[3]
+    ));
+    assert!(matches.get(&rows, 2).is_none());
+    assert_eq!(matches.len(&rows[..4]), 0);
+    assert!(matches.get(&rows[..4], 0).is_none());
+    matches.rebuild(&rows, Filter::Video, "ÉLAN");
+    assert_eq!(matches.indices, [4]);
+    assert_eq!(matches.get(&rows, 0).map(Entry::kind), Some("mp4"));
+    matches.rebuild(&rows, Filter::Video, "wav");
+    assert_eq!(matches.len(&rows), 0);
+    sort(&mut rows, Sort::Name, true);
+    matches.rebuild(&rows, Filter::All, "run");
+    assert_eq!(matches.len(&rows), 3);
+    assert_eq!(matches.get(&rows, 0).map(Entry::kind), Some("m4a"));
+    matches.rebuild(&rows, Filter::All, "");
+    assert_eq!(matches.len(&rows), rows.len());
+    assert!(std::ptr::eq(
+        matches.get(&rows, 0).ok_or(Error::Worker)?,
+        &rows[0]
+    ));
+    matches.rebuild(&[], Filter::Audio, "run");
+    assert!(matches.get(&[], 0).is_none());
+    Ok(())
+}
+
+#[test]
 fn reads_pin_the_path_and_confirmation_cannot_follow_a_replacement() -> Result<()> {
     let dir = scratch("open")?;
     let file = dir.join("遊戯.mp4");

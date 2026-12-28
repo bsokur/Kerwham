@@ -271,6 +271,74 @@ fn zoom_timeline(app: &mut App) -> Result<()> {
 }
 
 #[test]
+#[ignore = "native Gallery controls with disposable local files"]
+fn gallery_search_sort_and_refresh_keep_controls_on_the_right_files() -> Result<()> {
+    fn visible(app: &App, id: u16) -> Result<bool> {
+        // SAFETY: read only the style of our test window's live child.
+        Ok(unsafe { GetWindowLongW(app.form.child(id)?, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0)
+    }
+    fn caption(app: &App, id: u16) -> Result<String> {
+        let mut text = [0; 512];
+        // SAFETY: User32 copies the child label into the bounded stack buffer.
+        let n = unsafe { GetWindowTextW(app.form.child(id)?, &mut text) };
+        Ok(String::from_utf16_lossy(&text[..n as usize]))
+    }
+    let folder = std::env::temp_dir().join(format!("Kerwham library {}", std::process::id()));
+    fs::create_dir(&folder)?;
+    let _scratch = Scratch(folder.clone());
+    let mut app = create(folder.clone(), None)?;
+    pump(&mut app, |a| !a.worker.busy())?;
+    assert_eq!(caption(&app, EMPTY)?, "No clips yet");
+    assert!(visible(&app, EMPTY)? && !visible(&app, CLEAR)?);
+    for n in 1..=7 {
+        fs::write(folder.join(format!("Match {n}.wav")), b"metadata only")?;
+    }
+    fs::write(folder.join("Talk & music.mp3"), b"metadata only")?;
+    click(&mut app, REFRESH)?;
+    pump(&mut app, |a| !a.worker.busy())?;
+    app.order(2)?;
+    click(&mut app, AUDIO)?;
+    click(&mut app, NEXT)?;
+    assert!(caption(&app, OPEN)?.contains("Match 6.wav"));
+    assert!(caption(&app, DELETE + 2)?.contains("Talk & music.mp3"));
+    assert!(!visible(&app, OPEN + 3)? && !visible(&app, DELETE + 3)?);
+    // Refresh preserves the current page when still available.
+    click(&mut app, REFRESH)?;
+    pump(&mut app, |a| !a.worker.busy())?;
+    assert_eq!(app.page, 1);
+    app.form.text(SEARCH, "Mat")?;
+    app.form.text(SEARCH, "  MUSIC ")?;
+    pump(&mut app, |a| {
+        caption(a, OPEN).is_ok_and(|s| s.contains("Talk & music.mp3"))
+    })?;
+    assert_eq!(app.page, 0);
+    assert!(caption(&app, TITLE)?.contains("1 of 8 clips"));
+    assert_eq!(caption(&app, DELETE)?, "Delete Talk & music.mp3");
+    assert!(!visible(&app, PAGE)? && !visible(&app, OPEN + 1)?);
+    assert!(!app.worker.busy());
+    click(&mut app, VIDEO)?;
+    assert!(visible(&app, CLEAR)? && visible(&app, EMPTY)?);
+    assert_eq!(caption(&app, EMPTY)?, "No matching clips");
+    assert!(!visible(&app, OPEN)? && !visible(&app, DELETE)?);
+    click(&mut app, CLEAR)?;
+    assert_eq!(app.form.query()?, "");
+    assert!(visible(&app, OPEN)? && !visible(&app, EMPTY)?);
+    app.order(3)?;
+    assert_eq!(caption(&app, DELETE)?, "Delete Talk & music.mp3");
+    fs::remove_file(folder.join("Talk & music.mp3"))?;
+    click(&mut app, NEXT)?;
+    for n in 1..=2 {
+        fs::remove_file(folder.join(format!("Match {n}.wav")))?;
+    }
+    click(&mut app, REFRESH)?;
+    pump(&mut app, |a| !a.worker.busy())?;
+    assert_eq!(app.page, 0);
+    assert_eq!(caption(&app, DELETE + 4)?, "Delete Match 3.wav");
+    assert!(!visible(&app, NEXT)?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "native editor, generated H.264 and pinned SDK"]
 fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
     let folder = std::env::temp_dir().join(format!("Kerwham gallery UI {}", std::process::id()));
@@ -346,13 +414,21 @@ fn page_change_drag_mix_cancel_and_publish() -> Result<()> {
         let _ = ShowWindow(app.form.hwnd, SW_RESTORE);
     }
     pump(&mut app, |a| !a.minimized && a.worker.imaging)?;
-    click(&mut app, SORT)?;
-    click(&mut app, DIRECTION)?;
+    app.order(2)?; // Name A–Z
     click(&mut app, NEXT)?;
     pump(&mut app, |a| !a.worker.busy())?;
     assert_eq!(app.page, 1);
     assert_eq!(app.rows[COUNT].path, source);
     assert_eq!(PICTURES.with_borrow(|p| p.iter().flatten().count()), 1);
+    let ptr = PICTURES.with_borrow(|p| p[0].as_ref().map(Vec::as_ptr));
+    app.form.text(SEARCH, "INPUT")?;
+    app.browse(SEARCH)?;
+    assert_eq!(app.page, 0);
+    assert_eq!(
+        PICTURES.with_borrow(|p| p[0].as_ref().map(Vec::as_ptr)),
+        ptr
+    );
+    assert!(!app.worker.busy());
     click(&mut app, OPEN)?;
     pump(&mut app, |a| !a.worker.busy())?;
     assert_eq!(

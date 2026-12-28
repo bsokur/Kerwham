@@ -7,91 +7,20 @@ use windows::Win32::{
     Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
     UI::{
-        Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE},
+        Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, WM_MOUSELEAVE},
         HiDpi::*,
         Input::KeyboardAndMouse::*,
     },
 };
 const CLASS: windows::core::PCWSTR = w!("Kerwham.Editor.1");
-const WIDTH: i32 = 880;
-const HEIGHT: i32 = 614;
+mod tiles;
+
+const WIDTH: i32 = 920;
+const HEIGHT: i32 = 644;
+const SEARCH_DELAY: usize = 2;
 const COMMAND: u32 = WM_APP + 1;
 thread_local! {
     pub(super) static PICTURES:RefCell<[Option<Vec<u8>>;COUNT]>=const{RefCell::new([const{None};COUNT])};
-}
-
-fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
-    use palette::*;
-    let id = item.CtlID as u16;
-    // SAFETY: User32 lends this child and DC only within WM_DRAWITEM.
-    // Window data is a scalar selection flag. Images own complete BGRA rows.
-    unsafe {
-        if !(IMAGES..IMAGES + COUNT as u16).contains(&id) {
-            let selected = GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1;
-            return button(item, selected, BASE);
-        }
-        let r = item.rcItem;
-        let dc = item.hDC;
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        tile(dc, r, FIELD, FIELD, 6);
-        if GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1 {
-            // Fixed audio glyph. Never decode a sound file while browsing.
-            let mid = r.top + h / 2;
-            let unit = (w / 18).max(1);
-            for (i, amplitude) in [1, 2, 4, 2, 3, 1, 2].into_iter().enumerate() {
-                let x = r.left + w / 2 + (i as i32 - 3) * unit - 1;
-                let length = amplitude * h / 12;
-                tile(
-                    dc,
-                    RECT {
-                        left: x,
-                        right: x + 3,
-                        top: mid - length,
-                        bottom: mid + length,
-                    },
-                    MINT,
-                    MINT,
-                    2,
-                );
-            }
-        } else {
-            let _ = PICTURES.try_with(|images| {
-                if let Ok(images) = images.try_borrow()
-                    && let Some(Some(data)) = images.get(usize::from(id - IMAGES))
-                    && data.len() == (THUMB_W * THUMB_H * 4) as usize
-                {
-                    let info = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: THUMB_W,
-                            biHeight: -THUMB_H,
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    StretchDIBits(
-                        dc,
-                        r.left,
-                        r.top,
-                        w,
-                        h,
-                        0,
-                        0,
-                        THUMB_W,
-                        THUMB_H,
-                        Some(data.as_ptr().cast()),
-                        &info,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                }
-            });
-        }
-    }
-    LRESULT(1)
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -107,13 +36,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_SIZE => post(VISIBILITY),
             WM_COMMAND if lp.0 != 0 => {
                 let code = (wp.0 >> 16) as u32;
-                if code == BN_CLICKED {
+                if wp.0 as u16 == SEARCH {
+                    if code == EN_CHANGE {
+                        // A one-shot delay coalesces fast typing and avoids
+                        // starting a thumbnail process for every keystroke.
+                        if SetTimer(Some(hwnd), SEARCH_DELAY, 150, None) == 0 {
+                            post(APPLY_QUERY);
+                        }
+                    } else if matches!(code, EN_SETFOCUS | EN_KILLFOCUS)
+                        && let Ok(frame) = GetDlgItem(Some(hwnd), i32::from(SEARCH_FRAME))
+                    {
+                        let _ = InvalidateRect(Some(frame), None, false);
+                    }
+                } else if code == BN_CLICKED {
                     post(wp.0 as u16);
                 }
             }
             WM_MOUSEWHEEL => post(if (wp.0 >> 16) as i16 > 0 { PREV } else { NEXT }),
             WM_DRAWITEM if lp.0 != 0 && wp.0 != 0 => {
-                return draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+                return tiles::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
             }
             WM_ERASEBKGND => {
                 let mut r = RECT::default();
@@ -124,14 +65,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                 use palette::*;
-                let id = GetDlgCtrlID(HWND(lp.0 as *mut _)) as u16;
                 let dc = HDC(wp.0 as *mut _);
-                let color = match id {
-                    NOTICE | BUDGET => MINT,
-                    SUB | DETAILS..=44 | PAGE => MUTED,
-                    _ => TEXT,
-                };
-                let bg = if msg == WM_CTLCOLOREDIT { FIELD } else { BASE };
+                let color = TEXT;
+                let bg = if msg == WM_CTLCOLOREDIT { CARD } else { BASE };
                 SetBkColor(dc, bg);
                 SetTextColor(dc, color);
                 SetDCBrushColor(dc, bg);
@@ -167,14 +103,15 @@ impl Drop for Form {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+        tiles::clear();
         PICTURES.replace(Default::default());
     }
 }
 #[derive(Clone, Copy)]
 enum Kind {
-    Label(usize),
+    Graphic(usize),
     Button,
-    Graphic,
+    Search,
 }
 
 impl Form {
@@ -254,21 +191,30 @@ impl Form {
                 4,
             );
             form.layout()?;
+            tiles::install(&form)?;
             Ok(form)
         }
     }
     fn add(&mut self, id: u16, kind: Kind, text: &str, rect: [i32; 4]) -> Result<()> {
         let (class, style, font) = match kind {
-            Kind::Label(f) => (
+            Kind::Graphic(f) => (
                 w!("STATIC"),
-                WINDOW_STYLE(SS_NOPREFIX.0 | SS_ENDELLIPSIS.0),
+                WINDOW_STYLE(SS_OWNERDRAW.0) | WS_CLIPSIBLINGS,
                 f,
             ),
-            Kind::Graphic => (w!("STATIC"), WINDOW_STYLE(SS_OWNERDRAW.0), 0),
+            Kind::Search => (
+                w!("EDIT"),
+                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+            ),
             Kind::Button => (
                 w!("BUTTON"),
                 WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                0,
+                if (OPEN..OPEN + COUNT as u16).contains(&id) {
+                    2
+                } else {
+                    0
+                },
             ),
         };
         let [x, y, w, h] = rect.map(|n| scale(n, self.dpi));
@@ -279,7 +225,13 @@ impl Form {
                 WINDOW_EX_STYLE::default(),
                 class,
                 &HSTRING::from(text),
-                style | WS_CHILD,
+                style
+                    | WS_CHILD
+                    | if id == SEARCH_FRAME {
+                        WINDOW_STYLE(SS_NOTIFY.0)
+                    } else {
+                        WINDOW_STYLE::default()
+                    },
                 x,
                 y,
                 w,
@@ -297,27 +249,70 @@ impl Form {
 
     fn layout(&mut self) -> Result<()> {
         use Kind::*;
-        self.add(TITLE, Label(3), "Clip gallery", [26, 16, 484, 38])?;
-        self.add(SUB, Label(1), "", [27, 56, 822, 24])?;
-        self.add(SORT, Button, "Sort by saved", [462, 19, 152, 36])?;
-        self.add(DIRECTION, Button, "Descending", [624, 19, 120, 36])?;
-        self.add(REFRESH, Button, "Refresh", [754, 19, 100, 36])?;
+        self.add(TITLE, Graphic(3), "Gallery", [26, 16, 540, 43])?;
+        self.add(REFRESH, Button, "Refresh", [620, 19, 114, 37])?;
+        self.add(FOLDER, Button, "Open folder", [744, 19, 150, 37])?;
+        self.add(ALL, Button, "All clips", [26, 76, 102, 38])?;
+        self.add(VIDEO, Button, "Video", [134, 76, 96, 38])?;
+        self.add(AUDIO, Button, "Audio", [236, 76, 96, 38])?;
+        self.add(SEARCH, Search, "", [491, 85, 206, 22])?;
+        self.add(SEARCH_FRAME, Graphic(1), "Search clips", [378, 76, 331, 38])?;
+        self.add(SORT, Button, ORDER[0].2, [721, 76, 173, 38])?;
         for i in 0..COUNT as u16 {
-            let y = 89 + i32::from(i) * 80;
-            self.add(IMAGES + i, Graphic, "", [27, y, 112, 63])?;
-            self.add(NAMES + i, Label(2), "", [159, y + 7, 473, 27])?;
-            self.add(DETAILS + i, Label(1), "", [159, y + 36, 478, 23])?;
-            self.add(OPEN + i, Button, "Edit", [645, y + 12, 100, 38])?;
-            self.add(DELETE + i, Button, "Delete", [755, y + 12, 99, 38])?;
+            let y = 133 + i32::from(i) * 90;
+            self.add(OPEN + i, Button, "", [26, y, 814, 82])?;
+            self.add(DELETE + i, Button, "", [840, y, 54, 82])?;
         }
-        self.add(BUDGET, Label(0), "", [27, 510, 445, 28])?;
-        self.add(PREV, Button, "Previous", [487, 503, 108, 36])?;
-        self.add(PAGE, Label(0), "", [615, 511, 124, 26])?;
-        self.add(NEXT, Button, "Next", [746, 503, 108, 36])?;
-        self.add(NOTICE, Label(0), "", [27, 571, 710, 28])?;
-        self.add(CANCEL, Button, "Cancel", [747, 562, 107, 38])?;
+        self.add(EMPTY, Graphic(2), "", [100, 228, 720, 165])?;
+        self.add(CLEAR, Button, "Clear filters", [386, 406, 148, 38])?;
+        self.add(BUDGET, Graphic(1), "", [26, 589, 510, 36])?;
+        self.add(NOTICE, Graphic(1), "", [26, 589, 519, 36])?;
+        self.add(CANCEL, Button, "Cancel", [549, 589, 96, 36])?;
+        self.add(PAGE, Graphic(1), "", [650, 589, 145, 36])?;
+        self.add(PREV, Button, "Previous page", [805, 589, 40, 36])?;
+        self.add(NEXT, Button, "Next page", [854, 589, 40, 36])?;
+        let edit = self.child(SEARCH)?;
+        // SAFETY: the form owns the edit and the length limit is a scalar.
+        unsafe {
+            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(128)), None);
+        }
         Ok(())
     }
+
+    pub(super) fn row(&self, slot: u16, entry: Option<&Entry>) -> Result<()> {
+        if let Some(row) = entry {
+            let file = name(&row.path);
+            let size = browser::size(row.size);
+            tiles::set_row(slot, row, &size);
+            self.text(OPEN + slot, &format!("Edit {file}, {}, {size}", row.date))?;
+            self.text(DELETE + slot, &format!("Delete {file}"))?;
+        }
+        self.visible(OPEN + slot, entry.is_some())?;
+        self.visible(DELETE + slot, entry.is_some())
+    }
+
+    pub(super) fn thumbnail(&self, slot: u16) -> Result<()> {
+        let r = RECT {
+            left: scale(10, self.dpi),
+            top: scale(9, self.dpi),
+            right: scale(124, self.dpi),
+            bottom: scale(73, self.dpi),
+        };
+        // SAFETY: request repaint only for the thumbnail in this live row.
+        unsafe {
+            let _ = InvalidateRect(Some(self.child(OPEN + slot)?), Some(&r), false);
+        }
+        Ok(())
+    }
+
+    pub(super) fn focus_row(&self) -> Result<()> {
+        // SAFETY: called only with the populated first button visible.
+        unsafe {
+            let _ = SetFocus(Some(self.child(OPEN)?));
+        }
+        Ok(())
+    }
+
     pub(super) fn child(&self, id: u16) -> Result<HWND> {
         // SAFETY: ID denotes an existing child of this thread's live form.
         Ok(unsafe { GetDlgItem(Some(self.hwnd), i32::from(id))? })
@@ -327,7 +322,9 @@ impl Form {
         // SAFETY: the child copies the borrowed text before returning.
         unsafe {
             SetWindowTextW(hwnd, &HSTRING::from(value))?;
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            if id < OPEN {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
         Ok(())
     }
@@ -349,7 +346,8 @@ impl Form {
         let hwnd = self.child(id)?;
         // SAFETY: the draw callback consumes a boolean, never a pointer.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, isize::from(yes));
+            let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (old & !1) | isize::from(yes));
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         Ok(())
@@ -371,7 +369,22 @@ impl Form {
     pub(super) fn switch(&self, editing: bool) -> Result<()> {
         self.wheel_remainder.set(0);
         for &id in &self.controls {
-            self.visible(id, !editing)?;
+            self.visible(
+                id,
+                !editing
+                    && matches!(
+                        id,
+                        TITLE
+                            | REFRESH
+                            | FOLDER
+                            | ALL
+                            | VIDEO
+                            | AUDIO
+                            | SEARCH
+                            | SEARCH_FRAME
+                            | SORT
+                    ),
+            )?;
         }
         // SAFETY: this UI thread owns the live parent and its children.
         // Adjust the client size within the work area without stealing focus.
@@ -410,11 +423,7 @@ impl Form {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
-            let _ = SetFocus(Some(if editing {
-                self.hwnd
-            } else {
-                self.child(SORT)?
-            }));
+            let _ = SetFocus(Some(if editing { self.hwnd } else { self.child(ALL)? }));
         }
         self.redraw();
         Ok(())
@@ -554,7 +563,12 @@ impl Form {
             })
         }
     }
-    pub(super) fn next(&self, view: Option<&View>) -> Result<Event> {
+    pub(super) fn next(
+        &self,
+        view: Option<&View>,
+        image: Option<std::os::windows::io::BorrowedHandle<'_>>,
+    ) -> Result<Event> {
+        use std::os::windows::io::AsRawHandle;
         let command = |id| Ok(Event::Command(id));
         let mut m = MSG::default();
         loop {
@@ -575,6 +589,20 @@ impl Form {
                 {
                     self.paint(v)?;
                 }
+                // The UI owns the join handle for this entire call. Wake as
+                // soon as a thumbnail finishes instead of losing a timer tick
+                // per picture. Input, paint and cancellation still wake the
+                // same thread, with the regular timer as a fallback.
+                if let Some(thread) = image
+                    && MsgWaitForMultipleObjectsEx(
+                        Some(&[HANDLE(thread.as_raw_handle())]),
+                        u32::MAX,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    ) == WAIT_OBJECT_0
+                {
+                    return command(TICK);
+                }
                 match GetMessageW(&mut m, None, 0, 0).0 {
                     -1 => return Err(windows::core::Error::from_thread().into()),
                     0 => return command(CLOSE),
@@ -591,6 +619,13 @@ impl Form {
                             continue;
                         }
                         COMMAND => return command(m.wParam.0 as u16),
+                        WM_TIMER if m.wParam.0 == SEARCH_DELAY => {
+                            let _ = KillTimer(Some(self.hwnd), SEARCH_DELAY);
+                            if view.is_none() {
+                                return command(APPLY_QUERY);
+                            }
+                            continue;
+                        }
                         WM_TIMER => return command(TICK),
                         WM_PAINT | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_KEYDOWN
                         | WM_MOUSEWHEEL | WM_MOUSELEAVE
@@ -606,8 +641,37 @@ impl Form {
                         _ => {}
                     }
                 }
+                if view.is_none()
+                    && matches!(m.message, WM_MOUSEMOVE | WM_MOUSELEAVE)
+                    && GetParent(m.hwnd).ok() == Some(self.hwnd)
+                {
+                    let id = GetDlgCtrlID(m.hwnd) as u16;
+                    if !matches!(
+                        id,
+                        SEARCH | SEARCH_FRAME | TITLE | EMPTY | PAGE | BUDGET | NOTICE
+                    ) {
+                        let over = m.message == WM_MOUSEMOVE;
+                        let old = GetWindowLongPtrW(m.hwnd, GWLP_USERDATA);
+                        if (old & 2 != 0) != over {
+                            SetWindowLongPtrW(m.hwnd, GWLP_USERDATA, old ^ 2);
+                            let _ = InvalidateRect(Some(m.hwnd), None, false);
+                            if over {
+                                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: m.hwnd,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
                 if m.message == WM_KEYDOWN {
                     match VIRTUAL_KEY(m.wParam.0 as u16) {
+                        VK_F if view.is_none() && GetKeyState(i32::from(VK_CONTROL.0)) < 0 => {
+                            self.focus_search()?;
+                            continue;
+                        }
                         VK_ESCAPE => return command(CANCEL),
                         VK_NEXT => return command(NEXT),
                         VK_PRIOR => return command(PREV),

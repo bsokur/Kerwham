@@ -36,6 +36,7 @@ const CHANGED: Error =
     Error::Invalid("Clip changed or is no longer available. Refresh the gallery.");
 const TOO_LARGE: Error = Error::Invalid("Too many files in this folder. Choose a smaller folder.");
 const FORMATS: [&str; 4] = ["mp4", "m4a", "wav", "mp3"];
+const MAX_ROWS: usize = 16_384;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Sort {
@@ -45,8 +46,71 @@ pub(super) enum Sort {
     Type,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Filter {
+    #[default]
+    All,
+    Video,
+    Audio,
+}
+
+/// Positions in the sorted scan. Rebuild after sorting or replacing rows.
+/// The unfiltered gallery uses the scan directly, including on first open.
+#[derive(Default)]
+pub(super) struct Matches {
+    indexed_len: Option<usize>,
+    indices: Vec<u16>,
+}
+
+impl Matches {
+    pub(super) fn rebuild(&mut self, rows: &[Entry], filter: Filter, query: &str) {
+        self.indices.clear();
+        let query = query.trim();
+        if filter == Filter::All && query.is_empty() {
+            self.indexed_len = None;
+            return;
+        }
+        self.indexed_len = Some(rows.len());
+        let query = query.to_lowercase();
+        // scan caps a complete gallery at MAX_ROWS. Reuse at most 32 KiB
+        // of index storage without cloning any paths, names or file stamps.
+        const _: () = assert!(MAX_ROWS <= u16::MAX as usize);
+        self.indices.reserve_exact(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let include = match filter {
+                Filter::All => true,
+                Filter::Video => row.kind == "mp4",
+                Filter::Audio => row.kind != "mp4",
+            };
+            if include && (query.is_empty() || row.name.contains(&query)) {
+                self.indices.push(i as u16);
+            }
+        }
+    }
+
+    pub(super) fn len(&self, rows: &[Entry]) -> usize {
+        match self.indexed_len {
+            None => rows.len(),
+            Some(n) if n == rows.len() => self.indices.len(),
+            Some(_) => 0,
+        }
+    }
+
+    pub(super) fn get<'a>(&self, rows: &'a [Entry], position: usize) -> Option<&'a Entry> {
+        if position >= self.len(rows) {
+            return None;
+        }
+        let index = if self.indexed_len.is_some() {
+            usize::from(*self.indices.get(position)?)
+        } else {
+            position
+        };
+        rows.get(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     id: output::FileId,
     created: u64,
     modified: u64,
@@ -106,6 +170,11 @@ pub(super) struct Opened {
 
 fn parent(path: &Path) -> Result<&Path> {
     path.parent().ok_or(Error::Destination)
+}
+
+/// Keep the local directory and its ancestors pinned through shell dispatch.
+pub(super) fn open_folder(path: &Path) -> Result<storage::Folder> {
+    storage::Folder::pin(path)
 }
 
 fn kind(path: &Path) -> Option<&'static str> {
@@ -175,6 +244,14 @@ fn remove(file: File) -> Result<()> {
 }
 
 impl Entry {
+    pub(super) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
+        self.kind
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self> {
         let _folder = storage::Folder::pin(parent(path)?)?;
         Self::metadata(path)
@@ -268,7 +345,7 @@ pub(super) fn scan(folder: &Path, job: &Job) -> Result<Vec<Entry>> {
         match Entry::metadata(&path) {
             Ok(entry) => {
                 names += entry.path.as_os_str().len() + entry.name.len();
-                if rows.len() >= 16_384 || names > 8 * 1024 * 1024 {
+                if rows.len() >= MAX_ROWS || names > 8 * 1024 * 1024 {
                     return Err(TOO_LARGE);
                 }
                 rows.push(entry);

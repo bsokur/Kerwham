@@ -12,30 +12,40 @@ const CLOSE: u16 = 2;
 const CANCEL: u16 = 3;
 const NOTICE: u16 = 4;
 const TITLE: u16 = 5;
-const SUB: u16 = 6;
 const VISIBILITY: u16 = 8;
 const LOST: u16 = 9;
 const REFRESH: u16 = 10;
 const SORT: u16 = 11;
-const DIRECTION: u16 = 12;
+const FOLDER: u16 = 12;
 const PREV: u16 = 13;
 const NEXT: u16 = 14;
 const PAGE: u16 = 15;
 const BUDGET: u16 = 16;
-const IMAGES: u16 = 20;
-const NAMES: u16 = 30;
-const DETAILS: u16 = 40;
+const SEARCH: u16 = 17;
+const SEARCH_FRAME: u16 = 18;
+const EMPTY: u16 = 19;
+const ALL: u16 = 20;
+const VIDEO: u16 = 21;
+const AUDIO: u16 = 22;
+const CLEAR: u16 = 23;
+const APPLY_QUERY: u16 = 24;
 const OPEN: u16 = 50;
 const DELETE: u16 = 60;
-const SORTS: [(Sort, &str); 4] = [
-    (Sort::Date, "date"),
-    (Sort::Name, "name"),
-    (Sort::Size, "size"),
-    (Sort::Type, "type"),
+const ORDER: [(Sort, bool, &str); 8] = [
+    (Sort::Date, true, "Newest first"),
+    (Sort::Date, false, "Oldest first"),
+    (Sort::Name, false, "Name A–Z"),
+    (Sort::Name, true, "Name Z–A"),
+    (Sort::Size, true, "Largest first"),
+    (Sort::Size, false, "Smallest first"),
+    (Sort::Type, false, "Type A–Z"),
+    (Sort::Type, true, "Type Z–A"),
 ];
 
+mod browser;
 mod canvas;
 mod form;
+mod library_actions;
 mod session;
 mod timeline;
 use form::{Form, PICTURES};
@@ -170,139 +180,11 @@ struct App {
     folder: PathBuf,
     rows: Vec<Entry>,
     page: usize,
-    sort: usize,
-    descending: bool,
+    library: browser::Library,
     session: Option<Session>,
     minimized: bool,
 }
 impl App {
-    fn submit(&mut self, task: Task, notice: &str) -> Result<()> {
-        self.worker.submit(task)?;
-        self.form.timer(true)?;
-        self.form.enable(CANCEL, true)?;
-        if !notice.is_empty() {
-            self.form.text(NOTICE, notice)?;
-        }
-        Ok(())
-    }
-    fn gallery(&mut self) -> Result<()> {
-        self.session = None;
-        self.form.switch(false)?;
-        self.form.text(TITLE, "Clip gallery")?;
-        self.form.text(SUB, &self.folder.display().to_string())?;
-        self.form.text(BUDGET, "Usage unavailable")?;
-        self.rows.clear();
-        self.page = 0;
-        self.page_view()?;
-        self.submit(Task::Scan(self.folder.clone()), "Reading local clips…")
-    }
-    fn page_view(&mut self) -> Result<()> {
-        let f = &self.form;
-        self.worker.hide_images();
-        PICTURES.replace(Default::default());
-        f.text(SORT, &format!("Sort by {}", SORTS[self.sort].1))?;
-        f.text(
-            DIRECTION,
-            if self.descending {
-                "Descending"
-            } else {
-                "Ascending"
-            },
-        )?;
-        f.enable(PREV, self.page > 0)?;
-        let pages = self.rows.len().div_ceil(COUNT).max(1);
-        f.enable(NEXT, self.page + 1 < pages)?;
-        f.text(PAGE, &format!("Page {} of {pages}", self.page + 1))?;
-        for i in 0..COUNT as u16 {
-            let row = self.rows.get(self.page * COUNT + usize::from(i));
-            for base in [IMAGES, NAMES, DETAILS, OPEN, DELETE] {
-                f.visible(base + i, row.is_some())?;
-            }
-            if let Some(row) = row {
-                let ext = row
-                    .path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_uppercase();
-                f.active(IMAGES + i, ext != "MP4")?;
-                f.text(NAMES + i, &name(&row.path))?;
-                f.text(
-                    DETAILS + i,
-                    &format!(
-                        "{ext}    /    {}    /    {:.2} MiB",
-                        row.date,
-                        row.size as f64 / 1048576.
-                    ),
-                )?;
-                f.text(OPEN + i, "Edit")?;
-            }
-        }
-        self.image(0)
-    }
-    fn image(&mut self, start: usize) -> Result<()> {
-        if self.minimized {
-            return Ok(());
-        }
-        for i in start..COUNT {
-            if let Some(row) = self.rows.get(self.page * COUNT + i)
-                && row
-                    .path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-            {
-                return self.submit(Task::Image(i, row.clone()), "");
-            }
-        }
-        Ok(())
-    }
-    fn browse(&mut self, id: u16) -> Result<()> {
-        match id {
-            REFRESH => return self.gallery(),
-            NEXT if (self.page + 1) * COUNT < self.rows.len() => self.page += 1,
-            PREV if self.page > 0 => self.page -= 1,
-            SORT | DIRECTION => {
-                if id == SORT {
-                    self.sort = (self.sort + 1) % SORTS.len();
-                } else {
-                    self.descending = !self.descending;
-                }
-                self.page = 0;
-                gallery::sort(&mut self.rows, SORTS[self.sort].0, self.descending);
-            }
-            OPEN..=54 | DELETE..=64 => {
-                let i = usize::from(id % 10);
-                let entry = self
-                    .rows
-                    .get(self.page * COUNT + i)
-                    .ok_or(Error::Destination)?
-                    .clone();
-                if id < DELETE {
-                    return self.submit(Task::Open(entry), "Checking clip and independent frames…");
-                }
-                let question = format!(
-                    "Permanently delete this clip?\n\n{}\n\nThis cannot be undone.",
-                    name(&entry.path)
-                );
-                // SAFETY: the modal question borrows a live owner and text.
-                // Only Yes admits the exact row copied before the prompt.
-                let answer = unsafe {
-                    MessageBoxW(
-                        Some(self.form.hwnd),
-                        &HSTRING::from(question),
-                        w!("Delete clip"),
-                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
-                    )
-                };
-                if answer == IDYES {
-                    return self.submit(Task::Delete(entry), "Deleting selected clip…");
-                }
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-        self.page_view()
-    }
     fn editor(&mut self, clip: Arc<Clip>) -> Result<()> {
         let session = Session::new(clip)?;
         PICTURES.replace(Default::default());
@@ -314,6 +196,7 @@ impl App {
 
     fn tick(&mut self) -> Result<()> {
         let was_saving = self.worker.saving;
+        let was_imaging = self.worker.images_only();
         let done = self.worker.poll();
         if let Some(session) = &mut self.session {
             if was_saving && !self.worker.busy() {
@@ -325,41 +208,14 @@ impl App {
                 self.form.redraw();
             }
         }
-        if self.minimized && matches!(done, Err(Error::Cancelled)) && !was_saving {
+        if (self.minimized || was_imaging) && matches!(done, Err(Error::Cancelled)) && !was_saving {
             return Ok(());
         }
         match done? {
-            Some(Reply::Rows(rows, budget)) => {
-                self.rows = rows;
-                gallery::sort(&mut self.rows, SORTS[self.sort].0, self.descending);
-                let label = match budget {
-                    Ok((used, limit)) => {
-                        let cap = limit.map_or_else(
-                            || "Unlimited".into(),
-                            |n| format!("{} GiB limit", n >> 30),
-                        );
-                        format!(
-                            "{} clips    /    {:.3} GiB    /    {cap}",
-                            self.rows.len(),
-                            used as f64 / 1073741824.
-                        )
-                    }
-                    Err(_) => format!("{} clips    /    Check storage settings", self.rows.len()),
-                };
-                self.form.text(BUDGET, &label)?;
-                self.form.text(
-                    NOTICE,
-                    if self.rows.is_empty() {
-                        "Suspiciously quiet in here."
-                    } else {
-                        "Manage the folder and storage limit in Kerwham settings."
-                    },
-                )?;
-                self.page_view()?;
-            }
+            Some(Reply::Rows(rows, budget)) => self.loaded(rows, budget)?,
             Some(Reply::Image(i, data)) => {
                 PICTURES.with_borrow_mut(|images| images[i] = data);
-                self.form.active(IMAGES + i as u16, false)?;
+                self.form.thumbnail(i as u16)?;
                 self.image(i + 1)?;
             }
             Some(Reply::Opened(clip)) => self.editor(clip)?,
@@ -387,12 +243,15 @@ impl App {
             }
             Ok(())
         } else {
-            self.form.text(NOTICE, &message)
+            self.status(&message, false)
         }
     }
 
     fn next(&self) -> Result<Event> {
-        self.form.next(self.session.as_ref().map(|s| &s.view))
+        self.form.next(
+            self.session.as_ref().map(|s| &s.view),
+            self.worker.image_thread(),
+        )
     }
 
     fn action(&mut self, event: Event) -> Result<()> {
@@ -421,7 +280,7 @@ impl App {
         if id == TICK {
             return self.tick();
         }
-        if id == CANCEL && self.worker.busy() {
+        if id == CANCEL && self.worker.busy() && !self.worker.images_only() {
             self.worker.cancel();
             self.notice("Canceling…".into())?;
         } else if self.session.is_none() && !self.worker.saving {
@@ -466,15 +325,13 @@ fn create(folder: PathBuf, clip: Option<Entry>) -> Result<App> {
         folder,
         rows: Vec::new(),
         page: 0,
-        sort: 0,
-        descending: true,
+        library: browser::Library::default(),
         session: None,
         minimized: false,
     };
     if let Some(entry) = clip {
         app.form.switch(false)?;
         app.page_view()?;
-        app.form.text(SUB, &name(&entry.path))?;
         app.submit(Task::Open(entry), "Opening local clip…")?;
     } else {
         app.gallery()?;
@@ -498,7 +355,7 @@ pub(super) fn run(folder: PathBuf, clip: Option<Entry>) -> Result<()> {
         }
         if !app.worker.busy() && app.session.is_none() {
             app.form.timer(false)?;
-            app.form.enable(CANCEL, false)?;
+            app.form.visible(CANCEL, false)?;
         }
     }
     Ok(())
