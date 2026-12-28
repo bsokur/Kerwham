@@ -10,41 +10,36 @@ fn system_session_maps_both_shortcuts_and_preserves_individual_choices() -> Resu
     let mut settings = Settings::defaults(std::env::temp_dir());
     settings.enabled = [false, true, true];
     settings.audio.slots[0] = Some(AppTrack::selected(Application::fixture("Chat.exe")?));
-    settings.chosen = [false, false, true, true, false];
     settings.system = Some("output A".into());
     settings.audio.system.volume = 50;
     settings.audio.microphone.volume = 150;
-    for (selected, kind) in [
-        ([true, false], Save::Audio(Source::Game)),
-        ([false, true], Save::Audio(Source::Microphone)),
-        ([true, true], Save::SoundMix),
-    ] {
-        settings.system_chosen = selected;
+    for [output, mic] in [[true, false], [false, true], [true, true]] {
+        settings.audio.system.mix = output;
+        settings.audio.microphone.mix = mic;
         let opts = recording_options(&settings)?;
         let format = opts.format(KEY, opts.quality.size())?;
         assert_eq!(opts.enabled, [true, true, false]);
-        assert_eq!(opts.sound_save(), Some(kind));
+        assert_eq!(opts.sound_save(), Some(Save::SoundMix));
         assert_eq!(
             opts.contributors(),
-            Some([Some(50), Some(150), None, None, None])
+            Some([output.then_some(50), mic.then_some(150), None, None, None])
         );
         assert_eq!(opts.audio_key(), Some(9));
         assert_eq!(format.label(Source::Game), "System audio");
         assert!(format.has_mix());
-        assert_eq!(format.has_sound_mix(), kind == Save::SoundMix);
         assert!(format.audio(Source::Microphone).is_some());
         assert!(format.audio(Source::Discord).is_none() && format.audio(Source::App1).is_none());
     }
     settings.enabled[1] = false;
-    settings.system_chosen = [false, true];
-    assert_eq!(recording_options(&settings)?.audio_key(), None);
+    assert_eq!(
+        recording_options(&settings)?.sound_save(),
+        Some(Save::SoundMix)
+    );
     settings.system = None;
     let apps = recording_options(&settings)?;
     assert_eq!(apps.enabled, [false, false, true]);
-    assert_eq!(
-        apps.sound_levels(),
-        Some([None, None, Some(100), Some(100), None])
-    );
+    assert_eq!(apps.sound_save(), Some(Save::SoundMix));
+    assert_eq!(apps.contributors(), Some([None, None, Some(0), None, None]));
     assert_eq!(
         apps.format(KEY, apps.quality.size())?.label(Source::App1),
         "App 1 - Chat.exe"

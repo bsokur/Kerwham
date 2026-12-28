@@ -84,14 +84,12 @@ pub enum Track {
     Video,
     /// A single 48 kHz stereo AAC-LC source.
     Audio(Source),
-    /// Derived stereo AAC-LC playback track for video saves only.
+    /// Derived stereo AAC-LC playback track shared by F8 and F9.
     Mix,
-    /// Derived stereo AAC-LC stream for multi-source sound saves only.
-    SoundMix,
 }
 
 impl Track {
-    pub(crate) const AUDIO_COUNT: usize = Source::ALL.len() + 2;
+    pub(crate) const AUDIO_COUNT: usize = Source::ALL.len() + 1;
     pub(crate) const COUNT: usize = 1 + Self::AUDIO_COUNT;
 
     pub(crate) fn slot(self) -> usize {
@@ -99,7 +97,6 @@ impl Track {
             Self::Video => 0,
             Self::Audio(source) => source as usize + 1,
             Self::Mix => Source::ALL.len() + 1,
-            Self::SoundMix => Source::ALL.len() + 2,
         }
     }
 }
@@ -142,7 +139,6 @@ pub struct Format {
     audio: [Option<[u8; 2]>; 3],
     routing: Routing,
     mix: bool,
-    sound_mix: bool,
 }
 
 impl Format {
@@ -172,7 +168,6 @@ impl Format {
             audio,
             routing: Routing::Individual([None, None]),
             mix: false,
-            sound_mix: false,
         })
     }
 
@@ -287,7 +282,7 @@ impl Format {
         }
     }
 
-    /// Require an additional 48 kHz stereo AAC-LC stream (ASC 11 90) on F8.
+    /// Require a common 48 kHz stereo AAC-LC playback stream (ASC 11 90).
     /// The producer must supply [Track::Mix] alongside the original sources.
     ///
     /// # Errors
@@ -301,33 +296,15 @@ impl Format {
         Ok(self)
     }
 
-    /// Whether F8 requires the additional playback track.
+    /// Whether playback uses a derived mix instead of an original track.
     pub fn has_mix(&self) -> bool {
         self.mix
-    }
-
-    /// Enable the dedicated F9 mix, independent of the F8 playback mix.
-    ///
-    /// # Errors
-    /// Returns [Error::Format] if fewer than two original sources are enabled.
-    pub fn with_sound_mix(mut self) -> Result<Self, Error> {
-        if Source::ALL.into_iter().filter(|&s| self.accepts(s)).count() < 2 {
-            return Err(Error::Format);
-        }
-        self.sound_mix = true;
-        Ok(self)
-    }
-
-    /// Whether the producer supplies a separate [Track::SoundMix] for F9.
-    pub fn has_sound_mix(&self) -> bool {
-        self.sound_mix
     }
 
     pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
         let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
         format.routing.clone_from(&self.routing);
         format.mix = self.mix;
-        format.sound_mix = self.sound_mix;
         Ok(format)
     }
 
@@ -337,14 +314,13 @@ impl Format {
             .filter(|&s| self.audio(s).is_some())
             .map(Track::Audio)
             .chain(self.mix.then_some(Track::Mix))
-            .chain(self.sound_mix.then_some(Track::SoundMix))
             .filter(move |&track| kind.includes(track))
     }
 
     pub(crate) fn check_save(&self, kind: Save) -> Result<(), Error> {
         match kind {
             Save::Audio(source) if self.audio(source).is_none() => Err(Error::Disabled),
-            Save::SoundMix if !self.sound_mix => Err(Error::Disabled),
+            Save::SoundMix if !self.mix => Err(Error::Disabled),
             _ => Ok(()),
         }
     }
@@ -406,8 +382,7 @@ impl Format {
             }
             Track::Audio(source) if !self.accepts(source) => Err(Error::Disabled),
             Track::Mix if !self.mix => Err(Error::Disabled),
-            Track::SoundMix if !self.sound_mix => Err(Error::Disabled),
-            Track::Audio(_) | Track::Mix | Track::SoundMix => {
+            Track::Audio(_) | Track::Mix => {
                 // Adjacent cumulative sample positions differ by either rounded width.
                 if !matches!(sample.duration, 213_333 | 213_334) {
                     return Err(Error::Clock);
@@ -676,12 +651,11 @@ mod tests {
         )?
         .with_system_audio()?
         .with_mix()?
-        .with_sound_mix()?
         .configured(AVC)?;
         assert_eq!(system.label(Source::Game), "System audio");
         assert_eq!(system.label(Source::Microphone), "Microphone");
         assert_eq!(Source::from_label("System audio"), Some(Source::Game));
-        assert!(system.has_mix() && system.has_sound_mix());
+        assert!(system.has_mix());
         assert!(system.with_application(Source::App1, "Chat.exe").is_err());
         assert!(
             format(1, 1)?

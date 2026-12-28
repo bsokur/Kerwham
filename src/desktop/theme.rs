@@ -448,7 +448,6 @@ impl Ink {
             id,
             VKEY | AKEY
                 | AUDIO_MODE
-                | TRACK
                 | HEIGHT_CHOICE
                 | FPS
                 | BITRATE

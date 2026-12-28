@@ -224,11 +224,7 @@ impl Replay {
                 return Err(e);
             }
         };
-        let range = Range {
-            start: p.start,
-            end,
-            shortage: p.shortage,
-        };
+        let range = Range::finalized(p.start, end, p.cutoff, p.shortage);
         f.seal(range)
     }
 

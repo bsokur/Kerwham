@@ -1,5 +1,5 @@
-//! Generated PCM only. Check published F8 and F9 mixes through a fresh decoder,
-//! including the gains and the untouched F8 originals on both channels.
+//! Generated PCM only. Check the shared F8 and F9 playback packets, decoded
+//! levels and untouched F8 originals on both channels.
 use super::*;
 use std::{os::windows::process::CommandExt, process::Command};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -130,56 +130,136 @@ fn check_mix(mix: &Levels, expected: Levels) {
     }
 }
 
-#[test]
-#[ignore = "five generated PCM sources, Media Foundation AAC and local FFmpeg, no device inputs"]
-fn f9_selected_tones() -> Result<(), Error> {
-    let _mta = crate::initialize()?;
-    let all = [Some(100); 5];
-    let game_discord_app2 = [Some(100), None, Some(100), None, Some(100)];
-    let mic_app1 = [None, Some(100), None, Some(100), None];
-    // Two independent mixes, shared identical mixes, then F9 alone.
-    for (playback, sound, expected) in [
-        (
-            Some(mic_app1),
-            game_discord_app2,
-            [4000., 0., 4000., 0., 4000.],
-        ),
-        (Some(all), all, [2400.; 5]),
-        (None, mic_app1, [0., 6000., 0., 6000., 0.]),
-    ] {
-        println!("F8 {playback:?}, F9 {sound:?}");
-        let mut replay = Replay::new(Limits::default());
-        // F9 can save while still awaiting the first video configuration.
-        let mut format = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
-            .with_application(Source::App1, "Chat.exe")?
-            .with_application(Source::App2, "Talk.exe")?
-            .with_sound_mix()?;
-        if playback.is_some() {
-            format = format.with_mix()?;
-        }
-        replay.start(format, Policy::new(15, 0)?)?;
-        let mut mixer = Mixer::for_saves(playback, Some(sound))?.ok_or(Error::NoAudio)?;
-        let origin = qpc()?;
-        feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2], Source::ALL)?;
-        replay.request(Save::SoundMix, Time(origin + PERIOD), Duration::ZERO)?;
+// Stream copy compares the actual AAC payloads without container timestamps.
+// For F9 map every stream so extra video or audio also fails the check.
+fn playback_hash(clip: &Path, kind: Save) -> Result<Vec<u8>, Error> {
+    let output = Command::new(Path::new(env!("KERWHAM_TOOLS")).join("ffmpeg.exe"))
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-i",
+        ])
+        .arg(clip)
+        .args([
+            "-map",
+            if kind == Save::Video { "0:a:0" } else { "0" },
+            "-c",
+            "copy",
+            "-f",
+            "streamhash",
+            "-format_version",
+            "1",
+            "pipe:1",
+        ])
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(Error::Writer);
+    }
+    assert!(output.stdout.starts_with(b"0,a,SHA256="));
+    assert_eq!(output.stdout.iter().filter(|&&c| c == b'\n').count(), 1);
+    Ok(output.stdout)
+}
+
+// Both commands use one cutoff before the history target has filled, so
+// the video starts at its first IDR and both use identical whole AAC units.
+fn check_both(
+    replay: &mut Replay,
+    origin: i64,
+    originals: usize,
+    microphone: [f64; 2],
+    expected: Levels,
+) -> Result<(), Error> {
+    let dir = env::temp_dir().join(format!("kerwham-pair-{}-{origin}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let mut reference = None;
+    for kind in [Save::Video, Save::SoundMix] {
+        replay.request(kind, Time(origin + PERIOD), Duration::ZERO)?;
         let mut job = replay.seal(Duration::ZERO)?;
-        let dir = env::temp_dir().join(format!("kerwham-f9-tones-{}", std::process::id()));
-        fs::create_dir(&dir)?;
         let clip = dir.join(replay_writer::save(&dir, &mut job)?);
         job.finish();
-        let levels = measure(&clip, 0, false);
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Drained)
+        );
+        let count = if kind == Save::Video {
+            1 + originals
+        } else {
+            1
+        };
+        let tracks = (0..count)
+            .map(|i| measure(&clip, i, expected == [[0.; 5]; 2]))
+            .collect::<Result<Vec<_>, _>>();
+        let hash = playback_hash(&clip, kind);
         fs::remove_file(clip)?;
-        fs::remove_dir(dir)?;
-        check_mix(&levels?, [expected; 2]);
-        replay.shutdown();
-        assert_eq!(replay.usage().records(), 0);
+        check(&tracks?, microphone, expected);
+        if kind == Save::Video {
+            reference = Some(hash?);
+        } else {
+            assert_eq!(Some(hash?), reference);
+        }
     }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "generated PCM, Media Foundation AAC and local FFmpeg, no device inputs"]
+fn f9_shared_mix_before_video() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let mut replay = Replay::new(Limits::default());
+    let format = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
+        .with_application(Source::App1, "Chat.exe")?
+        .with_application(Source::App2, "Talk.exe")?
+        .with_mix()?;
+    replay.start(format, Policy::new(20, 0)?)?;
+    let mut mixer = Mixer::new([Some(100); 5])?;
+    let origin = qpc()?;
+    // Supply more than the 20-second target while still awaiting the first IDR.
+    feed_tones(
+        &mut replay,
+        &mut mixer,
+        origin,
+        [12_000.; 2],
+        Source::ALL,
+        4 * PERIOD,
+    )?;
+    let cutoff = replay.coverage(Save::SoundMix)?.end();
+    assert!(cutoff.0 > origin + 20 * SECOND);
+    replay.request(Save::SoundMix, cutoff, Duration::ZERO)?;
+    let mut job = replay.seal(Duration::ZERO)?;
+    let (_, count) = job.track_info(Track::Mix).ok_or(Error::NoAudio)?;
+    assert_eq!(count, 20 * 48_000 / 1024);
+    assert!(job.track_info(Track::Video).is_none());
+    for source in Source::ALL {
+        assert!(job.track_info(Track::Audio(source)).is_none());
+    }
+    println!(
+        "F9 warm-up: {count} AAC packets, {} ticks",
+        job.range().ticks()
+    );
+    let dir = env::temp_dir().join(format!("kerwham-f9-tones-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let clip = dir.join(replay_writer::save(&dir, &mut job)?);
+    job.finish();
+    let result = playback_hash(&clip, Save::SoundMix);
+    fs::remove_file(clip)?;
+    fs::remove_dir(dir)?;
+    result?;
+    replay.shutdown();
+    assert_eq!(replay.usage().records(), 0);
     Ok(())
 }
 
 #[test]
 #[ignore = "generated output and microphone PCM, hardware H.264 and FFmpeg, no endpoint access"]
-fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> Result<(), Error> {
+fn system_and_microphone_share_playback_mix() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let video = pattern()?;
     let mut replay = Replay::new(Limits::default());
@@ -190,14 +270,9 @@ fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> 
         [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
     )?
     .with_system_audio()?
-    .with_mix()?
-    .with_sound_mix()?;
+    .with_mix()?;
     replay.start(format, Policy::new(15, 0)?)?;
-    let mut mixer = Mixer::for_saves(
-        Some([Some(50), Some(150), None, None, None]),
-        Some([Some(100), Some(100), None, None, None]),
-    )?
-    .ok_or(Error::NoAudio)?;
+    let mut mixer = Mixer::new([Some(50), Some(150), None, None, None])?;
     let origin = qpc()?;
     push_video(&mut replay, &video, origin)?;
     feed_tones(
@@ -206,32 +281,15 @@ fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> 
         origin,
         [12_000.; 2],
         [Source::Game, Source::Microphone],
+        PERIOD,
     )?;
-    let dir = env::temp_dir().join(format!("kerwham-output-tones-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    for (kind, expected) in [
-        (Save::Video, [3000., 9000., 0., 0., 0.]),
-        (Save::Audio(Source::Game), [12_000., 0., 0., 0., 0.]),
-        (Save::Audio(Source::Microphone), [0., 12_000., 0., 0., 0.]),
-        (Save::SoundMix, [6000., 6000., 0., 0., 0.]),
-    ] {
-        replay.request(kind, Time(origin + PERIOD), Duration::ZERO)?;
-        let mut job = replay.seal(Duration::ZERO)?;
-        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
-        job.finish();
-        assert_eq!(
-            replay.take_receipt().map(|r| r.outcome()),
-            Some(Outcome::Drained)
-        );
-        println!("{kind:?}");
-        let count = if kind == Save::Video { 3 } else { 1 };
-        let tracks = (0..count)
-            .map(|i| measure(&clip, i, false))
-            .collect::<Result<Vec<_>, _>>();
-        fs::remove_file(clip)?;
-        check(&tracks?, [12_000.; 2], [expected; 2]);
-    }
-    fs::remove_dir(dir)?;
+    check_both(
+        &mut replay,
+        origin,
+        2,
+        [12_000.; 2],
+        [[3000., 9000., 0., 0., 0.]; 2],
+    )?;
     replay.shutdown();
     assert_eq!(replay.usage().records(), 0);
     Ok(())
@@ -239,7 +297,7 @@ fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> 
 
 #[test]
 #[ignore = "generated five-track test, hardware H.264, Media Foundation AAC and FFmpeg"]
-fn automatic_originals_and_both_mixes_decode_in_isolation() -> Result<(), Error> {
+fn automatic_originals_and_shared_mix_decode_in_isolation() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let video = pattern()?;
     let mut replay = Replay::new(Limits::default());
@@ -250,14 +308,9 @@ fn automatic_originals_and_both_mixes_decode_in_isolation() -> Result<(), Error>
         [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
     )?
     .with_automatic()?
-    .with_mix()?
-    .with_sound_mix()?;
+    .with_mix()?;
     replay.start(format, Policy::new(15, 0)?)?;
-    let mut mixer = Mixer::for_saves(
-        Some([Some(50), Some(150), Some(100), Some(100), Some(100)]),
-        Some([None, None, Some(100), Some(100), Some(100)]),
-    )?
-    .ok_or(Error::NoAudio)?;
+    let mut mixer = Mixer::new([Some(50), Some(150), Some(100), Some(100), Some(100)])?;
     mixer.reserve_apps();
     for (source, name) in
         Source::AUTOMATIC
@@ -269,32 +322,21 @@ fn automatic_originals_and_both_mixes_decode_in_isolation() -> Result<(), Error>
     }
     let origin = qpc()?;
     push_video(&mut replay, &video, origin)?;
-    feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2], Source::ALL)?;
-    let dir = env::temp_dir().join(format!(
-        "kerwham-auto-tones-{}-{}",
-        std::process::id(),
-        origin
-    ));
-    fs::create_dir(&dir)?;
-    for (kind, count, expected) in [
-        (Save::Video, 6, [1200., 3600., 2400., 2400., 2400.]),
-        (Save::SoundMix, 1, [0., 0., 4000., 4000., 4000.]),
-    ] {
-        replay.request(kind, Time(origin + PERIOD), Duration::ZERO)?;
-        let mut job = replay.seal(Duration::ZERO)?;
-        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
-        job.finish();
-        assert_eq!(
-            replay.take_receipt().map(|r| r.outcome()),
-            Some(Outcome::Drained)
-        );
-        let tracks = (0..count)
-            .map(|i| measure(&clip, i, false))
-            .collect::<Result<Vec<_>, _>>();
-        fs::remove_file(clip)?;
-        check(&tracks?, [12_000.; 2], [expected; 2]);
-    }
-    fs::remove_dir(dir)?;
+    feed_tones(
+        &mut replay,
+        &mut mixer,
+        origin,
+        [12_000.; 2],
+        Source::ALL,
+        PERIOD,
+    )?;
+    check_both(
+        &mut replay,
+        origin,
+        5,
+        [12_000.; 2],
+        [[1200., 3600., 2400., 2400., 2400.]; 2],
+    )?;
     replay.shutdown();
     assert_eq!(replay.usage().records(), 0);
     Ok(())
@@ -350,24 +392,15 @@ fn record(
     let mut mixer = Mixer::new(gains)?;
     let origin = qpc()?;
     push_video(&mut replay, video, origin)?;
-    feed_tones(&mut replay, &mut mixer, origin, microphone, Source::ALL)?;
-    let now = Duration::ZERO;
-    replay.request(Save::Video, Time(origin + PERIOD), now)?;
-    let mut job = replay.seal(now)?;
-    let writer = thread::Builder::new().spawn(move || {
-        let dir = env::temp_dir().join(format!("kerwham-app-tones-{}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
-        job.finish();
-        let tracks = (0..=HZ.len())
-            .map(|i| measure(&clip, i, expected == [[0.; 5]; 2]))
-            .collect::<Result<Vec<_>, _>>();
-        fs::remove_file(clip)?;
-        fs::remove_dir(dir)?;
-        check(&tracks?, microphone, expected);
-        Ok(())
-    })?;
-    finished(&mut replay, writer)?;
+    feed_tones(
+        &mut replay,
+        &mut mixer,
+        origin,
+        microphone,
+        Source::ALL,
+        PERIOD,
+    )?;
+    check_both(&mut replay, origin, 5, microphone, expected)?;
     replay.shutdown();
     assert_eq!(replay.usage().records(), 0);
     Ok(())
@@ -389,6 +422,7 @@ fn feed_tones(
     origin: i64,
     microphone: [f64; 2],
     sources: impl IntoIterator<Item = Source>,
+    duration: i64,
 ) -> Result<(), Error> {
     let mut devices = sources
         .into_iter()
@@ -396,7 +430,7 @@ fn feed_tones(
         .collect::<Result<Vec<_>, _>>()?;
     devices[Source::Microphone as usize].amplitude = microphone;
     // Feed 200 ms beyond the save cutoff without draining the AAC encoders.
-    for step in 1..=520 {
+    for step in 1..=duration / PACKET + 20 {
         let horizon = step * PACKET;
         for device in &mut devices {
             device.ingest(replay, Some(mixer), origin, horizon, origin + horizon)?;

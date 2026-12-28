@@ -137,7 +137,7 @@ impl fmt::Display for Error {
             Self::Identity => f.write_str("Could not verify separate audio sources. Check the game, Discord and selected apps, then retry"),
             Self::Settings(message) => f.write_str(message),
             Self::Usage => f.write_str(
-                "Use no arguments or --m3 for the desktop, --m0 for the video probe, --m0b, --m0b-audio or --m2 [--mic] [--discord] [--mix-discord] [--no-game] [--audio game|mic|discord] [--history 15..300] [--grace 0..60] [--video-key F1..F11] [--audio-key F1..F11]",
+                "Use no arguments or --m3 for the desktop, --m0 for the video probe, --m0b, --m0b-audio or --m2 [--mic] [--discord] [--mix-discord] [--no-game] [--history 15..300] [--grace 0..60] [--video-key F1..F11] [--audio-key F1..F11]",
             ),
             Self::Aac(e) => e.fmt(f),
             Self::NoAudio => f.write_str("Missing, disabled or incomplete AAC source"),

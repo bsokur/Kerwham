@@ -251,6 +251,7 @@ impl Replay {
                 sample.track,
                 sample.pts,
                 Time(sample.pts.0 + sample.duration),
+                self.policy,
             );
         }
         while let Err(limit) = self.pool.fits(sample.bytes.len()) {

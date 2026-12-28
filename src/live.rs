@@ -44,8 +44,6 @@ struct Options {
     system: Option<String>,
     automatic: bool,
     audio: AudioSettings,
-    // Frozen intersection of enabled inputs and the sound shortcut selection.
-    sound: [bool; Source::ALL.len()],
     video_key: u8,
     audio_key: u8,
     policy: Policy,
@@ -61,7 +59,6 @@ impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
         let mut enabled = [true, false, false];
         let mut audio = AudioSettings::default();
-        let mut chosen = Source::Game;
         let (mut video_key, mut audio_key, mut history, mut grace) = (8, 9, 120, 30);
         while let Some(arg) = args.next() {
             let mut next = || {
@@ -78,18 +75,10 @@ impl Options {
                 "--grace" => grace = next()?.parse().map_err(|_| Error::Usage)?,
                 "--video-key" => video_key = key(&next()?)?,
                 "--audio-key" => audio_key = key(&next()?)?,
-                "--audio" => {
-                    chosen = match next()?.as_str() {
-                        "game" => Source::Game,
-                        "mic" => Source::Microphone,
-                        "discord" => Source::Discord,
-                        _ => return Err(Error::Usage),
-                    }
-                }
                 _ => return Err(Error::Usage),
             }
         }
-        if enabled[chosen as usize] && video_key == audio_key {
+        if enabled.contains(&true) && video_key == audio_key {
             return Err(Error::Usage);
         }
         // The console probe has no per-app mixer. Its Discord-only case has
@@ -104,7 +93,6 @@ impl Options {
             system: None,
             automatic: false,
             audio,
-            sound: Source::ALL.map(|source| source == chosen && enabled[chosen as usize]),
             video_key,
             audio_key,
             policy: Policy::new(history, grace)?,
@@ -126,18 +114,17 @@ impl Options {
         mix_sources(self.enabled, &self.audio)
     }
 
+    // F9 reuses the first playback stream of the MP4. Without a derived
+    // mix the first original is already the complete, unity-gain mix.
     fn sound_save(&self) -> Option<Save> {
-        let mut sources = Source::ALL.into_iter().filter(|&s| self.sound[s as usize]);
-        let first = sources.next()?;
-        Some(if sources.next().is_some() {
-            Save::SoundMix
-        } else {
-            Save::Audio(first)
-        })
-    }
-
-    fn sound_levels(&self) -> Option<Levels> {
-        (self.sound_save() == Some(Save::SoundMix)).then(|| self.sound.map(|on| on.then_some(100)))
+        if self.contributors().is_some() {
+            return Some(Save::SoundMix);
+        }
+        let enabled = self.audio.enabled(self.enabled);
+        Source::ALL
+            .into_iter()
+            .find(|&s| enabled[s as usize])
+            .map(Save::Audio)
     }
 
     fn format(&self, key: Key, size: [u16; 2]) -> Result<Format, Error> {
@@ -163,20 +150,11 @@ impl Options {
         if self.contributors().is_some() {
             format = format.with_mix()?;
         }
-        if self.sound_levels().is_some() {
-            format = format.with_sound_mix()?;
-        }
         Ok(format)
     }
 
     fn limited_history(&self) -> Result<Option<i64>, Error> {
-        let estimate = if self.sound_levels().is_some() {
-            Policy::estimate_with_sound_mix
-        } else {
-            Policy::estimate_replay
-        };
-        let estimate = estimate(
-            self.policy,
+        let estimate = self.policy.estimate_replay(
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
             if self.automatic {
                 4 + u8::from(self.enabled[1])
@@ -389,7 +367,10 @@ impl<'a> Session<'a> {
     // It cannot by itself make the apps-only shortcut available.
     fn sound_save(&self) -> Option<Save> {
         if self.options.automatic
-            && !self.options.sound[..2].contains(&true)
+            && self
+                .options
+                .contributors()
+                .is_some_and(|levels| levels[..2].iter().all(Option::is_none))
             && !self.assigned.contains(&true)
         {
             return None;
@@ -703,10 +684,14 @@ impl<'a> Session<'a> {
                 "Capture active. F{} saves video. Ctrl+C stops and clears history.",
                 opts.video_key
             );
-            if let Some(kind) = opts.sound_save() {
-                println!("F{} saves up to 15 s of {kind:?}.", opts.audio_key);
+            if opts.sound_save().is_some() {
+                println!(
+                    "F{} saves up to {} s of the playback mix.",
+                    opts.audio_key,
+                    opts.policy.history_ticks() / SECOND
+                );
             } else {
-                println!("Audio shortcut disabled. No selected input is on.");
+                println!("Audio shortcut disabled. No audio inputs are enabled.");
             }
         } else {
             println!("Capture active. Saving disabled.");

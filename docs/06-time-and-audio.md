@@ -9,7 +9,7 @@ Represent session time as checked, signed 100-nanosecond ticks. Keep durations, 
 | Video | Read SystemRelativeTime. Limit capture by timestamp and retain elapsed time across dropped raw frames. Timestamp a validated static heartbeat at resubmission. |
 | Audio | Read the WASAPI QPC position of each packet's first frame. It is already in 100-nanosecond units. Release each nonempty packet on its owning thread. |
 | Hotkey | Latch H on command receipt. Convert raw counter ticks with the counter frequency and a wide integer intermediate. During crash grace use the frozen cutoff for that action. |
-| Output | F8 subtracts one video origin across all streams. F9 starts at the first selected AAC packet. Preserve presentation time, decode time, duration and relative offsets. |
+| Output | F8 subtracts one video origin across all streams. F9 starts at the first whole playback AAC packet in the interval. Preserve presentation time, decode time, duration and relative offsets. |
 
 ## Per-source audio
 
@@ -17,9 +17,9 @@ Give each enabled source its own bounded conversion state and Media Foundation A
 
 System loopback uses a pinned shared render endpoint. Keep it active through quiet periods with a silent render stream on the same device. Preserve the first-frame QPC timestamp, allowing render packets to lead by up to 40 ms. Process and microphone inputs retain the 10 ms lead bound. Reject packets older than 250 ms in every mode.
 
-For the [F8 playback mix](26-voice-tracks.md), take complete clock-corrected PCM blocks before compression. Align to the latest contributing input origin, rounding each offset once to the nearest sample frame. Average each channel in 32-bit arithmetic with fixed weights and encode the result once at 160 kb/s. Bound each contributor to ten queued blocks and stop on overflow. Discard queues, partial blocks and the extra encoder with that generation. F8 copies the resulting AAC packets.
+For the [shared playback mix](26-voice-tracks.md), take complete clock-corrected PCM blocks before compression. Align to the latest contributing input origin, rounding each offset once to the nearest sample frame. Scale and average each channel in 32-bit arithmetic, limit boosted stereo peaks and encode once at 160 kb/s. Bound each contributor to ten queued blocks and stop on overflow. Discard queues, partial blocks and the extra encoder with that generation.
 
-Apply the same alignment and block limits to a multi-source F9 mix. Give all selected enabled sources equal weight at original gain. Share the encoder when the F8 contributions and gains are identical. Index F9 separately under the same byte and packet quotas and expire its mix after 15 seconds.
+Both shortcuts copy the same indexed AAC packets. When only the first original contributes at 100%, reuse its packets directly. A muted mix stays silent.
 
 Calculate durations by differencing cumulative sample positions. Compare each device clock to QPC and correct gradual drift with bounded resampling. Handle valid silence as zeros without reading a silent pointer. Bound gap filling by confirmed live time. Never manufacture coverage for a missing source. Invalidate the generation on an unrecoverable discontinuity, clock jump or loss of a required source.
 
@@ -27,7 +27,7 @@ In [Automatic tracks](26-voice-tracks.md#automatic-tracks), each of three option
 
 ## Sync proof
 
-Inject distinct synchronized flashes and clicks every five seconds. Save during warm-up and after 30 minutes. Decode each track separately and compare first, middle and final markers against video and each other. Require absolute skew at most 50 ms. Measure input latency and encoder delay before correcting offsets. Repeat after a seek and across a quiet interval. Verify selected and excluded F9 sources even when video is static.
+Inject distinct synchronized flashes and clicks every five seconds. Save during warm-up and after 30 minutes. Decode each track separately and compare first, middle and final markers against video and each other. Require absolute skew at most 50 ms. Measure input latency and encoder delay before correcting offsets. Repeat after a seek and across a quiet interval. Compare F9 levels and exclusions with F8 playback even when video is static.
 
 ---
 

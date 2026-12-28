@@ -19,7 +19,7 @@ Normal exit, ambiguous window loss and Frozen expiry cancel pending saves, clear
 
 ## Handoff rules
 
-The tray owns hotkeys. Enable F8 for playable video and F9 independently for complete selected audio, even while Buffering. Both share one writer. Reject duplicates with Busy. Sealed jobs may finish independently. Frozen saves use the last eligible cutoff.
+The tray owns hotkeys. Enable F8 for playable video and F9 independently for complete playback audio, even while Buffering. Both share one writer. Reject duplicates with Busy. Sealed jobs may finish independently. Frozen saves use the last eligible cutoff.
 
 - **GPU.** Start with three capture surfaces and four encoder textures. Drop incoming raw frames on exhaustion and preserve elapsed time.
 - **Packets.** Charge queues of up to 32 video and 64 audio packets to the global byte cap. Overflow breaks continuity.

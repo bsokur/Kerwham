@@ -1,5 +1,5 @@
-//! Derive F8 and F9 mixes from the same clock-corrected stereo PCM that
-//! feeds the independent AAC encoders. No device or new consent lives here.
+//! Encode one playback mix for F8 and F9 from the clock-corrected stereo
+//! PCM that feeds the original tracks. No device or new consent lives here.
 use super::{Error, RATE, SECOND, Source, Track, aac, encode};
 use std::collections::VecDeque;
 
@@ -209,63 +209,29 @@ impl Alignment {
     }
 }
 
-struct Bus {
-    track: Track,
+/// Same MTA and lifetime as the contributing pipelines. Drop partial PCM
+/// and the encoder on every generation change, including a privacy stop.
+pub(crate) struct Mixer {
     alignment: Alignment,
     encoder: aac::Encoder,
 }
 
-/// Same MTA and lifetime as the contributing pipelines. Drop partial PCM
-/// and encoders on every generation change, including a privacy stop.
-pub(crate) struct Mixer {
-    buses: Vec<Bus>,
-    shared: bool,
-}
-
 impl Mixer {
+    pub(crate) fn new(levels: Levels) -> Result<Self, Error> {
+        Ok(Self {
+            alignment: Alignment::new(levels)?,
+            encoder: aac::Encoder::playback()?,
+        })
+    }
+
     pub(crate) fn reserve_apps(&mut self) {
-        for bus in &mut self.buses {
-            for source in Source::AUTOMATIC {
-                bus.alignment.reserved[source as usize] = true;
-            }
+        for source in Source::AUTOMATIC {
+            self.alignment.reserved[source as usize] = true;
         }
     }
 
     pub(crate) fn assign_app(&mut self, source: Source) {
-        for bus in &mut self.buses {
-            bus.alignment.reserved[source as usize] = false;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(levels: Levels) -> Result<Self, Error> {
-        Self::for_saves(Some(levels), None)?.ok_or(Error::NoAudio)
-    }
-
-    pub(crate) fn for_saves(
-        playback: Option<Levels>,
-        sound: Option<Levels>,
-    ) -> Result<Option<Self>, Error> {
-        if playback.is_none() && sound.is_none() {
-            return Ok(None);
-        }
-        // Identical mixes share alignment and one AAC encoder. The replay
-        // index still gives F9 its own short retention window and cutoff.
-        let shared = playback == sound;
-        let mut buses = Vec::with_capacity(2);
-        for (track, levels) in [
-            (Track::Mix, playback),
-            (Track::SoundMix, sound.filter(|_| !shared)),
-        ] {
-            if let Some(levels) = levels {
-                buses.push(Bus {
-                    track,
-                    alignment: Alignment::new(levels)?,
-                    encoder: aac::Encoder::playback()?,
-                });
-            }
-        }
-        Ok(Some(Self { buses, shared }))
+        self.alignment.reserved[source as usize] = false;
     }
 
     pub(crate) fn push(
@@ -276,22 +242,8 @@ impl Mixer {
         emit: &mut impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut mixed = [0; 2048];
-        for bus in &mut self.buses {
-            if let Some(start) = bus.alignment.push(source, origin, pcm, &mut mixed)? {
-                encode(
-                    &mut bus.encoder,
-                    bus.track,
-                    start,
-                    &mixed,
-                    &mut |track, pts, duration, data| {
-                        emit(track, pts, duration, data)?;
-                        if self.shared {
-                            emit(Track::SoundMix, pts, duration, data)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-            }
+        if let Some(start) = self.alignment.push(source, origin, pcm, &mut mixed)? {
+            encode(&mut self.encoder, Track::Mix, start, &mixed, emit)?;
         }
         Ok(())
     }

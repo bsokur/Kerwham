@@ -37,7 +37,7 @@ Follow BRAND.md. Use Kerwham and “Keep the chaos.” Reserve the raccoon, Spac
 ## Approved product rules
 
 - Keep sign-in startup and automatic capture independently opt-in. Attach only to a uniquely verified approved game or explicit manual selection. No injection, desktop fallback, system mix, input logging, uploads or elevation.
-- Default to game audio. Microphone and desktop Discord each require consent. Keep separate labeled AAC tracks. F8 saves video with all enabled tracks. F9 saves up to 15 seconds of one chosen enabled source. Share one writer. Optional sound follows success only.
+- Default to game audio. Microphone and desktop Discord each require consent. F8 saves video, the playback mix and all labeled originals. F9 saves only that playback audio as a stereo M4A. Share the 15–300 second history target, encoded packets and single writer. Optional sound follows success only.
 - Pause, lock, sleep, revoked access or source change clears history. Only confirmed unexpected game termination permits frozen history, default 30 seconds, range 0 to 60. Stop all inputs immediately. Never extend the deadline.
 - Retain Standard, Economy and Custom. Report actual history for 15 to 300 seconds requested. Skip overloaded raw input. Only a prior opt-in permits automatic rate reduction. Keep detailed diagnostics on demand.
 - Open the sorted gallery and thumbnails only on request. Optional storage limits block excess writes. Never auto-delete. Support fast and precise cuts, track mixing, MP4 copies and M4A, WAV and MP3 exports.

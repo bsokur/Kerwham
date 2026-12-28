@@ -6,11 +6,11 @@ Game audio starts enabled. Microphone and the dedicated Discord preset each requ
 
 Voice inputs start off. In the desktop app, **Save settings** asks separately whether each newly enabled voice input should return on future launches. Declining keeps the selection for the current launch only. Show current and remembered sources when approving games or enabling automatic recording. Explain that future recordings include both automatic modes, even after Windows sign-in.
 
-Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave recording and automatic detection paused. Resolve desktop Discord again at recording time. Never restore a process ID or infer permission from a playback preference or an F9 source. Turning off an input removes its grant immediately. If the write fails, keep it off for this launch, pause detection and warn that the user must retry saving before restart.
+Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave recording and automatic detection paused. Resolve desktop Discord again at recording time. Never restore a process ID or infer permission from a playback preference or a legacy F9 choice. Turning off an input removes its grant immediately. If the write fails, keep it off for this launch, pause detection and warn that the user must retry saving before restart.
 
-## Default F8 playback
+## Shared playback mix
 
-Save a separate inclusion switch and whole-percent volume from 0% through 200% for each source. Default to 100% throughout. Include Game and Microphone when recorded and exclude Discord and both app slots by default. Only recorded, included sources above 0% contribute. Scale and average those contributors, preserving original levels for editing and F9.
+F8 and F9 use the same inclusion switches and whole-percent levels from 0% through 200%. Default to 100% throughout. Include Game and Microphone when recorded and exclude Discord and both individual app slots by default. Only recorded, included sources above 0% contribute. Scale and average those contributors, preserving original levels for editing.
 
 Accumulate in 32 bits. A mix with a boost above 100% uses a stereo-linked peak limiter before narrowing to PCM16 and encoding AAC. Inspect the existing 1,024-frame block, leave about 1 dB of sample headroom and recover gradually. Reset limiter state with the recording generation. An unboosted average already fits PCM16.
 
@@ -24,13 +24,13 @@ Confirm discovery across all playback devices for this launch and again before s
 
 Reserve three app slots after Game and the optional Microphone. Inspect active sessions on a separate worker. Pin and verify disjoint trees before and after process loopback activation. Keep labels stable through app exit and freeze the track list at each save request. Store only executable basenames in clips. A returning app can use its own slot at the same path. Never use an endpoint mix as fallback.
 
-Keep the three app clocks running through silence. Exclude unassigned slots from saved files and mix weights. Include assigned apps at 100% each in Playback Mix and preserve their originals for editing. F9 defaults to Game and Apps with a separate Microphone choice. Require at least one assigned app before an Apps-only save.
+Keep the three app clocks running through silence. Exclude unassigned slots from saved files and mix weights. Include assigned apps at 100% each in the shared playback mix and preserve their originals for editing. If only apps contribute, F9 must wait for the first assignment.
 
 ## All system audio
 
 Individual apps is the default. Selecting a playback device in All system audio replaces every process input with one stereo output mix. Keep the microphone grant independent. Confirm the scope for this launch and ask separately before remembering a device. Changing or turning off an output revokes the previous grant. Fail closed if the saved output is unavailable.
 
-The System audio original uses the first audio slot in place of Game. Its volume, playback inclusion and F9 selection are independent of the app profile. Preserve microphone levels across modes. Do not include device names or IDs in the clip or diagnostics. Disclose that excluded games, calls and notifications can be audible through the selected device.
+The System audio original uses the first audio slot in place of Game. Its volume and playback inclusion are independent of the app profile. Preserve microphone levels across modes. Do not include device names or IDs in the clip or diagnostics. Disclose that excluded games, calls and notifications can be audible through the selected device.
 
 ## Selection and identity
 
@@ -42,13 +42,15 @@ The System audio original uses the first audio slot in place of Game. Its volume
 | Discord | Include the selected desktop Discord process tree. Explain that alerts and other app sounds may be captured. | Identity changes, the tree overlaps or only a shared browser process is available. |
 | App 1, App 2 | Pick a visible dedicated app and disclose its path and child-process scope. Remember only after confirmation. Match path, volume, file ID and change time, then pin the process object. | An update, ambiguous root, another session, missing source, shared host or overlap prevents capture. |
 
-Turning off a saved app revokes permission and keeps the disabled preset. Removal also forgets its identity and mix settings. Saving the game list, F9 source or volume cannot authorize a new app. The Discord preset retains its publisher check.
+Turning off a saved app revokes permission and keeps the disabled preset. Removal also forgets its identity and mix settings. Saving the game list or mix settings cannot authorize a new app. The Discord preset retains its publisher check.
 
 On loss of a required input, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
 
 ## F9 saves one stereo track
 
-Default to Game. At session start intersect saved choices with enabled sources. Disable F9 if the intersection is empty. Never substitute another input. Copy a single original directly. For two or more selected sources, average their aligned stereo PCM at equal weights and encode **Sound Mix** independently of playback gain. Save only complete AAC packets inside the preceding 15 seconds as a labeled M4A. Report actual duration, including shorter history. Never wait for video or align to an IDR.
+F9 copies just the default playback audio into a stereo M4A. It shares F8's configured replay length of 15–300 seconds, gains, exclusions and peak protection. Use the same indexed AAC packets, including the direct first-original case. Keep a silent mix silent. Disable sound saves without recorded audio.
+
+Save only whole AAC packets inside the requested interval and report the actual duration. F9 can save before video is ready. F8 can start up to two seconds earlier to reach a verified IDR. Both can be shorter during warm-up or under memory pressure.
 
 During optional crash grace, freeze F9 at that track's last complete end and F8 at the last common playable end. Capture nothing further. The timer defaults to 30 seconds, adjustable from 0 to 60. Lock, pause or source change clears history immediately.
 

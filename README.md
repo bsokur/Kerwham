@@ -21,7 +21,7 @@
   <a href="evidence/M4.md">M4 report</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). In **Audio mixer**, choose [Individual apps, Automatic tracks or All system audio](#choose-an-audio-mode). Your microphone keeps its own track for editing. **F9** saves up to 15 seconds of [selected audio](#f9-audio-sources) in one M4A file. You choose the window and decide which inputs to record. Everything stays on your PC.
+Kerwham keeps a rolling replay of one Windows game in memory. **F8** saves a video clip with a playback mix and the original audio tracks for editing. **F9** saves just that mix as one stereo M4A. Both shortcuts use the same [mix and replay length](#shared-playback-mix). Choose [which apps and devices to record](#choose-an-audio-mode). Everything stays on your PC.
 
 ## Status
 
@@ -54,7 +54,7 @@ The desktop and `--m2` can record live sound. The M0 video test and M0b generate
 
 ### M1 · Replay core
 
-The [replay library](src/lib.rs) indexes H.264 groups and separate AAC tracks. A video selection begins on a verified independent frame and includes all enabled audio sources. An audio-only save uses one original track or an independent mix of selected sources, even before video is ready.
+The [replay library](src/lib.rs) indexes H.264 groups and separate AAC tracks. A video selection begins on a verified independent frame and includes all enabled audio sources. An audio-only save reuses the default playback stream, even before video is ready.
 
 | Replay test | Result |
 | :--- | :--- |
@@ -70,7 +70,7 @@ The [M1 report](evidence/M1.md) covers the 65,536-packet limit, privacy stops, c
 The [multitrack report](evidence/M0b.md) covers 25 streams across 13 files. FFmpeg and Windows Media Foundation both recovered the expected markers within the 50 ms limit. The largest measured timing error was 10 ms in the Windows reader. Each full audio-only sample contains 14.976 seconds of complete AAC packets from the final 15 seconds.
 
 > [!NOTE]
-> The M0b diagnostic deliberately writes only the original tracks. An earlier Windows test selected a different track than the file requested. New F8 clips have their own [playback mix](#f8-playback-mix).
+> The M0b diagnostic deliberately writes only the original tracks. An earlier Windows test selected a different track than the file requested. New F8 clips have their own [playback mix](#shared-playback-mix).
 
 ### M0 · Window capture
 
@@ -161,9 +161,9 @@ Start-Process .\target\release\kerwham.exe
 The status strip shows whether capture is off, recording or frozen. The capture controls, clips folder and **Open gallery** stay visible on all six tabs. Use **Ctrl+Tab** and **Ctrl+Shift+Tab** to change tabs without losing edits. **Tab** moves between controls. Switches show **On** or **Off**, and a down arrow opens a menu. See the [Settings checks and timings](evidence/M3.md#settings-redesign).
 
 1. In **Recording**, set **Replay length** from 15 to 300 seconds. Choose [resolution, frame rate and bitrate](#recording-quality) in **Advanced**. The estimate includes the enabled audio tracks and any playback mix. Live status shows playable history.
-2. Review **Audio tracks**. Game audio includes in-game voices. Choose [what to record](#choose-an-audio-mode) and enable your microphone only with consent. Under [**F9 audio sources**](#f9-audio-sources), check the tracks to save together and choose **Done**.
+2. Review **Audio tracks**. Game audio includes in-game voices. Choose [what to record](#choose-an-audio-mode) and enable your microphone only with consent. Use **Audio mixer** to set the shared mix and click **Save settings**.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
-4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
+4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for an audio-only M4A of the same replay length. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
 5. **Pause and clear** stops capture and discards history. A sealed save can finish. After a confirmed crash, save before the countdown ends or discard the replay. Set recovery to 0–60 seconds. Zero disables it.
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
@@ -229,7 +229,7 @@ The **microphone** is optional and stays separate in every mode. Switching modes
 1. While idle, choose **Automatic tracks** and confirm the recording scope. This covers eligible apps across all playback devices, including calls and alerts. Kerwham can hear apps excluded from automatic game detection. Record only with permission.
 2. Start recording a game. Play audio in Chrome and check **Audio mixer** for `chrome.exe`. The list shows which apps have a track. A browser track includes every tab and window in its process tree.
 3. Press **F8**. The MP4 plays a mix by default and keeps Game, the enabled Microphone and each assigned app as independent originals. To remove browser audio, open the clip in the editor, mute Chrome and export a copy.
-4. Under **Recording → F9 audio sources**, choose **Game**, **Microphone** if enabled, **Apps**, or a combination. The default is Game and Apps. Apps groups all assigned apps into the same M4A. Choose F8 to edit them separately.
+4. Press **F9** for the same mix in one M4A. Assigned apps contribute at 100% each. Game and Microphone use your mixer settings.
 
 Kerwham checks for active playback sessions about every 350 ms. It can miss short sounds and the beginning of a new app. A silent but active session can take a slot. The first three eligible apps keep their slots for the recording. Closing one leaves silence on its track and preserves replay history. Reopening it at the same path can resume that track. Extra apps are skipped when the mixer shows that all slots are full. Stop and restart recording to clear assignments.
 
@@ -243,7 +243,7 @@ Choose **Save settings** and confirm to use Automatic tracks on future launches,
 
 - **Microphone monitoring** can also put your voice in the system track if it plays through those headphones or speakers.
 - **F8** saves a video with the system track and a separate microphone track when enabled. Adjust **In mix** and **Volume %** for the default playback mix. You can edit the two originals independently. You cannot separate apps from the system track later.
-- **F9** saves up to 15 seconds of system audio, microphone, or both mixed equally into one M4A. Choose under **Recording → F9 audio sources**. Each mode remembers its own selection.
+- **F9** uses the same system and microphone mix, with the same volume settings, in one stereo M4A.
 
 Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disappears, reconnect it or choose another before recording. Switching back to **Individual apps** forgets the saved output and restores your individual choices. See the [system audio tests and limitations](evidence/M3.md#all-system-audio).
 
@@ -262,37 +262,36 @@ Kerwham keeps the selected microphone's device ID locally. If that microphone is
 In **Individual apps** mode, F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps. See the [application audio checks](evidence/M4.md#configurable-application-audio) for measured levels and coverage.
 
 1. While idle, open **Audio mixer**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
-2. Turn on **In mix** for apps you want to hear in the [default F8 mix](#f8-playback-mix). Apps start with **In mix** off.
+2. Turn on **In mix** for apps you want to hear in the [shared mix](#shared-playback-mix). Apps start with **In mix** off.
 3. Click **Save settings**. Confirm each app you want restored for manual and automatic recordings, including after sign-in. Declining keeps that selection for this launch. Kerwham stores confirmed paths, file identities and preferences locally. Clips show the executable basename, such as `App 1 - Chat.exe`.
-4. Under **Recording → F9 audio sources**, check just that app to save it alone or select other tracks to mix with it.
+4. Press **F8** to keep the separate tracks for editing, or **F9** to save only the mix.
 
 Click a saved app to turn recording off and keep its mix settings or choose **Remove application** to forget it. If a settings write fails, retry **Save settings** before restarting.
 
 Choose dedicated desktop apps on a local drive. Individual app selection filters common browsers and shared hosts. Choose [Automatic tracks](#automatic-tracks) for a separate browser track or [All system audio](#all-system-audio) for combined playback. Kerwham cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
 
-### F9 audio sources
+### Shared playback mix
 
-1. While capture is off, open **Settings → Recording → F9 audio sources**. The label follows your sound shortcut. Only enabled recording tracks appear.
-2. Check one or more tracks, then choose **Done**. For example, check **Game** and **Microphone** and leave **Discord** unchecked to save gameplay and your voice together. **Cancel** or **Esc** discards the selection changes.
-3. Click **Save settings** to remember your choice. During recording, press **F9** or choose **Save sound** to save up to the last 15 seconds as one stereo M4A.
+Set **Recording → Replay length** once for both shortcuts. The default is 120 seconds, adjustable from 15 to 300 seconds. Short sessions and memory limits can shorten either save. Video can start up to two seconds early at a keyframe. Audio-only saves contain whole AAC packets within the requested interval and can work before video is ready.
 
-One checked source keeps its original audio. Two to five sources contribute equally to one **Sound Mix** track. F8 volume and **In mix** controls have no effect on F9. Use F8 if you want separate tracks for editing.
+| Shortcut | File | Audio |
+| --- | --- | --- |
+| **F8 · Save clip** | H.264 MP4 | The default playback mix and separate originals for editing |
+| **F9 · Save sound** | Stereo M4A | Only the playback mix, with the same levels and peak protection |
 
-Game starts selected in Individual apps. Automatic tracks starts with Game and Apps selected. All system audio starts with System audio selected. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
-
-### F8 playback mix
+**Upgrading from the separate F9 selector?** Review **In mix** before sharing a sound clip. A microphone or app included in the video mix will now also be audible in F9. Existing recording permissions and playback levels carry over. Kerwham ignores old F9 source lists. Saving upgrades the settings file to version 5. Use the matching recorder and editor together, as older builds cannot read the new format.
 
 While capture is off, open **Settings → Audio mixer**. In Automatic tracks, the game and microphone have their own mix controls. Discovered apps join at 100% each. Adjust individual apps in the editor after saving.
 
 1. Choose the audio mode and the sources to record. Game audio starts on in Individual apps. Selecting a microphone, Discord, another app or a system output requires your permission.
-2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game or System audio and Microphone start included. In Individual apps, Discord and the two app slots start excluded.
+2. Under **Shared playback mix**, turn **In mix** on for the sources you want to hear together. Game or System audio and Microphone start included. In Individual apps, Discord and the two app slots start excluded.
 3. Enter a whole number from **0 to 200** in each **Volume %** field, then click **Save settings**. Try **Game 70%** and **Microphone 130%** to bring your voice forward. Changes apply to new recordings.
 
 At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source. See the [measured mixer levels and clipping checks](evidence/M4.md#audio-mixer).
 
-The recording switches on **Recording** and **Audio mixer** stay in sync. Changing a mix preference never enables capture. **F9** and the editor use the original levels. If your player selects another stream, choose the first audio track, **Playback Mix**, when present.
+The recording switches on **Recording** and **Audio mixer** stay in sync. Changing a mix preference never enables capture. The editor can still work with the original levels. If your player selects another stream, choose the first audio track, **Playback Mix**, when present.
 
-Automatic tracks always includes a playback mix and reserves replay space for three app tracks. In other modes, the recorder adds a 160 kb/s stereo mix when several sources contribute, when a contributor needs a gain adjustment or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. The **F9 audio sources** selection affects only sound saves.
+Automatic tracks always includes a playback mix and reserves replay space for three app tracks. In other modes, the recorder adds a 160 kb/s stereo mix when several sources contribute, when a contributor needs a gain adjustment or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. F9 uses that same playback stream, including silence if you muted everything. With no audio inputs, F9 is unavailable. See the [shared replay checks](evidence/M3.md#shared-playback-mix-and-replay-length).
 
 Windows selected the mix automatically in [all six generated playback tests](evidence/M4.md#f8-playback-mix). Other players can choose a different track.
 
@@ -356,23 +355,22 @@ Start-Process conhost.exe -WorkingDirectory $clips.FullName -ArgumentList ('"{0}
 
 | Control | Result |
 | :--- | :--- |
-| **F8** | Save the available history as H.264 MP4, starting at an independent frame. Keep each enabled source and add the [playback mix](#f8-playback-mix) when applicable. |
-| **F9** | In the console probe, save up to 15 seconds of complete AAC packets from the chosen source as M4A. This works during warm-up and on a static picture. |
+| **F8** | Save the available history as H.264 MP4, starting at an independent frame. Keep each enabled source and add the [playback mix](#shared-playback-mix) when applicable. |
+| **F9** | Save the playback mix as M4A using the same replay length as F8. This works during warm-up and on a static picture. |
 | **Ctrl+C** | Stop inputs, clear history and cancel unfinished work before publication. A new session requires a new selection. |
 
 Keep the selected window open and unminimized. Minimizing it ends capture and clears the buffer. The console shows how much history is available and warns when a long request is likely to exceed memory. One save runs at a time. Wait for **Saved** before leaving. A Busy request creates no second job. Saves go to the working directory and never replace an existing clip.
 
 ### Choose sources and shortcuts
 
-Append options after `--m2` inside the quoted command above. For example, `--m2 --mic --discord --audio mic --history 60` enables all three sources and assigns F9 to the microphone.
+Append options after `--m2` inside the quoted command above. For example, `--m2 --mic --discord --mix-discord --history 60` includes all three sources in the mix and requests a minute of history for both shortcuts.
 
 | Option | Scope |
 | :--- | :--- |
 | `--no-game` | Disable game process audio, including in-game voice. With no other sources this gives video only. |
 | `--mic` | Choose a numbered microphone in the console. It can record nearby people. |
 | `--discord` | Include one verified desktop Discord process tree. This can record calls, alerts and other sounds. Browser tabs and ambiguous or overlapping process trees are refused. |
-| `--mix-discord` | Include Discord in the F8 playback mix when `--discord` and at least one other input are enabled. |
-| `--audio game`, `--audio mic` or `--audio discord` | Choose the F9 source. Game is the default. A disabled source leaves that shortcut unbound. |
+| `--mix-discord` | Include Discord in the shared playback mix when `--discord` and at least one other input are enabled. |
 | `--history 15` through `--history 300` | Request seconds of history. Default 120. A 300-second request retained about 131 seconds in the moving-window test. |
 | `--video-key F6 --audio-key F7` | Change bindings independently within F1–F11. A conflict stops setup. |
 | `--grace 0` through `--grace 60` | Set the recovery window in seconds. Default 30. Zero disables it. |

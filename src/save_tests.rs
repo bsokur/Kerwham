@@ -29,13 +29,6 @@ fn mix(unit: i64) -> Sample<'static> {
     sample
 }
 
-fn sound_mix(unit: i64) -> Sample<'static> {
-    let mut sample = mix(unit);
-    sample.track = Track::SoundMix;
-    sample.bytes = &[7];
-    sample
-}
-
 #[test]
 fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze()
 -> Result<(), Error> {
@@ -53,8 +46,7 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
     let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
         .with_application(Source::App1, "Team.exe")?
         .with_application(Source::App2, "通信.EXE")?
-        .with_mix()?
-        .with_sound_mix()?;
+        .with_mix()?;
     assert_eq!(Source::from_label("App 3 - bad.exe"), None);
     assert_eq!(Source::from_label("Playback Mix"), None);
     let mut replay = Replay::new(Limits::default());
@@ -66,7 +58,6 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
             replay.push(audio(s, i, 0))?;
         }
         replay.push(mix(i))?;
-        replay.push(sound_mix(i))?;
     }
     replay.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
     for kind in [Save::Video, Save::Audio(Source::App2), Save::SoundMix] {
@@ -80,11 +71,9 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
                 kind == Save::Video || kind == Save::Audio(s)
             );
         }
-        assert_eq!(job.track_info(Track::Mix).is_some(), kind == Save::Video);
-        assert!(job.format().has_sound_mix());
         assert_eq!(
-            job.track_info(Track::SoundMix).is_some(),
-            kind == Save::SoundMix
+            job.track_info(Track::Mix).is_some(),
+            matches!(kind, Save::Video | Save::SoundMix)
         );
         drain(job);
         check(&mut replay, id, Outcome::Drained)?;
@@ -102,7 +91,7 @@ fn automatic_slots_are_single_use_and_exclude_other_modes() -> Result<(), Error>
             .with_automatic()
             .is_err()
     );
-    let config = format(1, 1)?.with_automatic()?.with_sound_mix()?;
+    let config = format(1, 1)?.with_automatic()?.with_mix()?;
     assert!(
         config
             .clone()
@@ -166,8 +155,7 @@ fn automatic_slots_are_single_use_and_exclude_other_modes() -> Result<(), Error>
 fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Error> {
     let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
         .with_automatic()?
-        .with_mix()?
-        .with_sound_mix()?;
+        .with_mix()?;
     let mut replay = Replay::new(Limits::default());
     replay.start(config, Policy::default())?;
     replay.assign_application(Source::Discord, "chrome.exe")?;
@@ -177,8 +165,7 @@ fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Er
         for source in Source::ALL {
             r.push(audio(source, i, 0))?;
         }
-        r.push(mix(i))?;
-        r.push(sound_mix(i))
+        r.push(mix(i))
     };
     for i in 0..24 {
         block(&mut replay, i)?;
@@ -222,10 +209,7 @@ fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Er
                 (kind == Save::Video).then_some((at(0), 46))
             );
         }
-        assert_eq!(
-            job.track_info(Track::SoundMix).is_some(),
-            kind == Save::SoundMix
-        );
+        assert!(job.track_info(Track::Mix).is_some());
         drain(job);
         check(&mut replay, id, Outcome::Drained)?;
     }
@@ -236,11 +220,10 @@ fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Er
 fn pending_f9_precedes_video_start_and_frozen_f8_omits_reserved_slots() -> Result<(), Error> {
     let config = Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]), None, None])?
         .with_automatic()?
-        .with_mix()?
-        .with_sound_mix()?;
+        .with_mix()?;
     let mut replay = Replay::new(Limits::default());
     replay.start(config, Policy::default())?;
-    replay.push(sound_mix(0))?;
+    replay.push(mix(0))?;
     let id = replay.request(Save::SoundMix, at(1), ZERO)?;
     replay.configure_video(KEY, AVC)?;
     replay.assign_application(Source::App2, "chrome.exe")?;
@@ -249,15 +232,14 @@ fn pending_f9_precedes_video_start_and_frozen_f8_omits_reserved_slots() -> Resul
         for s in [Source::Game, Source::Discord, Source::App1, Source::App2] {
             replay.push(audio(s, i, 0))?;
         }
-        replay.push(mix(i))?;
         if i > 0 {
-            replay.push(sound_mix(i))?;
+            replay.push(mix(i))?;
         }
     }
     let job = replay.seal(ZERO)?;
     assert!(job.format().avcc().is_empty());
     assert_eq!(job.format().label(Source::App2), "");
-    assert_eq!(job.track_info(Track::SoundMix), Some((at(0), 46)));
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 46)));
     assert_eq!(job.payload_bytes(), 46);
     drain(job);
     check(&mut replay, id, Outcome::Drained)?;
@@ -279,40 +261,28 @@ fn pending_f9_precedes_video_start_and_frozen_f8_omits_reserved_slots() -> Resul
 }
 
 #[test]
-fn sound_mix_requires_two_enabled_originals_and_explicit_opt_in() -> Result<(), Error> {
-    assert!(matches!(format(1, 0)?.with_sound_mix(), Err(Error::Format)));
-    assert!(matches!(
-        format(1, 1)?.with_mix()?.with_sound_mix(),
-        Err(Error::Format)
-    ));
-    let apps = format(1, 0)?
-        .with_application(Source::App1, "Alpha.exe")?
-        .with_application(Source::App2, "Beta.exe")?
-        .with_sound_mix()?;
-    assert!(apps.has_sound_mix());
-    assert!(!apps.has_mix());
-    let mut r = Replay::new(Limits::default());
-    r.start(format(1, 3)?.with_mix()?, Policy::default())?;
-    assert_eq!(r.push(sound_mix(0)), Err(Error::Disabled));
+fn f9_cannot_substitute_an_original_for_a_missing_playback_mix() -> Result<(), Error> {
+    let mut r = live(3)?;
+    r.push(audio(Source::Game, 0, 0))?;
+    assert_eq!(r.push(mix(0)), Err(Error::Disabled));
     assert_eq!(r.coverage(Save::SoundMix), Err(Error::Disabled));
     assert_eq!(r.request(Save::SoundMix, at(1), ZERO), Err(Error::Disabled));
-    assert_eq!(r.usage(), Usage::default());
+    assert_eq!(r.usage().records(), 1);
     Ok(())
 }
 
 #[test]
 fn sound_mix_has_its_own_warmup_cutoff_and_crash_history() -> Result<(), Error> {
     let mut r = Replay::new(Limits::default());
-    let config =
-        Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]); 3])?.with_sound_mix()?;
+    let config = Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]); 3])?.with_mix()?;
     r.start(config, Policy::default())?;
     assert_eq!(r.request(Save::SoundMix, at(1), ZERO), Err(Error::Waiting));
-    r.push(sound_mix(0))?;
+    r.push(mix(0))?;
     let id = r.request(Save::SoundMix, Time(640_001), ZERO)?;
     assert!(!r.needs_heartbeat());
     assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
     for i in 1..4 {
-        r.push(sound_mix(i))?;
+        r.push(mix(i))?;
     }
     let job = r.seal(ZERO)?;
     assert_eq!(job.range().shortage(), Some(Shortage::WarmingUp));
@@ -323,42 +293,115 @@ fn sound_mix_has_its_own_warmup_cutoff_and_crash_history() -> Result<(), Error> 
     r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
     let id = r.request(Save::SoundMix, at(30), ZERO)?;
     let job = r.seal(ZERO)?;
-    assert_eq!(job.track_info(Track::SoundMix), Some((at(0), 4)));
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 4)));
     assert_eq!(job.range(), r.coverage(Save::SoundMix)?);
     drain(job);
     check(&mut r, id, Outcome::Drained)
 }
 
 #[test]
-fn sound_mix_expires_before_longer_video_and_never_enters_a_pending_f8() -> Result<(), Error> {
-    // 16 IDRs, 750 units per original, and only the last 703 whole F9
-    // packets. The 704th would exceed both 15 seconds and the record cap.
-    let mut r = Replay::new(Limits::new(4096, 16 + 2 * 750 + 703)?);
-    r.start(format(1, 3)?.with_sound_mix()?, Policy::default())?;
-    for second in 0..16 {
+fn both_saves_reuse_the_same_mix_and_replay_window() -> Result<(), Error> {
+    // 32 IDRs and exactly 1,500 packets per track. The budget has no
+    // headroom for a duplicate stream or a writer copy.
+    let limit = 32 + 3 * 1500;
+    let mut r = Replay::new(Limits::new(32 * IDR.len() + 3 * 1500, limit)?);
+    r.start(format(1, 3)?.with_mix()?, Policy::new(32, 30)?)?;
+    for second in 0..32 {
         r.push(video(1, second, true))?;
     }
-    for i in 0..750 {
+    for i in 0..1500 {
         r.push(audio(Source::Game, i, 0))?;
         r.push(audio(Source::Microphone, i, 0))?;
     }
-    let id = r.request(Save::Video, at(16), ZERO)?;
-    for i in 0..750 {
-        r.push(sound_mix(i))?;
+    let id = r.request(Save::Video, at(32), ZERO)?;
+    for i in 0..1500 {
+        r.push(mix(i))?;
     }
-    assert_eq!(r.usage().records(), 16 + 2 * 750 + 703);
-    assert_eq!(r.coverage(Save::Video)?.start(), at(0));
+    let full = r.usage();
+    assert_eq!(full.records(), limit);
+    let mut video = r.seal(ZERO)?;
+    let range = video.range();
+    assert_eq!(range.ticks(), 32 * SECOND);
+    assert_eq!(range.shortage(), None);
+    let mut mix_packets = Vec::new();
+    while let Some(v) = video.front() {
+        if v.track() == Track::Mix {
+            mix_packets.push((v.pts(), v.bytes().as_ptr()));
+        }
+        video.advance();
+    }
+    video.finish();
+    check(&mut r, id, Outcome::Drained)?;
+    assert_eq!(mix_packets.len(), 1500);
+    assert_eq!(r.usage(), full);
+
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let id = r.request(Save::SoundMix, at(99), ZERO)?;
+    let mut audio = r.seal(ZERO)?;
+    assert_eq!(audio.range(), range);
+    assert_eq!(audio.track_info(Track::Mix), Some((at(0), 1500)));
+    assert_eq!(audio.payload_bytes(), 1500);
+    assert_eq!(r.usage(), full);
+    for expected in mix_packets {
+        let v = audio.front().ok_or(Error::Waiting)?;
+        assert_eq!(v.track(), Track::Mix);
+        assert_eq!((v.pts(), v.bytes().as_ptr()), expected);
+        audio.advance();
+    }
+    assert!(audio.front().is_none());
+    audio.finish();
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn f9_history_resizes_before_video_without_changing_pending_or_sealed_jobs() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    let config =
+        Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]), None, None])?.with_mix()?;
+    r.start(config, Policy::new(32, 30)?)?;
+    for i in 0..1499 {
+        r.push(mix(i))?;
+    }
+    let id = r.request(Save::SoundMix, at(32), ZERO)?;
+    r.set_history(24)?;
+    assert_eq!(r.coverage(Save::SoundMix)?.ticks(), 24 * SECOND);
+    r.push(mix(1499))?;
     let job = r.seal(ZERO)?;
-    assert_eq!(job.track_info(Track::SoundMix), None);
+    r.set_history(15)?;
+    assert_eq!(job.range().ticks(), 32 * SECOND);
+    assert_eq!(job.range().shortage(), None);
+    assert_eq!(r.usage().records(), 1500);
     drain(job);
     check(&mut r, id, Outcome::Drained)?;
-    let id = r.request(Save::SoundMix, at(16), ZERO)?;
+    assert_eq!(r.usage().records(), 703);
+    let shortened = r.coverage(Save::SoundMix)?;
+    assert_eq!(shortened.shortage(), Some(Shortage::PacketBoundary));
+    assert_eq!(shortened.start(), mix(797).pts);
+    r.set_history(300)?;
+    for i in 1500..1875 {
+        r.push(mix(i))?;
+    }
+    let grown = r.coverage(Save::SoundMix)?;
+    assert_eq!(grown.start(), shortened.start());
+    assert_eq!(grown.end(), at(40));
+    assert_eq!(grown.shortage(), Some(Shortage::WarmingUp));
+    Ok(())
+}
+
+#[test]
+fn maximum_f9_history_omits_only_the_incomplete_tail_packet() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    r.start(format(1, 1)?.with_mix()?, Policy::new(300, 30)?)?;
+    // An exact 300-second request ends halfway through packet 14,063.
+    for i in 0..14_062 {
+        r.push(mix(i))?;
+    }
+    let id = r.request(Save::SoundMix, at(300), ZERO)?;
+    assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
+    r.push(mix(14_062))?;
     let job = r.seal(ZERO)?;
-    assert_eq!(
-        job.track_info(Track::SoundMix),
-        Some((sound_mix(47).pts, 703))
-    );
-    assert_eq!(job.payload_bytes(), 703);
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 14_062)));
+    assert_eq!(job.range().end(), mix(14_062).pts);
     assert_eq!(job.range().shortage(), Some(Shortage::PacketBoundary));
     drain(job);
     check(&mut r, id, Outcome::Drained)
@@ -367,12 +410,12 @@ fn sound_mix_expires_before_longer_video_and_never_enters_a_pending_f8() -> Resu
 #[test]
 fn sound_mix_yields_pins_to_pressure_and_cancels_on_pause() -> Result<(), Error> {
     let mut r = Replay::new(Limits::new(2, 2)?);
-    r.start(format(1, 3)?.with_sound_mix()?, Policy::default())?;
-    r.push(sound_mix(0))?;
+    r.start(format(1, 3)?.with_mix()?, Policy::default())?;
+    r.push(mix(0))?;
     let id = r.request(Save::SoundMix, at(1), ZERO)?;
-    r.push(sound_mix(1))?;
+    r.push(mix(1))?;
     assert_eq!(r.pinned_bytes(), 2);
-    r.push(sound_mix(2))?;
+    r.push(mix(2))?;
     check(&mut r, id, Outcome::Cancelled)?;
     assert_eq!(
         r.coverage(Save::SoundMix)?.shortage(),
@@ -428,7 +471,7 @@ fn mix_is_required_only_when_declared_and_f8_waits_for_its_tail() -> Result<(), 
 }
 
 #[test]
-fn frozen_mix_limits_video_but_never_shortens_or_enters_f9() -> Result<(), Error> {
+fn frozen_mix_limits_both_saves_even_when_originals_have_longer_tails() -> Result<(), Error> {
     let mut r = Replay::new(Limits::default());
     r.start(format(1, 3)?.with_mix()?, Policy::default())?;
     r.push(video(1, 0, true))?;
@@ -440,37 +483,30 @@ fn frozen_mix_limits_video_but_never_shortens_or_enters_f9() -> Result<(), Error
         }
     }
     r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
-    let id = r.request(Save::Video, at(9), ZERO)?;
-    let job = r.seal(ZERO)?;
-    assert_eq!(job.range().end(), Time(640_000));
-    assert_eq!(job.track_info(Track::Mix), Some((at(0), 3)));
-    drain(job);
-    check(&mut r, id, Outcome::Drained)?;
-    let id = r.request(Save::Audio(Source::Microphone), at(9), ZERO)?;
-    let job = r.seal(ZERO)?;
-    assert_eq!(job.range().end(), Time(1_280_000));
-    assert_eq!(job.track_info(Track::Mix), None);
-    assert_eq!(
-        job.track_info(Track::Audio(Source::Microphone)),
-        Some((at(0), 6))
-    );
-    assert_eq!(job.payload_bytes(), 6);
-    drain(job);
-    check(&mut r, id, Outcome::Drained)
+    for kind in [Save::Video, Save::SoundMix] {
+        let id = r.request(kind, at(9), ZERO)?;
+        let job = r.seal(ZERO)?;
+        assert_eq!(job.range().end(), Time(640_000));
+        assert_eq!(job.track_info(Track::Mix), Some((at(0), 3)));
+        if kind == Save::SoundMix {
+            assert_eq!(job.payload_bytes(), 3);
+        }
+        drain(job);
+        check(&mut r, id, Outcome::Drained)?;
+    }
+    Ok(())
 }
 
 #[test]
-fn mix_yields_to_source_audio_when_only_f9_is_possible() -> Result<(), Error> {
+fn pressure_before_video_keeps_current_playback_packets() -> Result<(), Error> {
     let mut r = Replay::new(Limits::new(4, 4)?);
     r.start(format(1, 3)?.with_mix()?, Policy::default())?;
-    r.push(audio(Source::Game, 0, 0))?;
-    r.push(audio(Source::Microphone, 0, 0))?;
-    r.push(mix(0))?;
-    r.push(audio(Source::Game, 1, 0))?;
-    r.push(audio(Source::Microphone, 1, 0))?;
-    for source in [Source::Game, Source::Microphone] {
-        assert_eq!(r.coverage(Save::Audio(source))?.start(), at(0));
+    for i in 0..2 {
+        r.push(audio(Source::Game, i, 0))?;
+        r.push(audio(Source::Microphone, i, 0))?;
+        r.push(mix(i))?;
     }
+    assert_eq!(r.coverage(Save::SoundMix)?.start(), at(0));
     assert_eq!(r.usage().records(), 4);
     Ok(())
 }
@@ -486,7 +522,7 @@ fn live_history_trims_complete_groups_and_audio_then_grows_forward() -> Result<(
     for i in 0..1500 {
         r.push(audio(Source::Game, i, 0))?;
     }
-    let audio_clip = r.coverage(Save::Audio(Source::Game))?;
+    assert_eq!(r.coverage(Save::Audio(Source::Game))?.ticks(), 32 * SECOND);
     for bad in [14, 301] {
         assert_eq!(r.set_history(bad), Err(Error::Settings));
         assert_eq!(r.usage().records(), 1532);
@@ -496,7 +532,9 @@ fn live_history_trims_complete_groups_and_audio_then_grows_forward() -> Result<(
     assert_eq!(r.usage().records(), 16 + 750);
     assert_eq!(r.coverage(Save::Video)?.start(), at(16));
     assert_eq!(r.coverage(Save::Video)?.shortage(), None);
-    assert_eq!(r.coverage(Save::Audio(Source::Game))?, audio_clip);
+    let sound = r.coverage(Save::Audio(Source::Game))?;
+    assert_eq!(sound.start(), audio(Source::Game, 797, 0).pts);
+    assert_eq!(sound.shortage(), Some(Shortage::PacketBoundary));
     r.set_history(300)?;
     assert_eq!(r.coverage(Save::Video)?.start(), at(16));
     assert_eq!(
@@ -831,7 +869,7 @@ fn stalled_writer_keeps_charges_and_cancellation_cannot_credit_borrowed_bytes() 
 fn expired_audio_yields_a_slot_before_video_and_shortening_reasons_stay_latched()
 -> Result<(), Error> {
     let mut r = Replay::new(Limits::new(709, 704)?);
-    r.start(format(1, 1)?, Policy::default())?;
+    r.start(format(1, 1)?, Policy::new(15, 30)?)?;
     r.push(video(1, 14, true))?;
     for i in 0..704 {
         r.push(audio(Source::Game, i, 0))?;
@@ -940,16 +978,16 @@ fn static_heartbeat_closes_the_tail_and_long_audio_saves_use_whole_units() -> Re
     let id = r.request(Save::Audio(Source::Game), at(180), now)?;
     let mut job = r.seal(now)?;
     let bounds = job.range();
-    assert!(bounds.start() >= at(165) && bounds.end() <= at(180));
+    assert!(bounds.start() >= at(60) && bounds.end() <= at(180));
     assert_eq!(bounds.shortage(), Some(Shortage::PacketBoundary));
     let mut audio = 0;
     while let Some(v) = job.front() {
         assert_eq!(v.track(), Track::Audio(Source::Game));
-        assert!(v.pts() >= at(165) && v.end() <= at(180));
+        assert!(v.pts() >= at(60) && v.end() <= at(180));
         audio += 1;
         job.advance();
     }
-    assert_eq!(audio, 702);
+    assert_eq!(audio, 5624);
     job.finish();
     check(&mut r, id, Outcome::Drained)
 }

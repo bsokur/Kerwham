@@ -22,9 +22,8 @@ impl Policy {
     pub const MAX_VIDEO_MBPS: u8 = 60;
     /// AAC-LC bitrate of each independent input, in bits per second.
     pub const SOURCE_BPS: u32 = 128_000;
-    /// Bitrate of each combined track, in bits per second.
+    /// Bitrate of the shared playback mix in bits per second.
     pub const MIX_BPS: u32 = 160_000;
-    pub(crate) const SOUND_HISTORY: i64 = 15 * SECOND;
 
     /// Choose history and crash grace in whole seconds. Zero grace disables freezing.
     ///
@@ -72,38 +71,9 @@ impl Policy {
         fps: u32,
         limits: crate::Limits,
     ) -> Result<i64, Error> {
-        self.estimate_capacity(mbps, sources, mix, false, fps, limits)
-    }
-
-    /// Estimate replay history with a dedicated 15-second F9 stream. The
-    /// optional F8 playback mix, when enabled, spans the full video history.
-    ///
-    /// # Errors
-    /// As for [Self::estimate_replay], requiring at least two original sources.
-    pub fn estimate_with_sound_mix(
-        self,
-        mbps: u8,
-        sources: u8,
-        mix: bool,
-        fps: u32,
-        limits: crate::Limits,
-    ) -> Result<i64, Error> {
-        self.estimate_capacity(mbps, sources, mix, true, fps, limits)
-    }
-
-    fn estimate_capacity(
-        self,
-        mbps: u8,
-        sources: u8,
-        mix: bool,
-        sound_mix: bool,
-        fps: u32,
-        limits: crate::Limits,
-    ) -> Result<i64, Error> {
         if !(1..=Self::MAX_VIDEO_MBPS).contains(&mbps)
             || usize::from(sources) > Source::ALL.len()
             || (mix && sources == 0)
-            || (sound_mix && sources < 2)
             || !matches!(fps, 30 | 60)
         {
             return Err(Error::Settings);
@@ -111,24 +81,11 @@ impl Policy {
         let tracks = sources + u8::from(mix);
         let audio = u32::from(sources) * Self::SOURCE_BPS + u32::from(mix) * Self::MIX_BPS;
         let bps = i64::from(mbps) * 1_000_000 + i64::from(audio);
-        // All streams grow together for 15 seconds. Beyond that point F9
-        // replaces old packets and consumes a fixed share of each budget.
-        let capacity = |budget: i64, rate: i64, f9_rate: i64| {
-            let extra = if sound_mix { f9_rate } else { 0 };
-            let initial = budget * SECOND / (rate + extra);
-            if initial <= Self::SOUND_HISTORY {
-                initial
-            } else {
-                (budget * SECOND - Self::SOUND_HISTORY * extra) / rate
-            }
-        };
-        let bytes = capacity(limits.bytes() as i64 * 8, bps, i64::from(Self::MIX_BPS));
+        // Both shortcuts read the same AAC packets. Charge the mix once.
+        let bytes = limits.bytes() as i64 * 8 * SECOND / bps;
         // One video packet per frame, one AAC packet per 1,024 sample frames.
-        let packets = capacity(
-            limits.records() as i64 * 1024,
-            i64::from(fps) * 1024 + i64::from(tracks) * 48_000,
-            48_000,
-        );
+        let packets = limits.records() as i64 * 1024 * SECOND
+            / (i64::from(fps) * 1024 + i64::from(tracks) * 48_000);
         Ok(self.history.min(bytes).min(packets))
     }
 }
@@ -138,9 +95,9 @@ impl Policy {
 pub enum Save {
     /// H.264 plus enabled originals and the optional playback mix.
     Video,
-    /// Up to 15 seconds of one enabled AAC source.
+    /// One enabled AAC stream, e.g. an unmodified source used for playback.
     Audio(Source),
-    /// Up to 15 seconds of the dedicated F9 mix.
+    /// The shared playback mix alone, using the same history target as video.
     SoundMix,
 }
 
@@ -150,15 +107,12 @@ impl Save {
         match self {
             Self::Video => None,
             Self::Audio(source) => Some(Track::Audio(source)),
-            Self::SoundMix => Some(Track::SoundMix),
+            Self::SoundMix => Some(Track::Mix),
         }
     }
 
     pub(crate) fn includes(self, track: Track) -> bool {
-        match self.sound_track() {
-            Some(chosen) => track == chosen,
-            None => track != Track::SoundMix,
-        }
+        self.sound_track().is_none_or(|chosen| track == chosen)
     }
 }
 
@@ -178,11 +132,26 @@ pub enum Shortage {
 /// A nonempty half-open clip interval on the original session timeline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
-    pub(crate) start: Time,
-    pub(crate) end: Time,
-    pub(crate) shortage: Option<Shortage>,
+    start: Time,
+    end: Time,
+    shortage: Option<Shortage>,
 }
 impl Range {
+    pub(crate) fn finalized(
+        start: Time,
+        end: Time,
+        cutoff: Time,
+        shortage: Option<Shortage>,
+    ) -> Self {
+        // A pending audio selection can start exactly on the requested
+        // boundary yet lose a partial AAC packet when its tail arrives.
+        Self {
+            start,
+            end,
+            shortage: shortage.or((end < cutoff).then_some(Shortage::PacketBoundary)),
+        }
+    }
+
     /// Common presentation origin for all selected streams.
     pub fn start(self) -> Time {
         self.start

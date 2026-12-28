@@ -7,7 +7,7 @@ Kerwham keeps recent gameplay in memory and saves a file when you ask. Choose a 
 1. **Approve a game.** Start idle on first use. Select the actual game window and confirm the permission to record it on future launches. Decline to keep manual selection. Starting Kerwham at Windows sign-in is a separate switch.
 2. **Choose the sound.** Game audio starts enabled. Microphone and Discord require separate opt-ins. Explain what each source contains, show activity and let the player choose one source for the audio shortcut.
 3. **Choose quality and duration.** Offer Standard, Economy and Custom. Show estimated history before starting, then show actual seconds available. A five-minute request may exceed the memory cap.
-4. **Press F8 or F9.** F8 saves the preceding gameplay as a multitrack MP4. F9 saves up to 15 seconds of the chosen audio as M4A. A successful save can play a short optional sound. Neither shortcut opens the editor.
+4. **Press F8 or F9.** F8 saves the preceding gameplay as a multitrack MP4. F9 saves just the playback mix as a stereo M4A. Both use the same replay length. A successful save can play a short optional sound. Neither shortcut opens the editor.
 5. **Review a copy.** Open the gallery on demand. Sort local clips, preview, choose tracks and adjust levels. Export a fast or precise cut, or extract M4A, WAV or MP3. Keep the original.
 
 ## Release boundaries

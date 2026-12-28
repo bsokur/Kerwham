@@ -36,7 +36,7 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                 );
                 let interactive = matches!(
                     id,
-                    HISTORY..=TRACK
+                    HISTORY..=MIC
                         | MIX_DISCORD
                         | LIMIT..=RESCAN
                         | PRESET..=ADAPTIVE
@@ -208,135 +208,27 @@ fn video_settings_show_the_ceiling_then_the_live_target() -> Result<(), Error> {
 }
 
 #[test]
-fn audio_source_menu_keeps_the_correct_ids_when_tracks_are_hidden() -> Result<(), Error> {
-    use crate::{
-        identity::Application,
-        settings::{AppTrack, Permission},
-    };
-    let mut settings = Settings::defaults(std::env::temp_dir());
-    let mut off = AppTrack::selected(Application::fixture("Hidden.exe")?);
-    off.permission = Permission::Off;
-    off.mix = true;
-    let mut on = AppTrack::selected(Application::fixture("Chat.exe")?);
-    on.volume = 0;
-    settings.audio.slots = [Some(off), Some(on)];
-    settings.enabled = [false, true, true];
-    let sources = enabled_sources(&settings);
-    assert_eq!(
-        sources
-            .clone()
-            .map(|s| apps::name(&settings, s))
-            .collect::<Vec<_>>(),
-        ["Microphone", "Discord", "Chat.exe"]
-    );
-    assert_eq!(sources.clone().nth(2), Some(Source::App2));
-    let mut edits = [0, 2, 3].into_iter();
-    let selection = choose_sound(&settings, |labels, checks| {
-        assert_eq!(labels, ["Microphone", "Discord", "Chat.exe"]);
-        let row = edits.next();
-        if row == Some(3) {
-            assert_eq!(checks, [true, false, true]);
-        }
-        Ok(row)
-    })?
-    .ok_or(Error::NoAudio)?;
-    assert_eq!(selection, [false, true, false, false, true]);
-    settings.chosen = selection;
-    let mut cancel = [2, 0].into_iter();
-    assert_eq!(choose_sound(&settings, |_, _| Ok(cancel.next()))?, None);
-    assert_eq!(settings.chosen, selection);
-    settings.enabled = [false; 3];
-    settings.audio.slots[1] = None;
-    assert!(enabled_sources(&settings).next().is_none());
-    assert_eq!(choose_sound(&settings, |_, _| Err(Error::NoAudio))?, None);
-    Ok(())
-}
-
-#[test]
-#[ignore = "native audio source control with a disposable profile and simulated tracks"]
-fn audio_source_follows_the_key_and_never_switches_inputs_implicitly() -> Result<(), Error> {
+#[ignore = "native recording controls and a disposable profile, no devices"]
+fn shared_mix_hint_follows_the_shortcuts_and_does_not_grant_inputs() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;
-    assert_eq!(caption(&app.form, TRACK)?, "F9 audio sources   Game");
-    app.command(APP_GAME)?;
-    app.sync()?;
-    assert!(!enabled(&app.form, TRACK)?);
-    assert_eq!(
-        caption(&app.form, TRACK)?,
-        "F9 audio sources   No tracks enabled"
-    );
-    app.draft.enabled[2] = true;
+    app.draft.video_key = 7;
     app.draft.audio_key = 6;
     app.preferences()?;
-    assert!(enabled(&app.form, TRACK)?);
     assert_eq!(
-        caption(&app.form, TRACK)?,
-        "F6 audio sources   Choose a track"
-    );
-    assert_eq!(caption(&app.form, AUDIO)?, "Sound off");
-    assert_eq!(app.draft.chosen, [true, false, false, false, false]);
-    app.command(GAME)?;
-    assert_eq!(caption(&app.form, TRACK)?, "F6 audio sources   Game");
-    // Clear Game, select Discord, restore Game, then commit both.
-    let mut edits = [0, 1, 0, 2].into_iter();
-    app.draft.chosen = choose_sound(&app.draft, |labels, checks| {
-        assert_eq!(labels, ["Game", "Discord"]);
-        let popup = Popup::new(labels, Some(checks))?;
-        // SAFETY: query the test's own live, unshared menu on its STA.
-        unsafe {
-            assert_eq!(GetMenuItemCount(Some(popup.0)), 5);
-            for (row, &checked) in checks.iter().enumerate() {
-                let state = GetMenuState(popup.0, row as u32, MF_BYPOSITION);
-                assert_ne!(state, u32::MAX);
-                assert_eq!(state & MF_CHECKED.0 != 0, checked);
-            }
-            let done = GetMenuState(popup.0, 3, MF_BYPOSITION);
-            assert_ne!(done, u32::MAX);
-            assert_eq!(done & MF_GRAYED.0 == 0, checks.contains(&true));
-        }
-        Ok(edits.next())
-    })?
-    .ok_or(Error::NoAudio)?;
-    app.preferences()?;
-    assert_eq!(
-        caption(&app.form, TRACK)?,
-        "F6 audio sources   Game + Discord"
+        caption(&app.form, SHARED_MIX)?,
+        "F7 and F6 share the mix and replay length."
     );
     assert_eq!(caption(&app.form, AUDIO)?, "Save sound   F6");
+    // SAFETY: query our own live native label on the fixture STA.
+    let style = unsafe { GetWindowLongPtrW(app.form.control(SHARED_MIX)?, GWL_STYLE) };
+    assert_eq!(style & WS_TABSTOP.0 as isize, 0);
+    click(&mut app, GAME)?;
+    assert_eq!(caption(&app.form, AUDIO)?, "Sound off");
+    assert!(caption(&app.form, SHARED_MIX)?.contains("Video only"));
+    assert_eq!(app.draft.recording_sources(), [false; 5]);
     assert!(!app.file.exists() && app.worker.is_none());
     drop(app);
     fs::remove_dir(root)?;
-    Ok(())
-}
-
-#[test]
-fn automatic_sound_menu_groups_apps_without_granting_a_microphone() -> Result<(), Error> {
-    let mut draft = Settings::defaults(std::env::temp_dir());
-    draft.automatic = true;
-    draft.enabled = [false; 3];
-    assert_eq!(sound_label(&draft), "Game + Apps");
-    let mut edits = [0, 2].into_iter();
-    let result = choose_sound(&draft, |labels, checks| {
-        assert_eq!(labels, ["Game", "Apps"]);
-        assert!(checks[1]);
-        Ok(edits.next())
-    })?
-    .ok_or(Error::NoAudio)?;
-    apply_sound(&mut draft, result);
-    assert_eq!(draft.sound_sources(), [false, false, true, true, true]);
-    assert_eq!(sound_label(&draft), "Apps");
-    draft.enabled[1] = true;
-    let mut edits = [1, 0, 3].into_iter();
-    let result = choose_sound(&draft, |labels, _| {
-        assert_eq!(labels, ["Game", "Microphone", "Apps"]);
-        Ok(edits.next())
-    })?
-    .ok_or(Error::NoAudio)?;
-    apply_sound(&mut draft, result);
-    assert_eq!(sound_label(&draft), "All sources");
-    assert_eq!(draft.automatic_chosen, [true; 3]);
-    assert_eq!(draft.chosen, [true, false, false, false, false]);
-    assert_eq!(draft.system_chosen, [true, false]);
-    assert_eq!(draft.enabled, [false, true, false]);
     Ok(())
 }
 
@@ -389,7 +281,7 @@ fn automatic_tracks_are_scoped_and_disclose_reserved_app_slots() -> Result<(), E
         caption(&app.form, AUDIO_MODE)?,
         "Audio mode   Automatic tracks"
     );
-    assert_eq!(caption(&app.form, TRACK)?, "F9 audio sources   Game + Apps");
+    assert!(caption(&app.form, SHARED_MIX)?.contains("F8 and F9"));
     assert!(caption(&app.form, SYSTEM_SCOPE)?.contains("3 separate"));
     assert!(caption(&app.form, SYSTEM_MIX)?.contains("until recording stops"));
     let status = Status {
@@ -483,7 +375,7 @@ fn automatic_track_revocation_disarms_even_when_disk_is_blocked() -> Result<(), 
 
 #[test]
 #[ignore = "native mixer, scripted confirmations and fixture audio endpoints only"]
-fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() -> Result<(), Error> {
+fn system_mode_switching_preserves_app_scopes_and_mix_levels() -> Result<(), Error> {
     use crate::{identity::Application, settings::AppTrack};
     let (_sta, root, mut app) = fixture()?;
     let path = app.file.clone();
@@ -494,7 +386,6 @@ fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() ->
     app.draft.enabled = [true; 3];
     app.draft.audio.slots[1] = Some(AppTrack::selected(Application::fixture("Chat.exe")?));
     app.form.text(LEVEL_TWO, "82")?;
-    app.draft.chosen = [false, false, true, false, true];
     app.set_output(Some(output.clone()), |_, title, prompt| {
         assert_eq!(title, "Record all system audio?");
         assert!(prompt.contains("automatic") && prompt.contains("browser tabs"));
@@ -509,7 +400,7 @@ fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() ->
         "Audio mode   All system audio"
     );
     assert_eq!(caption(&app.form, APP_GAME)?, "Output   Fixture speakers");
-    assert!(caption(&app.form, SYSTEM_MIX)?.contains("F9 audio sources"));
+    assert!(caption(&app.form, SYSTEM_MIX)?.contains("F8 and F9"));
     assert_eq!(enabled_names(&app.draft), "System audio  +  Microphone");
     for id in [
         APP_DISCORD,
@@ -528,19 +419,7 @@ fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() ->
     app.command(RECORDING)?;
     check_page(&app.form, RECORDING, true)?;
     assert_eq!(caption(&app.form, GAME)?, "System audio");
-    assert_eq!(
-        caption(&app.form, TRACK)?,
-        "F9 audio sources   System audio"
-    );
-    let mut clicks = [1, 2].into_iter();
-    let selected = choose_sound(&app.draft, |names, checked| {
-        assert_eq!(names, ["System audio", "Microphone"]);
-        assert!(checked[0]);
-        Ok(clicks.next())
-    })?
-    .ok_or(Error::NoAudio)?;
-    apply_sound(&mut app.draft, selected);
-    assert_eq!(app.draft.system_chosen, [true, true]);
+    assert!(caption(&app.form, SHARED_MIX)?.contains("F8 and F9"));
     app.permissions(CaptureMode::Manual, vec![])?;
     assert!(Settings::load(&path, root.clone())?.system.is_none());
     let mut prompts = Vec::new();
@@ -562,7 +441,7 @@ fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() ->
     })?;
     let saved = Settings::load(&path, root.clone())?;
     assert_eq!(saved.system.as_ref(), Some(&output.0));
-    assert_eq!(saved.system_chosen, [true; 2]);
+    assert!(!saved.audio.system.mix && saved.audio.game.mix);
     assert_eq!(saved.audio.system.volume, 152);
     assert_eq!(saved.audio.game.volume, 62);
     app.command(DISCORD)?;
@@ -571,7 +450,10 @@ fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() ->
     check_page(&app.form, MIXER, false)?;
     assert_eq!(app.form.number(LEVEL_GAME)?, 62);
     assert_eq!(app.form.number(LEVEL_TWO)?, 82);
-    assert_eq!(app.draft.sound_sources(), [false, false, true, false, true]);
+    assert_eq!(
+        app.draft.recording_sources(),
+        [true, true, true, false, true]
+    );
     assert!(Settings::load(&path, root.clone())?.system.is_none());
     drop(app);
     fs::remove_file(path)?;

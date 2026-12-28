@@ -12,9 +12,8 @@ use std::sync::{
 };
 
 #[derive(Default)]
-struct Mixes {
+struct AudioPlan {
     playback: Option<Levels>,
-    sound: Option<Levels>,
     automatic: Option<automatic::Config>,
 }
 
@@ -61,11 +60,11 @@ struct Bank {
 impl Bank {
     fn open(
         devices: Vec<Device>,
-        mixes: Mixes,
+        plan: AudioPlan,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut streams = Vec::with_capacity(devices.len());
-        let mixer = Mixer::for_saves(mixes.playback, mixes.sound)?;
+        let mixer = plan.playback.map(Mixer::new).transpose()?;
         for device in devices {
             if cancelled() {
                 return Err(Error::Cancelled);
@@ -135,7 +134,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn open(devices: Vec<Device>, mut mixes: Mixes, stop: Arc<AtomicBool>) -> Result<Self, Error> {
+    fn open(
+        devices: Vec<Device>,
+        mut plan: AudioPlan,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, Error> {
         let retired = Arc::new(AtomicBool::new(false));
         let retired_flag = Arc::clone(&retired);
         let (start, commands) = mpsc::sync_channel(1);
@@ -147,8 +150,8 @@ impl Worker {
                 let _mta = crate::initialize()?;
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
-                    let config = mixes.automatic.take();
-                    let mut bank = Bank::open(devices, mixes, cancelled)?;
+                    let config = plan.automatic.take();
+                    let mut bank = Bank::open(devices, plan, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
@@ -258,9 +261,8 @@ impl Inputs {
     ) -> Result<Self, Error> {
         let opts = session.options;
         let devices = devices(opts, game.pid(), peers, mic)?;
-        let mixes = Mixes {
+        let plan = AudioPlan {
             playback: opts.contributors(),
-            sound: opts.sound_levels(),
             automatic: opts
                 .automatic
                 .then(|| automatic::Config::new(game, session.desktop.ok_or(Error::NoAudio)?))
@@ -270,13 +272,13 @@ impl Inputs {
             && (ui.detected || opts.system.is_some() || opts.automatic)
             && !devices.is_empty()
         {
-            return Worker::open(devices, mixes, Arc::clone(&ui.stop))
+            return Worker::open(devices, plan, Arc::clone(&ui.stop))
                 .map(Owner::Background)
                 .map(Self);
         }
         Ok(Self(Owner::Local(Box::new(Bank::open(
             devices,
-            mixes,
+            plan,
             || session.controls.stopped(),
         )?))))
     }
@@ -411,7 +413,7 @@ mod tests {
     #[test]
     fn shutdown_before_start_joins_without_cancelling_the_next_generation() -> Result<(), Error> {
         let session = Arc::new(AtomicBool::new(false));
-        let worker = Worker::open(vec![], Mixes::default(), Arc::clone(&session))?;
+        let worker = Worker::open(vec![], AudioPlan::default(), Arc::clone(&session))?;
         let retired = Arc::clone(&worker.retired);
         drop(worker);
         assert!(retired.load(Ordering::Acquire));
@@ -419,7 +421,7 @@ mod tests {
         assert!(matches!(
             Worker::open(
                 vec![Device::Process(Source::Game, 0)],
-                Mixes::default(),
+                AudioPlan::default(),
                 session
             ),
             Err(Error::Input(_))

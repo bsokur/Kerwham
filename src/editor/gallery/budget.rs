@@ -1,4 +1,4 @@
-//! Read just the directory and quota from the recorder's bounded v1 file.
+//! Read just the directory and quota from the recorder's bounded settings file.
 //! Never create settings or copy consent or device choices into the editor.
 use super::{output, storage};
 use crate::{Error, Result};
@@ -51,22 +51,36 @@ fn read_limit(folder: &Path, input: impl Read) -> Result<Option<u64>> {
     if text.len() as u64 > MAX || !text.ends_with('\n') {
         return Err(SETTINGS);
     }
-    let mut lines = text.lines();
-    if lines.next() != Some("Kerwham/1") {
-        return Err(SETTINGS);
-    }
-    for key in ["history=", "grace=", "video=", "audio=", "game=", "choice="] {
+    let (header, body) = text.split_once('\n').ok_or(SETTINGS)?;
+    let body = match header {
+        "Kerwham/1" => body,
+        "Kerwham/2" | "Kerwham/3" | "Kerwham/4" | "Kerwham/5" => {
+            body.strip_suffix("end\n").ok_or(SETTINGS)?
+        }
+        _ => return Err(SETTINGS),
+    };
+    let mut lines = body.strip_suffix('\n').ok_or(SETTINGS)?.split('\n');
+    for key in ["history=", "grace=", "video=", "audio=", "game="] {
         if !lines.next().is_some_and(|line| line.starts_with(key)) {
             return Err(SETTINGS);
         }
     }
+    // Shared playback removed the old F9 field immediately before folder.
+    if header != "Kerwham/5" && !lines.next().is_some_and(|s| s.starts_with("choice=")) {
+        return Err(SETTINGS);
+    }
     let path = lines
         .next()
         .and_then(|s| s.strip_prefix("folder="))
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .ok_or(SETTINGS)?;
     let Some(value) = lines.next() else {
         // The earliest v1 format had no storage limit.
-        return Ok(None);
+        return if header == "Kerwham/1" {
+            Ok(None)
+        } else {
+            Err(SETTINGS)
+        };
     };
     let gib = value
         .strip_prefix("limit=")
@@ -74,7 +88,8 @@ fn read_limit(folder: &Path, input: impl Read) -> Result<Option<u64>> {
         .filter(|&n| n <= 999)
         .ok_or(SETTINGS)?;
     if !matches!(lines.next(), Some("chime=true" | "chime=false"))
-        || lines.any(|line| line.starts_with("folder=") || line.starts_with("limit="))
+        || lines
+            .any(|line| line == "end" || line.starts_with("folder=") || line.starts_with("limit="))
     {
         return Err(SETTINGS);
     }
@@ -105,6 +120,57 @@ pub(crate) fn limit(folder: &Path) -> Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_survives_upgrade_to_shared_audio() -> Result<()> {
+        let folder = std::env::temp_dir();
+        for version in 1..=5 {
+            let mut profile =
+                format!("Kerwham/{version}\nhistory=120\ngrace=30\nvideo=8\naudio=9\ngame=true\n");
+            if version < 5 {
+                profile.push_str("choice=mix(game,mic)\n");
+            }
+            profile.push_str(&format!(
+                "folder={}\nlimit=17\nchime=false\nquality=standard\nadaptive=false\n",
+                folder.display()
+            ));
+            if version >= 3 {
+                profile.push_str("system=off\n");
+                if version < 5 {
+                    profile.push_str("system_choice=system\n");
+                }
+                profile.push_str("system_mix=true|100\n");
+            }
+            if version >= 4 {
+                profile.push_str("automatic_tracks=true\n");
+                if version == 4 {
+                    profile.push_str("automatic_choice=mix(game,apps)\n");
+                }
+            }
+            if version >= 2 {
+                profile.push_str("mode=detected\nexclusions=0\ngames=0\nmix_discord=false\nend\n");
+                for broken in [
+                    profile.replace("\nend\n", "\n"),
+                    profile.replace("limit=17\n", ""),
+                    profile.replace("\nend\n", "\nlimit=0\nend\n"),
+                    profile.replace("\nend\n", "\nfolder=other\nend\n"),
+                ] {
+                    assert!(read_limit(&folder, broken.as_bytes()).is_err());
+                }
+            }
+            assert_eq!(
+                read_limit(&folder, profile.as_bytes())?,
+                Some(17 * storage::GIB)
+            );
+            let mismatched = if version < 5 {
+                profile.replace("choice=mix(game,mic)\n", "")
+            } else {
+                profile.replace("folder=", "choice=game\nfolder=")
+            };
+            assert!(read_limit(&folder, mismatched.as_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn quota_is_in_gib_and_applies_by_directory_identity() -> Result<()> {

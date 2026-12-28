@@ -367,6 +367,16 @@ mod tests {
         ));
         let mix = audio(PLAYBACK_MIX, "Playback Mix")?;
         let sound = audio(SOUND_MIX, "Sound Mix")?;
+        // 300 seconds at 48 kHz holds 14,062 complete 1,024-sample packets.
+        // Audio-only files never get the video keyframe allowance.
+        let excessive = Audio {
+            units: 14_063,
+            ..sound
+        };
+        assert!(matches!(
+            Mux::replay(create()?, &[], &[excessive], [1920, 1080]),
+            Err(Error::Native("container header", _))
+        ));
         let game = audio(0, "Game")?;
         let mic = audio(1, "Microphone")?;
         let app = audio(4, "App 2 - Talks.exe")?;

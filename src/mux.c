@@ -121,8 +121,8 @@ enum { PLAYBACK_MIX = 5, SOUND_MIX = 6, AUDIO_LIMIT = PLAYBACK_MIX + 1 };
 
 static int valid_audio(const Audio *a, uint32_t n, int video) {
     if (n > AUDIO_LIMIT || (!video && n != 1)) return 0;
-    // Only MP4 may precede originals with a playback mix. The dedicated
-    // sound mix is legal only as the sole stream of an M4A.
+    // The shared mix precedes MP4 originals or stands alone in M4A.
+    // M4A has no IDR lead-in and holds up to 300 s of whole AAC units.
     const uint32_t mix = video ? PLAYBACK_MIX : SOUND_MIX;
     const uint32_t first_source = (n && a[0].source == mix) ? 1 : 0;
     if (first_source && video && n < 2) return 0;
@@ -132,7 +132,7 @@ static int valid_audio(const Audio *a, uint32_t n, int video) {
             || !a[i].label[0] || !memchr(a[i].label, 0, sizeof a[i].label)
             || a[i].asc[0] != 0x11 || a[i].asc[1] != 0x90 || !a[i].units
             || a[i].units > 302*48000/1024 || a[i].start_sample > 302*48000 - 1024*a[i].units
-            || (!video && (a[i].start_sample || a[i].units > 703))) return 0;
+            || (!video && (a[i].start_sample || a[i].units > 300*48000/1024))) return 0;
     }
     return 1;
 }

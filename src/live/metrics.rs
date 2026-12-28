@@ -25,7 +25,7 @@ impl Counters {
                 self.bytes = self.bytes.saturating_add(bytes as u64);
             }
             Track::Audio(source) => self.audio[source as usize] = end,
-            Track::Mix | Track::SoundMix => {} // Diagnostics report input clocks only.
+            Track::Mix => {} // Diagnostics report input clocks only.
         }
     }
     pub(super) fn restart(&mut self) {

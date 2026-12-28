@@ -54,11 +54,11 @@ fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
         (o.video_key, o.audio_key(), o.sound_save()),
         (8, Some(9), Some(Save::Audio(Source::Game)))
     );
-    assert_eq!(options("--no-game --discord")?.audio_key(), None);
+    assert_eq!(options("--no-game --discord")?.audio_key(), Some(9));
     assert!(options("--no-game --discord")?.contributors().is_none());
-    assert_eq!(options("--mic --audio discord")?.audio_key(), None);
-    let chosen =
-        options("--no-game --audio mic --mic --audio-key F6 --discord --grace 0 --history 300")?;
+    assert!(options("--mic --audio discord").is_err());
+    assert_eq!(options("--no-game")?.audio_key(), None);
+    let chosen = options("--no-game --mic --audio-key F6 --discord --grace 0 --history 300")?;
     assert_eq!(chosen.enabled, [false, true, true]);
     assert_eq!(chosen.audio_key(), Some(6));
     assert_eq!(chosen.policy.grace_seconds(), 0);

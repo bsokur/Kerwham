@@ -20,7 +20,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arg, int) {
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd);
     const auto start = GetTickCount64();
-    while (GetTickCount64() - start < 20'000 && IsWindow(hwnd)) {
+    // The shared replay test fills an 18-second history, then saves both
+    // containers before releasing the pipe. Keep a bounded orphan timeout.
+    while (GetTickCount64() - start < 35'000 && IsWindow(hwnd)) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         DWORD bytes = 0;

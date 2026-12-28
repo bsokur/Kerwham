@@ -73,8 +73,10 @@ fn live_history_under_byte_pressure() -> Result<(), Error> {
     assert_eq!(video.shortage(), Some(Shortage::Capacity));
     assert!(video.end().0 - first.end().0 >= 300 * SECOND);
     assert!(video.start() > first.start() && video.ticks() < 300 * SECOND);
-    // F9 keeps whole AAC packets, losing less than one 1024-sample block.
-    assert!((0..213_334).contains(&(15 * SECOND - audio.ticks())));
+    // Both requests are now bounded by the same retained groups. The first
+    // whole AAC packet can lag the group's IDR by less than one audio block.
+    assert_eq!(audio.shortage(), Some(Shortage::Capacity));
+    assert!((0..213_334).contains(&(audio.start().0 - video.start().0)));
     assert_eq!(session.replay.last_fault(), None);
     assert_eq!(paused, State::Paused);
     assert_eq!(released, kerwham::Usage::default());

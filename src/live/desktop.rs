@@ -205,7 +205,6 @@ pub(super) fn recording_options(settings: &Settings) -> Result<Options, Error> {
         system: settings.system.clone(),
         automatic: settings.automatic,
         audio,
-        sound: settings.sound_sources(),
     })
 }
 
@@ -417,10 +416,9 @@ mod tests {
     };
 
     #[test]
-    fn mixer_affects_only_default_playback_even_if_every_source_is_muted() -> Result<(), Error> {
+    fn both_shortcuts_follow_playback_even_if_every_source_is_muted() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
         settings.enabled = [true, true, false];
-        settings.chosen = Source::ALL.map(|s| s == Source::Microphone);
         settings.audio.game.volume = 65;
         settings.audio.microphone.volume = 175;
         for (game, microphone, expected) in [
@@ -440,7 +438,7 @@ mod tests {
             assert!(format.has_mix());
             assert!(format.audio(Source::Game).is_some());
             assert!(format.audio(Source::Microphone).is_some());
-            assert_eq!(options.sound_save(), Some(Save::Audio(Source::Microphone)));
+            assert_eq!(options.sound_save(), Some(Save::SoundMix));
             assert_eq!(options.audio_key(), Some(9));
         }
         settings.audio.game.mix = true;
@@ -452,32 +450,28 @@ mod tests {
     }
 
     #[test]
-    fn f9_uses_only_selected_enabled_inputs_even_with_a_different_f8_mix() -> Result<(), Error> {
+    fn f9_reuses_the_default_stream_and_never_falls_back_to_a_muted_input() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
-        settings.chosen = [true, false, true, false, true];
         settings.enabled = [true; 3];
         settings.audio.game.volume = 0;
         settings.audio.microphone.volume = 175;
         let options = recording_options(&settings)?;
         assert_eq!(options.sound_save(), Some(Save::SoundMix));
         assert_eq!(
-            options.sound_levels(),
-            Some([Some(100), None, Some(100), None, None])
-        );
-        assert_eq!(
             options.contributors(),
             Some([None, Some(175), None, None, None])
         );
-        let format = options.format(KEY, options.quality.size())?;
-        assert!(format.has_mix() && format.has_sound_mix());
-        assert_eq!(options.audio_key(), Some(9));
-
+        assert!(options.format(KEY, options.quality.size())?.has_mix());
+        settings.audio.microphone.volume = 100;
+        assert_eq!(
+            recording_options(&settings)?.sound_save(),
+            Some(Save::SoundMix)
+        );
         settings.enabled[0] = false;
         let solo = recording_options(&settings)?;
-        assert_eq!(solo.sound_save(), Some(Save::Audio(Source::Discord)));
-        assert_eq!(solo.sound_levels(), None);
-        assert!(!solo.format(KEY, solo.quality.size())?.has_sound_mix());
-        settings.enabled[2] = false;
+        assert_eq!(solo.sound_save(), Some(Save::Audio(Source::Microphone)));
+        assert!(!solo.format(KEY, solo.quality.size())?.has_mix());
+        settings.enabled = [false; 3];
         assert_eq!(recording_options(&settings)?.audio_key(), None);
         // The already armed session remains immutable.
         assert_eq!(options.sound_save(), Some(Save::SoundMix));
@@ -487,7 +481,7 @@ mod tests {
     #[test]
     fn application_choice_follows_the_slot_without_enabling_it() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
-        settings.chosen = Source::ALL.map(|s| s == Source::App2);
+        settings.enabled = [false; 3];
         let mut second = AppTrack::selected(Application::fixture("Two.exe")?);
         second.volume = 40;
         second.mix = true;
@@ -547,7 +541,8 @@ mod tests {
         let owner = peer.source()?.pid();
         assert_eq!(target.resolve()?.pid(), owner);
         let mut settings = Settings::defaults(folder.clone());
-        settings.chosen = [mixed, false, false, false, true];
+        settings.history = 18;
+        settings.audio.game.mix = mixed;
         let mut track = AppTrack::selected(target.clone());
         track.mix = true;
         track.volume = 50;
@@ -568,7 +563,7 @@ mod tests {
             return Err(error);
         }
         assert_eq!(target.resolve()?.pid(), owner);
-        thread::sleep(Duration::from_secs(if mixed { 16 } else { 2 }));
+        thread::sleep(Duration::from_secs(if mixed { 20 } else { 2 }));
         for (audio, ext) in [(true, ".m4a"), (false, ".mp4")] {
             wait(&recorder, |s| s.video && s.audio)?;
             assert!(recorder.save(audio, false, 60));
@@ -637,19 +632,18 @@ mod tests {
             .find_map(|s| s.strip_prefix("duration="))
             .and_then(|s| s.parse::<f64>().ok())
             .ok_or(Error::Clock)?;
-        assert!((14.95..=15.0).contains(&duration));
+        assert!((17.95..=18.0).contains(&duration));
         Ok(())
     }
 
     #[test]
     fn playback_choice_never_grants_discord_or_changes_the_sound_key() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
-        settings.chosen = Source::ALL.map(|s| s == Source::Discord);
         settings.audio.discord.mix = true;
         let game_only = recording_options(&settings)?;
         assert_eq!(game_only.enabled, [true, false, false]);
         assert_eq!(game_only.contributors(), None);
-        assert_eq!(game_only.audio_key(), None);
+        assert_eq!(game_only.sound_save(), Some(Save::Audio(Source::Game)));
 
         settings.enabled = [true; 3];
         for include in [false, true] {
@@ -661,7 +655,7 @@ mod tests {
                 Some([Some(100), Some(100), include.then_some(100), None, None])
             );
             assert_eq!(options.audio_key(), Some(9));
-            assert_eq!(options.sound_save(), Some(Save::Audio(Source::Discord)));
+            assert_eq!(options.sound_save(), Some(Save::SoundMix));
         }
         Ok(())
     }
@@ -761,7 +755,6 @@ mod tests {
         std::fs::create_dir(&folder)?;
         let mut settings = Settings::defaults(folder.clone());
         settings.enabled = [true, false, false];
-        settings.chosen = Source::ALL.map(|s| s == Source::Game);
         settings.history = 15;
         // Cancel a selection after the recorder has initialized the MTA
         // and its privacy window. No OS picker or capture item is opened.

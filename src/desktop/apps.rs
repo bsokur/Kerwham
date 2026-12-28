@@ -137,8 +137,6 @@ impl App {
         let idle = self.worker.is_none();
         let s = &self.draft;
         let system = s.system.is_some();
-        self.form
-            .enable(TRACK, idle && enabled_sources(s).next().is_some())?;
         self.record_controls(self.status.fps != 0 && !self.status.frozen)?;
         // A selected microphone is an immediate off/revoke action. Only
         // the off state opens the device menu.
@@ -165,7 +163,7 @@ impl App {
             self.form.text(APP_GAME, "Game audio   Always recorded")?;
             self.form.text(DISCORD, "Audio mixer…")?;
             self.automatic_summary(&self.status)?;
-            self.form.text(SYSTEM_MIX, "Apps join the mix at 100%. Edit each track in the clip editor.\r\n\r\nSlots stay assigned until recording stops, even after apps close.")?;
+            self.form.text(SYSTEM_MIX, "Apps join both saves at 100%. Edit each track in the clip editor.\r\n\r\nSlots stay assigned until recording stops, even after apps close.")?;
         } else if system {
             let output = format!(
                 "Output   {}",
@@ -177,7 +175,7 @@ impl App {
                 .text(212, "Everything playing through one output.")?;
             self.form.text(SYSTEM_SCOPE, "Games, browser tabs, calls and notifications share one track. Audio sent to another device stays out.\r\n\r\nYour microphone keeps its own track.")?;
             self.form.text(SYSTEM_MIX, &format!(
-                "These levels apply to F{} playback. You can still edit the original tracks separately.\r\n\r\nChoose F{} audio sources on Recording.",
+                "F{} and F{} use these same levels.\r\n\r\nVideo clips keep the original tracks for editing.",
                 s.video_key, s.audio_key
             ))?;
             self.form.text(GAME, "System audio")?;
@@ -198,7 +196,7 @@ impl App {
             self.form.text(
                 MIX_DISCORD,
                 &format!(
-                    "Include Discord in default mix   {}",
+                    "Include Discord in shared mix   {}",
                     on(s.audio.discord.mix)
                 ),
             )?;

@@ -72,7 +72,7 @@ fn tiny_quota_evicts_only_whole_groups_and_never_keeps_an_orphan() -> Result<(),
 }
 
 #[test]
-fn audio_only_works_without_video_and_survives_video_eviction() -> Result<(), Error> {
+fn audio_before_video_yields_only_leading_packets_under_record_pressure() -> Result<(), Error> {
     let mut r = Replay::new(Limits::new(20_000, 705)?);
     r.start(format(1, 4)?, Policy::default())?;
     let discord = Save::Audio(Source::Discord);
@@ -88,14 +88,17 @@ fn audio_only_works_without_video_and_survives_video_eviction() -> Result<(), Er
         Err(Error::Disabled)
     );
     assert_eq!(
-        r.coverage(discord)?.ticks(),
-        16 * SECOND - 47 * 1024 * SECOND / 48_000
+        r.coverage(discord)?.start(),
+        audio(Source::Discord, 45, 0).pts
     );
     for i in 12..16 {
         r.push(video(1, i, true))?;
     }
-    assert_eq!(r.coverage(Save::Video)?.start(), at(14));
-    assert!(r.coverage(discord)?.start() < at(2));
+    assert_eq!(r.coverage(Save::Video)?.start(), at(12));
+    assert_eq!(
+        r.coverage(discord)?.start(),
+        audio(Source::Discord, 49, 0).pts
+    );
     Ok(())
 }
 
@@ -198,26 +201,20 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
 }
 
 #[test]
-fn sound_mix_estimate_charges_only_the_first_fifteen_seconds() -> Result<(), Error> {
+fn shared_mix_estimate_counts_one_stream_for_the_full_history() -> Result<(), Error> {
     let p = Policy::default();
     let limits = Limits::default();
-    assert_eq!(
-        p.estimate_with_sound_mix(1, 1, true, 30, limits),
-        Err(Error::Settings)
-    );
-    // Video at 1 Mb/s plus two 128 kb/s sources uses 157,000 bytes/s.
-    // The extra 160 kb/s stream costs at most 300,000 bytes.
-    for (seconds, bytes) in [(5, 885_000), (20, 3_440_000)] {
+    // 1 Mb/s video, two originals at 128 kb/s and one shared 160 kb/s mix.
+    for (seconds, bytes) in [(5, 885_000), (20, 3_540_000)] {
         assert_eq!(
-            p.estimate_with_sound_mix(1, 2, false, 30, Limits::new(bytes, limits.records())?)?,
+            p.estimate_replay(1, 2, true, 30, Limits::new(bytes, limits.records())?)?,
             seconds * SECOND
         );
     }
-    // 30 video packets/s and 46.875 packets/s for each of two originals,
-    // one playback mix and a separate F9 mix.
-    for (seconds, records) in [(8, 1740), (19, 3945)] {
+    // 30 video packets/s and 46.875 packets/s per AAC track.
+    for (seconds, records) in [(8, 1365), (32, 5460)] {
         assert_eq!(
-            p.estimate_with_sound_mix(1, 2, true, 30, Limits::new(limits.bytes(), records)?)?,
+            p.estimate_replay(1, 2, true, 30, Limits::new(limits.bytes(), records)?)?,
             seconds * SECOND
         );
     }

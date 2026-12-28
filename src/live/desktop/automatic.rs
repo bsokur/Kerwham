@@ -31,26 +31,17 @@ fn automatic_options_keep_the_microphone_independent_and_ignore_individual_grant
         options.contributors(),
         Some([Some(75), Some(125), Some(100), Some(100), Some(100)])
     );
-    assert_eq!(
-        options.sound_levels(),
-        Some([Some(100), None, Some(100), Some(100), Some(100)])
-    );
+    assert_eq!(options.sound_save(), Some(Save::SoundMix));
     let format = options.format(KEY, options.quality.size())?;
-    assert!(format.has_mix() && format.has_sound_mix());
+    assert!(format.has_mix());
     assert_eq!(format.label(Source::Game), "Game");
     for slot in Source::AUTOMATIC {
         assert!(format.audio(slot).is_none());
     }
-    s.automatic_chosen = [false, true, false];
-    assert_eq!(
-        recording_options(&s)?.sound_save(),
-        Some(Save::Audio(Source::Microphone))
-    );
     s.enabled[1] = false;
-    assert_eq!(recording_options(&s)?.sound_save(), None);
-    s.automatic_chosen = [false, false, true];
+    s.audio.game.mix = false;
     assert_eq!(
-        recording_options(&s)?.sound_levels(),
+        recording_options(&s)?.contributors(),
         Some([None, None, Some(100), Some(100), Some(100)])
     );
     let mut bad = recording_options(&s)?;
@@ -64,7 +55,7 @@ fn automatic_options_keep_the_microphone_independent_and_ignore_individual_grant
 fn automatic_apps_only_waits_for_a_real_track() -> Result<(), Error> {
     let mut s = Settings::defaults(std::env::temp_dir());
     s.automatic = true;
-    s.automatic_chosen = [false, false, true];
+    s.audio.game.mix = false;
     let opts = recording_options(&s)?;
     let mut session =
         Session::with_controls(&opts, std::env::temp_dir(), Controls::notifications_only()?)?;

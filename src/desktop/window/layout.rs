@@ -54,11 +54,11 @@ impl Form {
         button(GAME, "Game audio", right, 310, 201, 38)?;
         button(DISCORD, "Discord", 701, 310, 173, 38)?;
         row(MIC, "Microphone", right, 356)?;
-        row(MIX_DISCORD, "Include Discord in default mix", right, 402)?;
-        row(TRACK, "F9 audio sources", right, 448)?;
+        row(MIX_DISCORD, "Include Discord in shared mix", right, 402)?;
+        hint(SHARED_MIX, "", right, 457)?;
 
         button(AUDIO_MODE, "Audio mode", left, 219, width, 36)?;
-        heading(211, "Default playback mix", right)?;
+        heading(211, "Shared playback mix", right)?;
         hint(212, "", left, 258)?;
         hint(213, "Volume 0–200%   ·   Peak protection on", right, 254)?;
         label(SYSTEM_SCOPE, "", left, 378, width, 110, 0)?;
