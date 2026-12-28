@@ -2,6 +2,15 @@
 //! gallery. This test only sends messages to windows owned by its own child.
 use super::*;
 use std::{path::Path, process::Child};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+
+// Gallery exposes native controls. The editor canvas receives its own
+// keyboard messages, with no child windows for the timeline or Export.
+const CAPTION: i32 = 0;
+const EDITOR_NOTICE: i32 = 4;
+const REFRESH: i32 = 10;
+const EMPTY: i32 = 19;
+const FIRST_ROW: i32 = 50;
 
 struct Gallery(Child);
 impl Gallery {
@@ -32,14 +41,18 @@ impl Gallery {
         }
     }
     fn read(&self, id: i32) -> Option<String> {
-        let child = self.child(id)?;
+        let target = if id == CAPTION {
+            self.form()?
+        } else {
+            self.child(id)?
+        };
         let mut text = [0u16; 256];
         let mut count = 0;
         // SAFETY: WM_GETTEXT is marshalled by User32. Both out buffers
         // remain on this thread through the bounded synchronous request.
         unsafe {
             if SendMessageTimeoutW(
-                child,
+                target,
                 WM_GETTEXT,
                 WPARAM(text.len()),
                 LPARAM(text.as_mut_ptr() as isize),
@@ -53,6 +66,30 @@ impl Gallery {
             }
         }
         Some(String::from_utf16_lossy(text.get(..count)?))
+    }
+    fn export_copy(&self, app: &mut App, dir: &Path) -> Result<(), Error> {
+        self.wait(app, CAPTION, "Kerwham · Editor")?;
+        let hwnd = self.form().ok_or(Error::Device)?;
+        // With a new clip, Undo and Redo are unavailable. Tab through
+        // Gallery to Export, open the panel and accept the Precise MP4.
+        for key in [VK_TAB, VK_TAB, VK_RETURN, VK_RETURN] {
+            // SAFETY: send scalar events only to the verified child PID's
+            // editor. Never inject global keyboard input or change focus.
+            unsafe {
+                PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(0))?;
+            }
+        }
+        // Check publication in the disposable directory. The canvas paints
+        // progress and success text itself, so WM_GETTEXT cannot read it.
+        pump_until(app, |_| {
+            fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let file = entry.file_name();
+                    let name = file.to_string_lossy();
+                    name.starts_with("Kerwham-edit-") && name.ends_with(".mp4")
+                })
+            })
+        })
     }
     fn press(&self, id: i32) -> Result<(), Error> {
         let child = self.child(id).ok_or(Error::Device)?;
@@ -69,7 +106,7 @@ impl Gallery {
         if result.is_err() {
             eprintln!(
                 "Timed out waiting for {prefix}. Editor status {:?}",
-                self.read(4)
+                self.read(EDITOR_NOTICE)
             );
         }
         result
@@ -125,6 +162,65 @@ fn profile(exe: &Path) -> Result<&Path, Error> {
         .ok_or(Error::Device)
 }
 
+fn private_working_set() -> Result<usize, Error> {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: current-process pseudo-handle is borrowed. EX2 begins with
+    // the base layout, and the exclusive output covers the entire buffer.
+    unsafe {
+        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)?;
+    }
+    if counters.PrivateWorkingSetSize == 0 {
+        return Err(Error::Device);
+    }
+    Ok(counters.PrivateWorkingSetSize)
+}
+
+fn idle_minute(app: &mut App) -> Result<(), Error> {
+    // SAFETY: this fixture owns the settings HWND. Hide it for the
+    // tray-idle measurement after the disposable Gallery has exited.
+    unsafe {
+        let _ = ShowWindow(app.form.hwnd, SW_HIDE);
+    }
+    // Retire the fixture's 150 ms poll. One timer wakes the STA solely to
+    // sample resources. A real diagnostic refresh would change the workload.
+    app.form.timer(false)?;
+    app.form.diagnostics_timer(true)?;
+    let mut samples = [0; 60];
+    let (start, _) = diagnostics::process()?;
+    let clock = Instant::now();
+    for bytes in &mut samples {
+        loop {
+            match app.form.next()? {
+                Action::Measure => break,
+                Action::Restore => app.tray.restore()?,
+                Action::Hide => continue,
+                // A previously queued poll can survive KillTimer.
+                Action::Tick if clock.elapsed() < Duration::from_secs(65) => continue,
+                _ => return Err(Error::Cancelled),
+            }
+        }
+        assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
+        assert!(!app.view.active && app.status.metrics.is_none());
+        *bytes = private_working_set()?;
+    }
+    let seconds = clock.elapsed().as_secs_f64();
+    let (end, _) = diagnostics::process()?;
+    app.form.diagnostics_timer(false)?;
+    let cores = std::thread::available_parallelism()?.get();
+    let cpu = (end - start) as f64 / 100_000.0 / seconds / cores as f64;
+    samples.sort_unstable();
+    eprintln!(
+        "Idle {seconds:.2} s, CPU {cpu:.4}%, private working set p95 {} bytes, peak {} bytes",
+        samples[56], samples[59]
+    );
+    assert!((59.0..65.0).contains(&seconds));
+    Ok(())
+}
+
 #[test]
 #[ignore = "close Kerwham first. Uses a temporary tray, an empty folder and both release binaries"]
 fn second_launch_and_gallery_close_leave_recording_idle() -> Result<(), Error> {
@@ -155,7 +251,7 @@ fn second_launch_and_gallery_close_leave_recording_idle() -> Result<(), Error> {
     }
     assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
     let mut gallery = Gallery(folders::launch_editor(bin, &root)?);
-    gallery.wait(&mut app, 4, "Suspiciously quiet")?;
+    gallery.wait(&mut app, EMPTY, "No clips yet")?;
     gallery.close(&mut app)?;
     drop(gallery);
     let (start, before) = diagnostics::process()?;
@@ -169,6 +265,9 @@ fn second_launch_and_gallery_close_leave_recording_idle() -> Result<(), Error> {
     );
     assert!(app.worker.is_none() && app.watch.is_none() && app.scan.is_none());
     assert!(!app.status.video && !app.status.audio && app.status.metrics.is_none());
+    if std::env::var("KERWHAM_IDLE_SECONDS").as_deref() == Ok("60") {
+        idle_minute(&mut app)?;
+    }
     assert!(fs::read_dir(&root)?.next().is_none());
     drop(app);
     fs::remove_dir(root)?;
@@ -187,18 +286,20 @@ fn replay_continues_while_editing_a_fresh_save() -> Result<(), Error> {
         profile(&std::env::current_exe()?)?,
         &root,
     )?);
-    gallery.wait(&mut app, 4, "Suspiciously quiet")?;
+    gallery.wait(&mut app, EMPTY, "No clips yet")?;
     click(&mut app, VIDEO)?;
     pump_until(&mut app, |a| a.status.published == 1 && a.status.video)?;
     let original = fs::read_dir(&root)?.next().ok_or(Error::Writer)??.path();
     assert_eq!(original.extension().and_then(|s| s.to_str()), Some("mp4"));
     let bytes = fs::read(&original)?;
-    gallery.press(10)?; // Refresh
-    gallery.wait(&mut app, 30, "Kerwham-")?;
-    gallery.press(50)?; // Edit first row
-    gallery.wait(&mut app, 105, "Keep")?;
-    gallery.press(156)?; // Export copy
-    gallery.wait(&mut app, 4, "Saved")?;
+    gallery.press(REFRESH)?;
+    let label = format!(
+        "Edit {},",
+        original.file_name().ok_or(Error::Device)?.to_string_lossy()
+    );
+    gallery.wait(&mut app, FIRST_ROW, &label)?;
+    gallery.press(FIRST_ROW)?;
+    gallery.export_copy(&mut app, &root)?;
     assert_eq!(fs::read(&original)?, bytes);
     assert!(app.status.audio && app.status.video);
     gallery.close(&mut app)?;
