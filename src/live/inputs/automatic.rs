@@ -184,6 +184,7 @@ fn scan(
         if slot.reader.as_ref().is_some_and(Reader::finished)
             && let Some(mut reader) = slot.reader.take()
         {
+            watch.invalidate();
             if reader.join().is_err() {
                 shared.unavailable.store(true, Ordering::Release);
             }
@@ -225,6 +226,9 @@ fn scan(
             }
             Choice::Open(i) => i,
         };
+        // A spawn or activation failure may leave the exact same bound
+        // roots by the next tick. Retry on that tick even in this case.
+        watch.invalidate();
         let process = Arc::new(app.process);
         let mut roots = vec![Arc::clone(&process), Arc::clone(&config.game)];
         roots.extend(

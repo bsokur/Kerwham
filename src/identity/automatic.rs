@@ -7,7 +7,11 @@ use super::{
     descends, snapshot,
 };
 use crate::{Error, approvals::unlocked, stop};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{S_FALSE, S_OK},
@@ -43,20 +47,60 @@ fn active_process(control: &IAudioSessionControl2) -> Option<u32> {
     Some(pid)
 }
 
-/// Only the endpoint enumerator lives across scans on the watcher MTA.
+type Instance = (u32, u64);
+
+fn instance(p: &Process) -> Instance {
+    (p.pid(), p.created())
+}
+
+// A browser's renderer can be a child of an already bound root. Remember
+// which sets have been examined, never candidate paths, handles or permission
+// to open clients. Reconcile even unchanged sets for non-rendering parent
+// changes and transient failures to identify an otherwise active process.
+struct Scan {
+    at: Instant,
+    game: Instance,
+    bound: [Option<Instance>; 3],
+    active: Vec<Instance>,
+}
+
+impl Scan {
+    fn unchanged(
+        &self,
+        now: Instant,
+        game: Instance,
+        bound: [Option<Instance>; 3],
+        active: impl Iterator<Item = Instance>,
+    ) -> bool {
+        now.duration_since(self.at) < Duration::from_secs(2)
+            && self.game == game
+            && self.bound == bound
+            && self.active.iter().copied().eq(active)
+    }
+}
+
+/// Keep just the endpoint enumerator and one bounded scan on this MTA.
 /// Always refresh endpoints and sessions. A dormant browser can resume
 /// audio without creating a process, window or audio session.
 #[derive(Default)]
 pub(crate) struct Watch {
     devices: Option<IMMDeviceEnumerator>,
+    recent: Option<Scan>,
 }
 
 impl Watch {
+    pub(crate) fn invalidate(&mut self) {
+        self.recent = None;
+    }
+
     pub(crate) fn discover(
         &mut self,
         game: &Process,
         bound: [Option<&Process>; 3],
     ) -> Result<Vec<Candidate>, Error> {
+        // Any error, empty set or return to directly bound roots clears
+        // this entry. A reappearing renderer must get a fresh tree check.
+        let previous = self.recent.take();
         if !unlocked() || game.exited()? {
             return Err(Error::Identity);
         }
@@ -66,7 +110,7 @@ impl Watch {
                 Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? });
         }
         let devices = self.devices.as_ref().ok_or(Error::Identity)?;
-        let active = match renderers(devices, game.pid()) {
+        let mut active = match renderers(devices, game.pid()) {
             Ok(list) => list,
             Err(e) => {
                 self.devices = None;
@@ -78,7 +122,32 @@ impl Watch {
         if already_bound(&active, bound) {
             return Ok(Vec::new());
         }
-        resolve(game, active)
+        let now = Instant::now();
+        let roots = bound.map(|p| p.map(instance));
+        active.sort_unstable_by_key(Process::pid);
+        let ids = || active.iter().map(instance);
+        if let Some(scan) = previous
+            && scan.unchanged(now, instance(game), roots, ids())
+            && bound
+                .iter()
+                .flatten()
+                .all(|p| matches!(p.exited(), Ok(false)))
+        {
+            // Keep the original timestamp. A hit cannot postpone reconciliation.
+            self.recent = Some(scan);
+            return Ok(Vec::new());
+        }
+        let scan = Scan {
+            at: now,
+            game: instance(game),
+            bound: roots,
+            active: ids().collect(),
+        };
+        let (candidates, complete) = resolve(game, active)?;
+        if complete {
+            self.recent = Some(scan);
+        }
+        Ok(candidates)
     }
 }
 
@@ -151,16 +220,18 @@ fn candidate(
     mut process: Process,
     parents: &HashMap<u32, u32>,
     local: u32,
-) -> Result<Candidate, Error> {
+) -> Result<Option<Candidate>, Error> {
     if session(process.pid())? != local {
-        return Err(Error::Identity);
+        return Ok(None);
     }
     let image = process.image()?;
-    let name = image
+    let Some(name) = image
         .file_name()
         .and_then(|part| part.to_str())
         .filter(|name| eligible_name(name))
-        .ok_or(Error::Identity)?;
+    else {
+        return Ok(None);
+    };
     for _ in 0..128 {
         let pid = *parents.get(&process.pid()).ok_or(Error::Identity)?;
         if let Ok(parent) = Process::open(pid)
@@ -175,11 +246,11 @@ fn candidate(
         if process.exited()? {
             return Err(Error::Identity);
         }
-        return Ok(Candidate {
+        return Ok(Some(Candidate {
             process,
             name: name.to_owned(),
             path: image,
-        });
+        }));
     }
     Err(Error::Identity)
 }
@@ -222,7 +293,7 @@ fn independent(
 
 /// Return pinned, disjoint process trees. Never match a new process to an
 /// old slot by basename. Recheck active roots before starting their clients.
-fn resolve(game: &Process, active: Vec<Process>) -> Result<Vec<Candidate>, Error> {
+fn resolve(game: &Process, active: Vec<Process>) -> Result<(Vec<Candidate>, bool), Error> {
     let me = std::process::id();
     let local = session(me)?;
     let (parents, _) = snapshot(None)?;
@@ -230,19 +301,30 @@ fn resolve(game: &Process, active: Vec<Process>) -> Result<Vec<Candidate>, Error
         return Err(Error::Identity);
     }
     let mut roots = HashMap::new();
+    let mut complete = true;
     for process in active {
         if stop::cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Ok(app) = candidate(process, &parents, local)
-            && eligible_tree(&parents, app.process.pid(), game.pid(), me)?
-        {
+        // A rejected host can stay rejected until reconciliation. A query
+        // failure must be retried next tick without blocking other sources.
+        let app = match candidate(process, &parents, local) {
+            Ok(Some(app)) => app,
+            Ok(None) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        if eligible_tree(&parents, app.process.pid(), game.pid(), me)? {
             roots.insert(app.process.pid(), app);
         }
     }
     let mut selected = Vec::new();
     for (&pid, app) in &roots {
-        if independent(&parents, pid, |id| roots.contains_key(&id))? && !app.process.exited()? {
+        if app.process.exited()? {
+            complete = false;
+        } else if independent(&parents, pid, |id| roots.contains_key(&id))? {
             selected.push(pid);
         }
     }
@@ -260,12 +342,41 @@ fn resolve(game: &Process, active: Vec<Process>) -> Result<Vec<Candidate>, Error
     if game.exited()? || !unlocked() {
         return Err(Error::Identity);
     }
-    Ok(result)
+    Ok((result, complete))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unchanged_rendering_set_can_skip_the_next_snapshot() {
+        let at = Instant::now();
+        let game = (1, 10);
+        let bound = [Some((2, 20)), None, None];
+        // An app's rendering child and a shared host can both be stable.
+        let active = [(3, 30), (4, 40)];
+        let scan = Scan {
+            at,
+            game,
+            bound,
+            active: active.to_vec(),
+        };
+        let tick = at + Duration::from_millis(350);
+        assert!(scan.unchanged(tick, game, bound, active.into_iter()));
+        assert!(!scan.unchanged(tick, game, bound, [].into_iter()));
+        assert!(!scan.unchanged(tick, game, bound, [(3, 30)].into_iter()));
+        assert!(!scan.unchanged(tick, game, bound, [(3, 30), (4, 41)].into_iter()));
+        assert!(!scan.unchanged(tick, game, [None; 3], active.into_iter()));
+        assert!(!scan.unchanged(tick, (1, 11), bound, active.into_iter()));
+        assert!(!scan.unchanged(at + Duration::from_secs(2), game, bound, active.into_iter()));
+        let mut watch = Watch {
+            recent: Some(scan),
+            ..Watch::default()
+        };
+        watch.invalidate();
+        assert!(watch.recent.is_none());
+    }
 
     #[test]
     fn accepts_browsers_only_as_whole_apps_and_rejects_shared_hosts() {
@@ -365,7 +476,7 @@ mod tests {
             candidate(helper, &parents, session(me)?)
         })();
         assert!(child.wait()?.success());
-        assert_eq!(resolved?.process.pid(), me);
+        assert_eq!(resolved?.ok_or(Error::Identity)?.process.pid(), me);
         Ok(())
     }
 
@@ -373,7 +484,6 @@ mod tests {
     #[ignore = "requires an unlocked desktop and active playback device. Silent generated media, metadata only"]
     fn active_renderers_appear_and_retire() -> Result<(), Error> {
         use crate::fixture_window::Window;
-        use std::time::{Duration, Instant};
         let _mta = crate::initialize()?;
         let game_window = Window::silent_motion()?;
         let game = Process::open(game_window.source()?.pid())?;
