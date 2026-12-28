@@ -61,15 +61,7 @@ impl Form {
         heading(211, "Default playback mix", right)?;
         hint(212, "", left, 258)?;
         hint(213, "Volume 0–200%   ·   Peak protection on", right, 254)?;
-        label(
-            SYSTEM_SCOPE,
-            "Games, browser tabs, calls and notifications share one track. Audio sent to another device stays out.\r\n\r\nYour microphone keeps its own track.",
-            left,
-            378,
-            width,
-            110,
-            0,
-        )?;
+        label(SYSTEM_SCOPE, "", left, 378, width, 110, 0)?;
         label(SYSTEM_MIX, "", right, 378, width, 110, 0)?;
         for source in Source::ALL {
             let i = source as u16;

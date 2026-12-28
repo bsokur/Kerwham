@@ -93,6 +93,192 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
 }
 
 #[test]
+fn automatic_slots_are_single_use_and_exclude_other_modes() -> Result<(), Error> {
+    assert!(format(1, 2)?.with_automatic().is_err());
+    assert!(format(1, 1)?.with_system_audio()?.with_automatic().is_err());
+    assert!(
+        format(1, 1)?
+            .with_application(Source::App1, "one.exe")?
+            .with_automatic()
+            .is_err()
+    );
+    let config = format(1, 1)?.with_automatic()?.with_sound_mix()?;
+    assert!(
+        config
+            .clone()
+            .with_application(Source::App1, "one.exe")
+            .is_err()
+    );
+    assert!(config.clone().with_system_audio().is_err());
+    assert!(config.clone().with_automatic().is_err());
+    let mut replay = live(7)?;
+    let slot = Source::Discord;
+    assert_eq!(
+        replay.assign_application(slot, "one.exe"),
+        Err(Error::Disabled)
+    );
+    replay.pause();
+    assert_eq!(
+        replay.assign_application(slot, "one.exe"),
+        Err(Error::Stale)
+    );
+    let mut replay = Replay::new(Limits::default());
+    replay.start(config, Policy::default())?;
+    for fixed in [Source::Game, Source::Microphone] {
+        assert_eq!(
+            replay.assign_application(fixed, "one.exe"),
+            Err(Error::Disabled)
+        );
+    }
+    for name in [
+        "",
+        ".exe",
+        " x.exe",
+        r"folder\app.exe",
+        "url:app.exe",
+        "line\n.exe",
+        "foo\u{2066}.exe",
+        "app.dll",
+        &format!("{}.exe", "é".repeat(39)),
+    ] {
+        assert_eq!(replay.assign_application(slot, name), Err(Error::Format));
+    }
+    for source in Source::AUTOMATIC {
+        assert_eq!(
+            replay.request(Save::Audio(source), at(1), ZERO),
+            Err(Error::Disabled)
+        );
+    }
+    replay.assign_application(slot, "BrÖwser.exe")?;
+    assert_eq!(
+        replay.assign_application(slot, "other.exe"),
+        Err(Error::Format)
+    );
+    assert_eq!(
+        replay.assign_application(Source::App1, "bröwser.EXE"),
+        Err(Error::Format)
+    );
+    replay.assign_application(Source::App1, "other.exe")?;
+    Ok(())
+}
+
+#[test]
+fn automatic_labels_latch_at_request_and_keep_earlier_silence() -> Result<(), Error> {
+    let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
+        .with_automatic()?
+        .with_mix()?
+        .with_sound_mix()?;
+    let mut replay = Replay::new(Limits::default());
+    replay.start(config, Policy::default())?;
+    replay.assign_application(Source::Discord, "chrome.exe")?;
+    replay.configure_video(KEY, AVC)?;
+    replay.push(video(1, 0, true))?;
+    let block = |r: &mut Replay, i| -> Result<(), Error> {
+        for source in Source::ALL {
+            r.push(audio(source, i, 0))?;
+        }
+        r.push(mix(i))?;
+        r.push(sound_mix(i))
+    };
+    for i in 0..24 {
+        block(&mut replay, i)?;
+    }
+    let id = replay.request(Save::Video, at(1), ZERO)?;
+    assert!(matches!(replay.seal(ZERO), Err(Error::Pending)));
+    replay.assign_application(Source::App1, "Chat.exe")?;
+    for i in 24..47 {
+        block(&mut replay, i)?;
+    }
+    let job = replay.seal(ZERO)?;
+    replay.assign_application(Source::App2, "Player.exe")?;
+    assert_eq!(job.format().label(Source::Discord), "Auto 1 - chrome.exe");
+    assert_eq!(job.track_info(Track::Mix), Some((at(0), 46)));
+    for source in Source::APPS {
+        assert_eq!(job.format().audio(source), None);
+        assert_eq!(job.format().label(source), "");
+        assert_eq!(job.track_info(Track::Audio(source)), None);
+    }
+    assert_eq!(job.payload_bytes(), IDR.len() + 4 * 46);
+    drain(job);
+    check(&mut replay, id, Outcome::Drained)?;
+
+    replay.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    assert_eq!(
+        replay.assign_application(Source::App1, "new.exe"),
+        Err(Error::Stale)
+    );
+    for kind in [Save::Video, Save::SoundMix] {
+        let id = replay.request(kind, at(1), ZERO)?;
+        let job = replay.seal(ZERO)?;
+        for (source, label) in Source::AUTOMATIC.into_iter().zip([
+            "Auto 1 - chrome.exe",
+            "Auto 2 - Chat.exe",
+            "Auto 3 - Player.exe",
+        ]) {
+            assert_eq!(job.format().label(source), label);
+            assert_eq!(Source::from_label(label), Some(source));
+            assert_eq!(
+                job.track_info(Track::Audio(source)),
+                (kind == Save::Video).then_some((at(0), 46))
+            );
+        }
+        assert_eq!(
+            job.track_info(Track::SoundMix).is_some(),
+            kind == Save::SoundMix
+        );
+        drain(job);
+        check(&mut replay, id, Outcome::Drained)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_f9_precedes_video_start_and_frozen_f8_omits_reserved_slots() -> Result<(), Error> {
+    let config = Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]), None, None])?
+        .with_automatic()?
+        .with_mix()?
+        .with_sound_mix()?;
+    let mut replay = Replay::new(Limits::default());
+    replay.start(config, Policy::default())?;
+    replay.push(sound_mix(0))?;
+    let id = replay.request(Save::SoundMix, at(1), ZERO)?;
+    replay.configure_video(KEY, AVC)?;
+    replay.assign_application(Source::App2, "chrome.exe")?;
+    replay.push(video(1, 0, true))?;
+    for i in 0..47 {
+        for s in [Source::Game, Source::Discord, Source::App1, Source::App2] {
+            replay.push(audio(s, i, 0))?;
+        }
+        replay.push(mix(i))?;
+        if i > 0 {
+            replay.push(sound_mix(i))?;
+        }
+    }
+    let job = replay.seal(ZERO)?;
+    assert!(job.format().avcc().is_empty());
+    assert_eq!(job.format().label(Source::App2), "");
+    assert_eq!(job.track_info(Track::SoundMix), Some((at(0), 46)));
+    assert_eq!(job.payload_bytes(), 46);
+    drain(job);
+    check(&mut replay, id, Outcome::Drained)?;
+
+    replay.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let id = replay.request(Save::Video, at(90), ZERO)?;
+    let job = replay.seal(ZERO)?;
+    assert_eq!(job.format().avcc(), AVC);
+    assert_eq!(job.format().label(Source::App2), "Auto 3 - chrome.exe");
+    assert_eq!(
+        job.track_info(Track::Audio(Source::App2)),
+        Some((at(0), 46))
+    );
+    assert_eq!(job.track_info(Track::Audio(Source::Discord)), None);
+    assert_eq!(job.track_info(Track::Audio(Source::App1)), None);
+    assert_eq!(job.payload_bytes(), IDR.len() + 3 * 46);
+    drain(job);
+    check(&mut replay, id, Outcome::Drained)
+}
+
+#[test]
 fn sound_mix_requires_two_enabled_originals_and_explicit_opt_in() -> Result<(), Error> {
     assert!(matches!(format(1, 0)?.with_sound_mix(), Err(Error::Format)));
     assert!(matches!(

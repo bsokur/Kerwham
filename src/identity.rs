@@ -1,6 +1,7 @@
 //! Pin a process object through activation and teardown. Neither a bare PID,
 //! an executable name nor an exit code alone proves a source or a crash.
 mod apps;
+pub(crate) mod automatic;
 pub(crate) use apps::Application;
 
 use crate::Error;

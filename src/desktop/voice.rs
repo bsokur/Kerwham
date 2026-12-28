@@ -84,7 +84,7 @@ fn grants(
     }
     next.discord = settings.enabled[2]
         && (settings.remembered.discord
-            || (settings.system.is_none()
+            || (settings.individual()
                 && confirm(
                     "Remember Discord recording?",
                     &disclosure(
@@ -97,6 +97,12 @@ fn grants(
 
 impl App {
     pub(super) fn voice_hint(&self) -> String {
+        if self.draft.automatic {
+            return format!(
+                "Apps on all outputs, including calls.\r\n{}",
+                self.voice_scope()
+            );
+        }
         if self.draft.system.is_some() {
             return format!(
                 "All apps, including calls and alerts.\r\n{}",
@@ -111,6 +117,14 @@ impl App {
 
     pub(super) fn voice_scope(&self) -> &'static str {
         let saved = &self.draft.remembered;
+        if self.draft.automatic {
+            return match (self.saved.automatic, saved.mic_id.is_some()) {
+                (true, true) => "Remembered · Automatic tracks and mic",
+                (true, false) => "Remembered · Automatic tracks",
+                (false, true) => "Apps this launch · Mic remembered",
+                (false, false) => "Automatic tracks for this launch only",
+            };
+        }
         if self.draft.system.is_some() {
             return match (self.saved.system.is_some(), saved.mic_id.is_some()) {
                 (true, true) => "Remembered · System audio and microphone",
@@ -161,7 +175,7 @@ impl App {
             confirm(self, title, body)
         })?;
         self.remember_apps(&mut next, &mut confirm);
-        self.remember_output(&mut next, confirm)?;
+        self.remember_audio_mode(&mut next, confirm)?;
         // Update both views only after successful atomic publication.
         next.save(&self.file)?;
         self.draft.remembered.clone_from(&next.remembered);
@@ -180,7 +194,7 @@ impl App {
         }
         self.mixer_controls()?;
         self.form.text(NOTE, &self.voice_hint())?;
-        if self.draft.system.is_some() {
+        if !self.draft.individual() {
             return self
                 .form
                 .text(NOTICE, &format!("Settings saved. {}", self.voice_scope()));

@@ -10,6 +10,9 @@ pub(super) fn name(settings: &Settings, source: Source) -> &str {
     if settings.system.is_some() && source == Source::Game {
         return Source::SYSTEM_LABEL;
     }
+    if settings.automatic && source == Source::Discord {
+        return "Apps";
+    }
     Source::APPS
         .iter()
         .position(|&s| source == s)
@@ -65,6 +68,9 @@ impl App {
             return Ok(());
         }
         audio.game.volume = level(LEVEL_GAME)?;
+        if self.draft.automatic {
+            return Ok(());
+        }
         audio.discord.volume = level(LEVEL_PRESET)?;
         for (i, slot) in audio.slots.iter_mut().enumerate() {
             if let Some(app) = slot {
@@ -76,21 +82,55 @@ impl App {
 
     pub(super) fn record_controls(&self, live: bool) -> Result<(), Error> {
         let idle = self.worker.is_none();
-        let system = self.draft.system.is_some();
+        let manual = self.draft.individual();
         self.form.enable(AUDIO_MODE, idle)?;
         self.form.enable(APP_MIC, idle || live)?;
-        self.form.enable(APP_GAME, idle || (live && !system))?;
-        self.form.enable(APP_DISCORD, !system && (idle || live))?;
-        self.form.enable(GAME, !system && (idle || live))?;
-        self.form.enable(DISCORD, system || idle || live)?;
-        self.form.enable(MIX_DISCORD, idle)?;
+        self.form.enable(
+            APP_GAME,
+            (idle && !self.draft.automatic) || (live && manual),
+        )?;
+        self.form.enable(APP_DISCORD, manual && (idle || live))?;
+        self.form.enable(GAME, manual && (idle || live))?;
+        self.form.enable(DISCORD, !manual || idle || live)?;
+        self.form
+            .enable(MIX_DISCORD, idle && !self.draft.automatic)?;
         for (i, slot) in self.draft.audio.slots.iter().enumerate() {
             self.form.enable(
                 APP_ONE + i as u16,
-                !system && (idle || (live && slot.as_ref().is_some_and(AppTrack::enabled))),
+                manual && (idle || (live && slot.as_ref().is_some_and(AppTrack::enabled))),
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn automatic_summary(&self, status: &Status) -> Result<(), Error> {
+        let count = status.automatic_apps.len();
+        let text = if status.automatic_full {
+            "3 slots full · Other apps skipped".to_owned()
+        } else if self.worker.is_none() {
+            "Up to 3 separate app tracks".to_owned()
+        } else {
+            format!("{count} of 3 app tracks assigned")
+        };
+        self.form.text(MIX_DISCORD, &text)?;
+        let mut summary = text;
+        if count == 0 {
+            summary.push_str(
+                "\r\n\r\nApps appear here during recording.\r\nBrowser tabs share one track.",
+            );
+        } else {
+            // Keep one line per app even for long executable names.
+            for name in &status.automatic_apps {
+                summary.push_str("\r\n");
+                if name.chars().count() > 20 {
+                    summary.extend(name.chars().take(19));
+                    summary.push('…');
+                } else {
+                    summary.push_str(name);
+                }
+            }
+        }
+        self.form.text(SYSTEM_SCOPE, &summary)
     }
 
     pub(super) fn mixer_controls(&self) -> Result<(), Error> {
@@ -116,7 +156,17 @@ impl App {
         } else {
             String::from("Microphone   Off")
         };
-        if system {
+        if s.automatic {
+            self.form
+                .text(AUDIO_MODE, "Audio mode   Automatic tracks")?;
+            self.form
+                .text(212, "All playback devices · Calls and alerts included")?;
+            self.form.text(GAME, "Automatic tracks")?;
+            self.form.text(APP_GAME, "Game audio   Always recorded")?;
+            self.form.text(DISCORD, "Audio mixer…")?;
+            self.automatic_summary(&self.status)?;
+            self.form.text(SYSTEM_MIX, "Apps join the mix at 100%. Edit each track in the clip editor.\r\n\r\nSlots stay assigned until recording stops, even after apps close.")?;
+        } else if system {
             let output = format!(
                 "Output   {}",
                 self.output_name.as_deref().unwrap_or("Unavailable")
@@ -125,6 +175,7 @@ impl App {
                 .text(AUDIO_MODE, "Audio mode   All system audio")?;
             self.form
                 .text(212, "Everything playing through one output.")?;
+            self.form.text(SYSTEM_SCOPE, "Games, browser tabs, calls and notifications share one track. Audio sent to another device stays out.\r\n\r\nYour microphone keeps its own track.")?;
             self.form.text(SYSTEM_MIX, &format!(
                 "These levels apply to F{} playback. You can still edit the original tracks separately.\r\n\r\nChoose F{} audio sources on Recording.",
                 s.video_key, s.audio_key
@@ -174,7 +225,7 @@ impl App {
         ] {
             self.form
                 .text(mix, &format!("In mix    {}", on(included)))?;
-            let editable = idle && (!system || mix != MIX_PRESET);
+            let editable = idle && (s.individual() || mix != MIX_PRESET);
             self.form.enable(mix, editable)?;
             self.form.enable(level, editable)?;
         }
@@ -200,7 +251,8 @@ impl App {
                 ),
             )?;
             for id in [MIX_ONE + n, LEVEL_ONE + n] {
-                self.form.enable(id, !system && idle && app.is_some())?;
+                self.form
+                    .enable(id, s.individual() && idle && app.is_some())?;
             }
         }
         Ok(())
@@ -225,8 +277,7 @@ impl App {
                     app.target.path()
                 ),
             );
-            if self.draft.system.is_none() && confirm(self, "Remember application audio?", &prompt)
-            {
+            if self.draft.individual() && confirm(self, "Remember application audio?", &prompt) {
                 app.permission = Permission::Remembered;
             } else {
                 // A declined selection stays in the draft only. Preserve any

@@ -7,7 +7,7 @@ pub(crate) use mix::{Levels, Mixer, mix_sources};
 const RATE: i64 = 48_000;
 const BLOCK: i64 = 1024;
 
-fn validate_age(time: i64, now: i64, output: bool) -> Result<(), Error> {
+pub(crate) fn validate_age(time: i64, now: i64, output: bool) -> Result<(), Error> {
     // The render engine can queue a packet ahead of its presentation time.
     // Bound that lead by the 40 ms clock tolerance without shifting its QPC
     // position. Process and microphone inputs retain the 10 ms lead limit.
@@ -20,7 +20,7 @@ fn validate_age(time: i64, now: i64, output: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn ticks(frames: i64) -> Result<i64, Error> {
+pub(crate) fn ticks(frames: i64) -> Result<i64, Error> {
     i64::try_from(i128::from(frames) * i128::from(SECOND) / i128::from(RATE))
         .map_err(|_| Error::Clock)
 }
@@ -178,7 +178,7 @@ impl Pipeline {
 }
 
 // Each encoder counts its own complete blocks from its own QPC origin.
-fn encode(
+pub(crate) fn encode(
     encoder: &mut aac::Encoder,
     track: Track,
     origin: i64,

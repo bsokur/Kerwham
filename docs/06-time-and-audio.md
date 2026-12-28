@@ -21,7 +21,9 @@ For the [F8 playback mix](26-voice-tracks.md), take complete clock-corrected PCM
 
 Apply the same alignment and block limits to a multi-source F9 mix. Give all selected enabled sources equal weight at original gain. Share the encoder when the F8 contributions and gains are identical. Index F9 separately under the same byte and packet quotas and expire its mix after 15 seconds.
 
-Calculate durations by differencing cumulative sample positions. Compare each device clock to QPC and correct gradual drift with bounded resampling. Handle valid silence as zeros without reading a silent pointer. Bound gap filling by confirmed live time. Never manufacture coverage for a missing source. Invalidate the generation on an unrecoverable discontinuity, clock jump or source loss.
+Calculate durations by differencing cumulative sample positions. Compare each device clock to QPC and correct gradual drift with bounded resampling. Handle valid silence as zeros without reading a silent pointer. Bound gap filling by confirmed live time. Never manufacture coverage for a missing source. Invalidate the generation on an unrecoverable discontinuity, clock jump or loss of a required source.
+
+In [Automatic tracks](26-voice-tracks.md#automatic-tracks), each of three optional lanes follows the live session clock. Position its process PCM by QPC in a 250 ms ring, allowing 50 ms for packet arrival. Silence outside an app's lifetime preserves offsets and allows the game to continue. Report failures on an optional app and revalidate before reopening. These clocks cannot extend game coverage or create empty originals for unassigned apps.
 
 ## Sync proof
 

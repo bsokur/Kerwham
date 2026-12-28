@@ -109,6 +109,8 @@ impl View {
             let row = if i < 3 { 9 + i } else { 11 + i };
             let label = if i == 0 && d.system_audio {
                 Source::SYSTEM_LABEL
+            } else if d.automatic_audio && i >= 2 {
+                ["Auto 1", "Auto 2", "Auto 3"][i - 2]
             } else {
                 TRACKS[i]
             };

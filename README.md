@@ -20,7 +20,7 @@
   <a href="evidence/M4.md">M4 report</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). In **Audio mixer**, choose [Individual apps or All system audio](#choose-an-audio-mode). Your microphone keeps its own track for editing. **F9** saves up to 15 seconds of [selected audio](#f9-audio-sources) in one M4A file. You choose the window and decide which inputs to record. Everything stays on your PC.
+Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). In **Audio mixer**, choose [Individual apps, Automatic tracks or All system audio](#choose-an-audio-mode). Your microphone keeps its own track for editing. **F9** saves up to 15 seconds of [selected audio](#f9-audio-sources) in one M4A file. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
@@ -172,11 +172,29 @@ While capture is off, open **Settings → Audio mixer → Audio mode**.
 | Mode | What you get |
 | --- | --- |
 | **Individual apps** (default) | Record the game, Discord and up to two [selected apps](#record-application-audio) on separate tracks. Keep other apps out. |
+| **Automatic tracks** | Keep the game and up to three other active apps on separate tracks. Each app can play through a different Windows output. All Chrome tabs in one process tree share one track. |
 | **All system audio** | Capture the combined sound on one Windows playback device, including browser tabs and apps opened after recording starts. The game and individual apps share one **System audio** track. |
 
-**To include Chrome**, choose **All system audio**, select the headphones or speakers playing Chrome and confirm the prompt. Make sure your game uses that same output. A call, alert, or save sound played through it can also end up in a clip. An app excluded from automatic game detection can still be heard. Record only with permission.
+The **microphone** is optional and stays separate in every mode. Switching modes leaves its selection unchanged.
 
-- **Microphone** stays optional in both modes. If you already enabled it, it remains enabled. Audio routed back to the speakers by microphone monitoring can also be heard in the system track.
+#### Automatic tracks
+
+1. While idle, choose **Automatic tracks** and confirm the recording scope. This covers eligible apps across all playback devices, including calls and alerts. Kerwham can hear apps excluded from automatic game detection. Record only with permission.
+2. Start recording a game. Play audio in Chrome and check **Audio mixer** for `chrome.exe`. The list shows which apps have a track. A browser track includes every tab and window in its process tree.
+3. Press **F8**. The MP4 plays a mix by default and keeps Game, the enabled Microphone and each assigned app as independent originals. To remove browser audio, open the clip in the editor, mute Chrome and export a copy.
+4. Under **Recording → F9 audio sources**, choose **Game**, **Microphone** if enabled, **Apps**, or a combination. The default is Game and Apps. Apps groups all assigned apps into the same M4A. Choose F8 to edit them separately.
+
+Kerwham checks for active playback sessions about every 350 ms. It can miss short sounds and the beginning of a new app. A silent but active session can take a slot. The first three eligible apps keep their slots for the recording. Closing one leaves silence on its track and preserves replay history. Reopening it at the same path can resume that track. Extra apps are skipped when the mixer shows that all slots are full. Stop and restart recording to clear assignments.
+
+Kerwham skips system sounds, shared Windows hosts, overlapping process trees and ambiguous sources. A process loopback includes that app's children. A second independent app with the same executable name cannot get another slot. Clips contain the executable names. Kerwham never fills missing tracks from a combined system recording.
+
+Choose **Save settings** and confirm to use Automatic tracks on future launches, including automatic game recordings. Otherwise it lasts for this launch. Returning to **Individual apps** restores your prior choices. Switching away from a remembered automatic or system mode revokes that mode immediately.
+
+#### All system audio
+
+**For one combined track**, choose **All system audio**, select the headphones or speakers playing Chrome and confirm the prompt. Make sure your game uses that same output. A call, alert, or save sound played through it can also end up in a clip. An app excluded from automatic game detection can still be heard. Record only with permission.
+
+- **Microphone monitoring** can also put your voice in the system track if it plays through those headphones or speakers.
 - **F8** saves a video with the system track and a separate microphone track when enabled. Adjust **In mix** and **Volume %** for the default playback mix. You can edit the two originals independently. You cannot separate apps from the system track later.
 - **F9** saves up to 15 seconds of system audio, microphone, or both mixed equally into one M4A. Choose under **Recording → F9 audio sources**. Each mode remembers its own selection.
 
@@ -203,7 +221,7 @@ In **Individual apps** mode, F8 clips can have **five separate audio tracks**. I
 
 Click a saved app to turn recording off and keep its mix settings or choose **Remove application** to forget it. If a settings write fails, retry **Save settings** before restarting.
 
-Choose dedicated desktop apps on a local drive. Individual app selection filters common browsers and shared hosts. Use [All system audio](#choose-an-audio-mode) to include browser audio. Kerwham cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
+Choose dedicated desktop apps on a local drive. Individual app selection filters common browsers and shared hosts. Choose [Automatic tracks](#automatic-tracks) for a separate browser track or [All system audio](#all-system-audio) for combined playback. Kerwham cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
 
 ### F9 audio sources
 
@@ -213,21 +231,21 @@ Choose dedicated desktop apps on a local drive. Individual app selection filters
 
 One checked source keeps its original audio. Two to five sources contribute equally to one **Sound Mix** track. F8 volume and **In mix** controls have no effect on F9. Use F8 if you want separate tracks for editing.
 
-Game starts selected in Individual apps. System audio starts selected in All system audio. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
+Game starts selected in Individual apps. Automatic tracks starts with Game and Apps selected. All system audio starts with System audio selected. Turning off a source removes it from the current mix. If none of your choices are enabled, sound saving pauses until you enable a chosen source or select another. An F9 preference never turns on recording. See the [F9 test results](evidence/M3.md#f9-audio-sources) for the measured levels and live save duration.
 
 ### F8 playback mix
 
-While capture is off, open **Settings → Audio mixer**. Each row controls one source.
+While capture is off, open **Settings → Audio mixer**. In Automatic tracks, the game and microphone have their own mix controls. Discovered apps join at 100% each. Adjust individual apps in the editor after saving.
 
 1. Choose the audio mode and the sources to record. Game audio starts on in Individual apps. Selecting a microphone, Discord, another app or a system output requires your permission.
-2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game or System audio and Microphone start included. Discord and the two app slots start excluded.
+2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game or System audio and Microphone start included. In Individual apps, Discord and the two app slots start excluded.
 3. Enter a whole number from **0 to 200** in each **Volume %** field, then click **Save settings**. Try **Game 70%** and **Microphone 130%** to bring your voice forward. Changes apply to new recordings.
 
 At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source. See the [measured mixer levels and clipping checks](evidence/M4.md#audio-mixer).
 
 The recording switches on **Recording** and **Audio mixer** stay in sync. Changing a mix preference never enables capture. **F9** and the editor use the original levels. If your player selects another stream, choose the first audio track, **Playback Mix**, when present.
 
-The recorder adds a 160 kb/s stereo mix when several sources contribute, when a contributor needs a gain adjustment or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. The **F9 audio sources** selection affects only sound saves.
+Automatic tracks always includes a playback mix and reserves replay space for three app tracks. In other modes, the recorder adds a 160 kb/s stereo mix when several sources contribute, when a contributor needs a gain adjustment or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. The **F9 audio sources** selection affects only sound saves.
 
 Windows selected the mix automatically in [all six generated playback tests](evidence/M4.md#f8-playback-mix). Other players can choose a different track.
 

@@ -238,6 +238,69 @@ fn system_and_microphone_remain_separate_with_independent_f8_and_f9_levels() -> 
 }
 
 #[test]
+#[ignore = "generated five-track test, hardware H.264, Media Foundation AAC and FFmpeg"]
+fn automatic_originals_and_both_mixes_decode_in_isolation() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let video = pattern()?;
+    let mut replay = Replay::new(Limits::default());
+    let format = Format::new(
+        KEY,
+        [1920, 1080],
+        &video.avcc,
+        [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
+    )?
+    .with_automatic()?
+    .with_mix()?
+    .with_sound_mix()?;
+    replay.start(format, Policy::new(15, 0)?)?;
+    let mut mixer = Mixer::for_saves(
+        Some([Some(50), Some(150), Some(100), Some(100), Some(100)]),
+        Some([None, None, Some(100), Some(100), Some(100)]),
+    )?
+    .ok_or(Error::NoAudio)?;
+    mixer.reserve_apps();
+    for (source, name) in
+        Source::AUTOMATIC
+            .into_iter()
+            .zip(["chrome.exe", "Discord.exe", "Radio.exe"])
+    {
+        replay.assign_application(source, name)?;
+        mixer.assign_app(source);
+    }
+    let origin = qpc()?;
+    push_video(&mut replay, &video, origin)?;
+    feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2], Source::ALL)?;
+    let dir = env::temp_dir().join(format!(
+        "kerwham-auto-tones-{}-{}",
+        std::process::id(),
+        origin
+    ));
+    fs::create_dir(&dir)?;
+    for (kind, count, expected) in [
+        (Save::Video, 6, [1200., 3600., 2400., 2400., 2400.]),
+        (Save::SoundMix, 1, [0., 0., 4000., 4000., 4000.]),
+    ] {
+        replay.request(kind, Time(origin + PERIOD), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
+        job.finish();
+        assert_eq!(
+            replay.take_receipt().map(|r| r.outcome()),
+            Some(Outcome::Drained)
+        );
+        let tracks = (0..count)
+            .map(|i| measure(&clip, i, false))
+            .collect::<Result<Vec<_>, _>>();
+        fs::remove_file(clip)?;
+        check(&tracks?, [12_000.; 2], [expected; 2]);
+    }
+    fs::remove_dir(dir)?;
+    replay.shutdown();
+    assert_eq!(replay.usage().records(), 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "hardware H.264, five generated PCM sources and local FFmpeg, no device inputs"]
 fn application_tracks_and_playback_levels() -> Result<(), Error> {
     let _mta = crate::initialize()?;

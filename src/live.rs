@@ -42,6 +42,7 @@ struct Options {
     // Stored only in the recorder configuration. Never include an endpoint
     // ID in replay packets, the save worker, diagnostics or a media file.
     system: Option<String>,
+    automatic: bool,
     audio: AudioSettings,
     // Frozen intersection of enabled inputs and the sound shortcut selection.
     sound: [bool; Source::ALL.len()],
@@ -101,6 +102,7 @@ impl Options {
             adaptive: false,
             enabled,
             system: None,
+            automatic: false,
             audio,
             sound: Source::ALL.map(|source| source == chosen && enabled[chosen as usize]),
             video_key,
@@ -110,6 +112,17 @@ impl Options {
     }
 
     fn contributors(&self) -> Option<Levels> {
+        if self.automatic {
+            let game = self.audio.game;
+            let mic = self.audio.microphone;
+            return Some([
+                (game.mix && game.volume != 0).then_some(game.volume),
+                (self.enabled[1] && mic.mix && mic.volume != 0).then_some(mic.volume),
+                Some(100),
+                Some(100),
+                Some(100),
+            ]);
+        }
         mix_sources(self.enabled, &self.audio)
     }
 
@@ -130,6 +143,15 @@ impl Options {
     fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
         let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
         let mut format = Format::awaiting_video(key, quality.size(), audio)?;
+        if self.automatic {
+            if self.system.is_some()
+                || !self.enabled[0]
+                || self.audio.enabled(self.enabled)[2..].contains(&true)
+            {
+                return Err(Error::NoAudio);
+            }
+            format = format.with_automatic()?;
+        }
         if self.system.is_some() {
             format = format.with_system_audio()?;
         }
@@ -156,11 +178,15 @@ impl Options {
         let estimate = estimate(
             self.policy,
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
-            self.audio
-                .enabled(self.enabled)
-                .into_iter()
-                .map(u8::from)
-                .sum(),
+            if self.automatic {
+                4 + u8::from(self.enabled[1])
+            } else {
+                self.audio
+                    .enabled(self.enabled)
+                    .into_iter()
+                    .map(u8::from)
+                    .sum()
+            },
             self.contributors().is_some(),
             self.quality.fps(),
             Limits::new(PAYLOAD, 65_536)?,
@@ -330,6 +356,7 @@ impl Video {
 
 struct Session<'a> {
     counters: metrics::Counters,
+    assigned: [bool; 3],
     key: Key,
     quality: Quality,
     stats: live_video::Stats,
@@ -358,6 +385,18 @@ struct Session<'a> {
     acknowledged: Vec<Duration>,
 }
 impl<'a> Session<'a> {
+    // A reserved track supplies silence for seeks before an app joins.
+    // It cannot by itself make the apps-only shortcut available.
+    fn sound_save(&self) -> Option<Save> {
+        if self.options.automatic
+            && !self.options.sound[..2].contains(&true)
+            && !self.assigned.contains(&true)
+        {
+            return None;
+        }
+        self.options.sound_save()
+    }
+
     fn new(options: &'a Options, dir: PathBuf) -> Result<Self, Error> {
         let controls = Controls::open(options.video_key, options.audio_key())?;
         Self::with_controls(options, dir, controls)
@@ -372,6 +411,7 @@ impl<'a> Session<'a> {
         replay.start(options.format(KEY, options.quality)?, options.policy)?;
         Ok(Self {
             counters: metrics::Counters::default(),
+            assigned: [false; 3],
             key: KEY,
             quality: options.quality,
             stats: live_video::Stats::default(),
@@ -534,7 +574,12 @@ impl<'a> Session<'a> {
                 Event::Video if still => self.replay.request_static(h, now),
                 Event::Video => self.replay.request(Save::Video, h, now),
                 Event::Audio => {
-                    let Some(kind) = self.options.sound_save() else {
+                    let Some(kind) = self.sound_save() else {
+                        if self.options.automatic
+                            && let Some(ui) = self.desktop
+                        {
+                            ui.notice("Waiting for an app to play audio.".into());
+                        }
                         return Ok(true);
                     };
                     self.replay.request(kind, h, now)
@@ -828,6 +873,7 @@ impl<'a> Session<'a> {
         }
         if let Some(ui) = self.desktop {
             ui.end_live();
+            ui.clear_apps();
             ui.notice("Encoder busy. Switched to 30 fps and cleared replay history.".into());
         }
         self.controls.discard_hotkeys();
@@ -842,6 +888,7 @@ impl<'a> Session<'a> {
         };
         self.stats = live_video::Stats::default();
         self.counters.restart();
+        self.assigned = [false; 3];
         self.next_update = Duration::ZERO;
         self.replay.start(
             self.options.format(self.key, self.quality)?,

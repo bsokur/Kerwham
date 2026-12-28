@@ -64,6 +64,7 @@ impl Counters {
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
     pub(crate) system_audio: bool,
+    pub(crate) automatic_audio: bool,
     pub(crate) stats: live_video::Stats,
     pub(crate) rates: Option<(f64, f64)>,
     pub(crate) offsets: [Option<i64>; kerwham::Source::ALL.len()],
@@ -78,11 +79,20 @@ pub(crate) struct Sample {
 impl Sample {
     pub(super) fn read(session: &Session<'_>) -> Self {
         let usage = session.replay.usage();
+        let mut offsets = session.counters.offsets();
+        if session.options.automatic {
+            for (slot, assigned) in offsets[2..].iter_mut().zip(session.assigned) {
+                if !assigned {
+                    *slot = None;
+                }
+            }
+        }
         Self {
             system_audio: session.options.system.is_some(),
+            automatic_audio: session.options.automatic,
             stats: session.stats,
             rates: session.counters.rates(),
-            offsets: session.counters.offsets(),
+            offsets,
             total: usage.bytes(),
             pinned: session.replay.pinned_bytes(),
             records: usage.records(),

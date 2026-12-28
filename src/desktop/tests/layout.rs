@@ -243,6 +243,179 @@ fn audio_source_follows_the_key_and_never_switches_inputs_implicitly() -> Result
 }
 
 #[test]
+fn automatic_sound_menu_groups_apps_without_granting_a_microphone() -> Result<(), Error> {
+    let mut draft = Settings::defaults(std::env::temp_dir());
+    draft.automatic = true;
+    draft.enabled = [false; 3];
+    assert_eq!(sound_label(&draft), "Game + Apps");
+    let mut edits = [0, 2].into_iter();
+    let result = choose_sound(&draft, |labels, checks| {
+        assert_eq!(labels, ["Game", "Apps"]);
+        assert!(checks[1]);
+        Ok(edits.next())
+    })?
+    .ok_or(Error::NoAudio)?;
+    apply_sound(&mut draft, result);
+    assert_eq!(draft.sound_sources(), [false, false, true, true, true]);
+    assert_eq!(sound_label(&draft), "Apps");
+    draft.enabled[1] = true;
+    let mut edits = [1, 0, 3].into_iter();
+    let result = choose_sound(&draft, |labels, _| {
+        assert_eq!(labels, ["Game", "Microphone", "Apps"]);
+        Ok(edits.next())
+    })?
+    .ok_or(Error::NoAudio)?;
+    apply_sound(&mut draft, result);
+    assert_eq!(sound_label(&draft), "All sources");
+    assert_eq!(draft.automatic_chosen, [true; 3]);
+    assert_eq!(draft.chosen, [true, false, false, false, false]);
+    assert_eq!(draft.system_chosen, [true, false]);
+    assert_eq!(draft.enabled, [false, true, false]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native profile with scripted prompts and simulated app names, no audio"]
+fn automatic_tracks_are_scoped_and_disclose_reserved_app_slots() -> Result<(), Error> {
+    use crate::{identity::Application, settings::AppTrack};
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    app.command(MIXER)?;
+    app.draft.enabled = [false, true, true];
+    app.mic = Some(("test-mic".into(), "Fixture mic".into()));
+    app.draft.audio.slots[0] = Some(AppTrack::selected(Application::fixture("Other.exe")?));
+    app.form.text(LEVEL_ONE, "87")?;
+    app.form.text(LEVEL_GAME, "60")?;
+    app.set_automatic(|_, title, body| {
+        assert_eq!(title, "Record apps automatically?");
+        for warning in [
+            "browser tabs",
+            "calls",
+            "three",
+            "automatic game",
+            "all playback devices",
+            "executable names",
+        ] {
+            assert!(body.contains(warning));
+        }
+        false
+    })?;
+    assert!(app.draft.individual() && !path.exists());
+    app.set_automatic(|_, _, _| true)?;
+    check_page(&app.form, MIXER, true)?;
+    for id in [
+        APP_GAME,
+        GAME,
+        MIX_DISCORD,
+        APP_DISCORD,
+        MIX_PRESET,
+        LEVEL_PRESET,
+        APP_ONE,
+        MIX_ONE,
+        LEVEL_ONE,
+    ] {
+        assert!(!enabled(&app.form, id)?);
+        app.command(id)?;
+    }
+    assert_eq!(app.draft.enabled, [false, true, true]);
+    assert_eq!(app.form.number(LEVEL_GAME)?, 60);
+    assert_eq!(
+        caption(&app.form, AUDIO_MODE)?,
+        "Audio mode   Automatic tracks"
+    );
+    assert_eq!(caption(&app.form, TRACK)?, "F9 audio sources   Game + Apps");
+    assert!(caption(&app.form, SYSTEM_SCOPE)?.contains("3 separate"));
+    assert!(caption(&app.form, SYSTEM_MIX)?.contains("until recording stops"));
+    let status = Status {
+        automatic_apps: vec!["Chrome.exe".into(), "Chat.exe".into(), "Audio.exe".into()],
+        automatic_full: true,
+        ..Status::default()
+    };
+    app.automatic_summary(&status)?;
+    let names = live_names(&app.draft, &status);
+    assert!(names.contains("3/3") && names.contains("skipped") && !names.contains(".exe"));
+    let summary = caption(&app.form, SYSTEM_SCOPE)?;
+    assert!(
+        summary.contains("skipped")
+            && summary.contains("Chrome.exe")
+            && summary.contains("Audio.exe")
+    );
+    app.command(RECORDING)?;
+    check_page(&app.form, RECORDING, true)?;
+    app.command(DISCORD)?;
+    assert_eq!(app.page, MIXER);
+    app.permissions(CaptureMode::Manual, vec![])?;
+    assert!(Settings::load(&path, root.clone())?.individual());
+    let mut prompts = Vec::new();
+    app.save_preferences(|_, title, _| {
+        prompts.push(title.to_owned());
+        false
+    })?;
+    assert_eq!(
+        prompts,
+        ["Remember this microphone?", "Remember automatic tracks?"]
+    );
+    assert!(app.draft.automatic && Settings::load(&path, root.clone())?.individual());
+    app.save_preferences(|_, title, body| {
+        assert!(body.contains("Windows sign-in"));
+        title == "Remember automatic tracks?"
+    })?;
+    let saved = Settings::load(&path, root.clone())?;
+    assert!(saved.automatic && !saved.enabled[1] && !saved.enabled[2]);
+    assert!(saved.audio.slots[0].is_none() && saved.system.is_none());
+    let text = fs::read_to_string(&path)?;
+    assert!(!text.contains(".exe") && !text.contains("test-mic"));
+    app.set_output(Some(("id".into(), "Headset".into())), |_, _, _| false)?;
+    assert!(app.draft.automatic && app.saved.automatic);
+    app.set_output(Some(("id".into(), "Headset".into())), |_, _, _| true)?;
+    assert!(Settings::load(&path, root.clone())?.individual());
+    assert!(caption(&app.form, SYSTEM_SCOPE)?.contains("share one track"));
+    app.save_preferences(|_, title, _| title == "Remember all system audio?")?;
+    assert!(Settings::load(&path, root.clone())?.system.is_some());
+    app.set_automatic(|_, _, _| true)?;
+    assert!(app.draft.automatic && app.draft.system.is_none());
+    assert!(Settings::load(&path, root.clone())?.individual());
+    app.set_output(None, |_, _, _| unreachable!())?;
+    check_page(&app.form, MIXER, false)?;
+    assert!(app.draft.individual());
+    assert_eq!(app.draft.enabled, [false, true, true]);
+    assert_eq!(app.form.number(LEVEL_ONE)?, 87);
+    drop(app);
+    fs::remove_file(path)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "disposable Settings window and blocked profile write, no user devices"]
+fn automatic_track_revocation_disarms_even_when_disk_is_blocked() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    app.set_automatic(|_, _, _| true)?;
+    app.save_preferences(|_, _, _| true)?;
+    drop(app);
+    let mut app = App::open_with_outputs(
+        path.clone(),
+        root.clone(),
+        || unreachable!(),
+        || unreachable!(),
+    )?;
+    assert!(app.draft.automatic && app.saved.automatic);
+    let alias = root.join("blocked-write");
+    fs::hard_link(&path, &alias)?;
+    app.form.text(LEVEL_GAME, "")?;
+    assert!(app.set_output(None, |_, _, _| unreachable!()).is_err());
+    assert!(app.draft.individual() && app.saved.individual() && app.watch.is_none());
+    fs::remove_file(alias)?;
+    app.command(APPLY)?;
+    assert!(Settings::load(&path, root.clone())?.individual());
+    drop(app);
+    fs::remove_file(path)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native mixer, scripted confirmations and fixture audio endpoints only"]
 fn system_mode_switching_preserves_app_scopes_and_independent_sound_choices() -> Result<(), Error> {
     use crate::{identity::Application, settings::AppTrack};

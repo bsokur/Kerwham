@@ -333,8 +333,28 @@ fn playback_mix_is_excluded_from_edits_and_packet_copies() -> Result<()> {
 #[test]
 #[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
 fn five_originals_mix_and_copy_the_selected_application() -> Result<()> {
+    check_app_tracks(
+        "five sources",
+        ["Discord", "App 1 - Talk & 音.exe", "App 2 - Call$.exe"],
+    )
+}
+
+#[test]
+#[ignore = "requires the pinned local FFmpeg SDK, synthetic inputs only"]
+fn automatic_tracks_can_mute_chat_mix_and_copy_chrome_alone() -> Result<()> {
+    check_app_tracks(
+        "automatic",
+        [
+            "Auto 1 - Discord.exe",
+            "Auto 2 - Music.exe",
+            "Auto 3 - chrome.exe",
+        ],
+    )
+}
+
+fn check_app_tracks(name: &str, apps: [&str; 3]) -> Result<()> {
     let job = Job::default();
-    let dir = std::env::temp_dir().join(format!("Kerwham five sources {}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("Kerwham {name} {}", std::process::id()));
     fs::create_dir(&dir)?;
     let fixture = Fixture(dir);
     let source = fixture.input();
@@ -371,9 +391,9 @@ fn five_originals_mix_and_copy_the_selected_application() -> Result<()> {
         "Playback Mix",
         "Game",
         "Microphone",
-        "Discord",
-        "App 1 - Talk & 音.exe",
-        "App 2 - Call$.exe",
+        apps[0],
+        apps[1],
+        apps[2],
     ];
     for (i, label) in labels.iter().enumerate() {
         command.push(format!("-metadata:s:a:{i}").into());

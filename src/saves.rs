@@ -154,6 +154,7 @@ impl Replay {
             .ok_or(Error::Clock)?;
         let mut pending = Pending {
             kind,
+            format: std::sync::Arc::clone(format),
             cutoff,
             start,
             deadline,
@@ -184,7 +185,7 @@ impl Replay {
         }
         // A fully received interval with zero eligible packets cannot become
         // usable by waiting longer. Frozen requests never wait for fresh input.
-        match pending.end(format) {
+        match pending.end() {
             Ok(_) => {}
             Err(Error::Pending) if self.accepting() => {}
             Err(e) => return Err(e),
@@ -210,10 +211,12 @@ impl Replay {
     /// A completed interval missing a required track fails without a job.
     pub fn seal(&mut self, now: Duration) -> Result<Job, Error> {
         self.tick(now)?;
-        let format = self.format.as_ref().ok_or(Error::Waiting)?;
+        if self.format.is_none() {
+            return Err(Error::Waiting);
+        }
         let f = self.flight.as_mut().ok_or(Error::Waiting)?;
         let p = f.pending().ok_or(Error::Busy)?;
-        let end = match p.end(format) {
+        let end = match p.end() {
             Ok(end) => end,
             Err(Error::Pending) => return Err(Error::Pending),
             Err(e) => {
@@ -226,7 +229,7 @@ impl Replay {
             end,
             shortage: p.shortage,
         };
-        f.seal(format, range)
+        f.seal(range)
     }
 
     pub(crate) fn cancel_pending(&mut self) {

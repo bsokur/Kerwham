@@ -1,6 +1,6 @@
 //! One coordinator serializes admission, loss recovery and session changes.
 use crate::{
-    Error, Format, Limits, Policy, Pool, Range, Sample, Save, Time, Track, Usage,
+    Error, Format, Limits, Policy, Pool, Range, Sample, Save, Source, Time, Track, Usage,
     index::{Index, Packets},
 };
 use std::sync::Arc;
@@ -116,6 +116,21 @@ impl Replay {
         let format = current.configured(avcc).map_err(|e| self.invalidate(e))?;
         self.format = Some(Arc::new(format));
         Ok(())
+    }
+
+    /// Name one automatic track before admitting its first application samples.
+    /// A slot stays assigned to one application after process exit. Pending
+    /// and sealed snapshots keep their own labels and share encoded bytes.
+    ///
+    /// # Errors
+    /// Rejects inactive sessions, fixed slots, invalid or duplicate executable
+    /// basenames and any attempt to replace an assigned track.
+    pub fn assign_application(&mut self, source: Source, name: &str) -> Result<(), Error> {
+        if !self.accepting() {
+            return Err(Error::Stale);
+        }
+        let current = self.format.as_mut().ok_or(Error::Stale)?;
+        Arc::make_mut(current).assign_application(source, name)
     }
 
     /// Immediately clear unsealed history and close intake, even with a full queue.

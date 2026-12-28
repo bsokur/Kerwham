@@ -273,6 +273,52 @@ mod tests {
     }
 
     #[test]
+    fn automatic_headers_omit_unassigned_streams_and_preserve_slot_ids() -> Test {
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::new(KEY, [1920, 1080], CONFIG, [Some(ASC), None, Some(ASC)])?
+                .with_automatic()?
+                .with_mix()?,
+            Policy::default(),
+        )?;
+        replay.push(Sample::new(
+            KEY,
+            Track::Video,
+            Time(0),
+            Time(0),
+            SECOND,
+            &[0, 0, 0, 2, 0x65, 0xb8],
+        ))?;
+        for source in [Source::Game, Source::Discord, Source::App1, Source::App2] {
+            two_seconds_of_silence(&mut replay, Track::Audio(source))?;
+        }
+        two_seconds_of_silence(&mut replay, Track::Mix)?;
+        for expected in [&[PLAYBACK_MIX, 0][..], &[PLAYBACK_MIX, 0, 4]] {
+            replay.request(Save::Video, Time(SECOND), Duration::ZERO)?;
+            let mut job = replay.seal(Duration::ZERO)?;
+            if expected.len() == 2 {
+                replay.assign_application(Source::App2, "chrome.exe")?;
+            }
+            let (video, tracks) = headers(&job)?;
+            assert_eq!(video, 1);
+            assert_eq!(
+                tracks.iter().map(|t| t.source).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(tracks.iter().all(|t| t.units == 46));
+            while job.front().is_some() {
+                job.advance();
+            }
+            job.finish();
+            assert_eq!(
+                replay.take_receipt().map(|r| r.outcome()),
+                Some(Outcome::Drained)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mixed_f9_publishes_one_verified_sound_mix_without_video_or_originals() -> Test {
         let dir = std::env::temp_dir().join(format!("kerwham-f9-mix-{}", std::process::id()));
         fs::create_dir(&dir)?;

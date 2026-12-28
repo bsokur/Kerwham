@@ -550,7 +550,15 @@ streams.stream.0.extradata="\n00000000: 0164 002a ffe1 0005 6764 002a 8001 0002\
         let tracks = metadata(&apps)?.media.audio;
         assert_eq!(tracks[0].label, "App 1 - Notes & Calls.exe");
         assert_eq!(tracks[1].label, "App 2 - 音$.exe");
+        let sparse = flat.replace("Microphone", "Auto 3 - chrome.exe");
+        let tracks = metadata(&sparse)?.media.audio;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].label, "Auto 3 - chrome.exe");
+        assert_eq!(tracks[1].audio_index, 2);
         for changed in [
+            sparse.replace("Auto 3", "Auto 4"),
+            sparse.replace("Game", "Auto 3 - Player.exe"),
+            sparse.replace("chrome.exe", r"profile\chrome.exe"),
             flat.replace("default=0", "default=1"),
             flat.replace("default=1", "default=0"),
             flat.replace("Game", "Microphone"),

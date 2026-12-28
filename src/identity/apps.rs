@@ -136,6 +136,7 @@ fn dedicated(name: &str) -> bool {
     name.len() > 4
         && name.len() <= 80
         && name.trim() == name
+        && !shared_host(name)
         && !matches!(
             name.to_ascii_lowercase().as_str(),
             "discord.exe"
@@ -145,7 +146,6 @@ fn dedicated(name: &str) -> bool {
                 | "chrome.exe"
                 | "chromium.exe"
                 | "msedge.exe"
-                | "msedgewebview2.exe"
                 | "firefox.exe"
                 | "brave.exe"
                 | "opera.exe"
@@ -156,28 +156,35 @@ fn dedicated(name: &str) -> bool {
                 | "waterfox.exe"
                 | "librewolf.exe"
                 | "zen.exe"
-                | "applicationframehost.exe"
-                | "explorer.exe"
-                | "runtimebroker.exe"
-                | "svchost.exe"
-                | "shellexperiencehost.exe"
-                | "searchhost.exe"
-                | "startmenuexperiencehost.exe"
-                | "conhost.exe"
-                | "windowsterminal.exe"
-                | "cmd.exe"
-                | "powershell.exe"
-                | "pwsh.exe"
-                | "rundll32.exe"
-                | "dllhost.exe"
-                | "steam.exe"
-                | "steamwebhelper.exe"
-                | "kerwham.exe"
-                | "kerwham-editor.exe"
         )
 }
 
-fn session(pid: u32) -> Result<u32, Error> {
+pub(super) fn shared_host(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "applicationframehost.exe"
+            | "explorer.exe"
+            | "runtimebroker.exe"
+            | "svchost.exe"
+            | "shellexperiencehost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "conhost.exe"
+            | "windowsterminal.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "rundll32.exe"
+            | "dllhost.exe"
+            | "msedgewebview2.exe"
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "kerwham.exe"
+            | "kerwham-editor.exe"
+    )
+}
+
+pub(super) fn session(pid: u32) -> Result<u32, Error> {
     let mut value = 0;
     // SAFETY: this synchronous metadata query writes one local u32. The PID
     // is only a hint until the owning process handle passes its final check.

@@ -1,6 +1,6 @@
 # Keep each sound source separate
 
-Game audio starts enabled. Microphone and Discord each require a separate opt-in. Show the selected sources and explain their scope before starting. F8 saves one H.264 MP4 with one independently labeled AAC track per enabled source.
+Game audio starts enabled. Microphone and the dedicated Discord preset each require a separate opt-in. Automatic tracks uses a separate, broader grant for app audio. Show the selected sources and explain their scope before starting. F8 saves one H.264 MP4 with one independently labeled AAC track per enabled source.
 
 ## Remembering a voice input
 
@@ -17,6 +17,14 @@ Accumulate in 32 bits. A mix with a boost above 100% uses a stereo-linked peak l
 Keep originals in Game, Microphone, Discord, App 1, App 2 order, skipping disabled sources. If only the first original contributes at 100%, use it as the default. Otherwise write **Playback Mix** first as the sole default. When all recorded sources are excluded, the desktop uses the first recorded clock for silent playback. Video-only clips have no audio. The console diagnostics retain their original source choices.
 
 The editor ignores the derived stream and enables every original source initially. To share only selected sources, mute the others and export a new file. Sharing an original gives access to every recorded source.
+
+## Automatic tracks
+
+Confirm discovery across all playback devices for this launch and again before saving it. This grant includes calls, alerts, excluded games and all tabs of a browser. It never enables the microphone. Suspend individual app and Discord presets while this mode is active. Show assigned app names and warn when additional apps are skipped.
+
+Reserve three app slots after Game and the optional Microphone. Inspect active sessions on a separate worker. Pin and verify disjoint trees before and after process loopback activation. Keep labels stable through app exit and freeze the track list at each save request. Store only executable basenames in clips. A returning app can use its own slot at the same path. Never use an endpoint mix as fallback.
+
+Keep the three app clocks running through silence. Exclude unassigned slots from saved files and mix weights. Include assigned apps at 100% each in Playback Mix and preserve their originals for editing. F9 defaults to Game and Apps with a separate Microphone choice. Require at least one assigned app before an Apps-only save.
 
 ## All system audio
 
@@ -36,7 +44,7 @@ The System audio original uses the first audio slot in place of Game. Its volume
 
 Turning off a saved app revokes permission and keeps the disabled preset. Removal also forgets its identity and mix settings. Saving the game list, F9 source or volume cannot authorize a new app. The Discord preset retains its publisher check.
 
-On enabled source loss, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
+On loss of a required input, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
 
 ## F9 saves one stereo track
 

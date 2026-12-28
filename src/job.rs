@@ -97,6 +97,9 @@ pub(crate) struct Selection {
 
 pub(crate) struct Pending {
     pub kind: Save,
+    // A discovery after the key press must not change the selected streams
+    // while the writer is waiting for the last few packets.
+    pub format: Arc<Format>,
     pub cutoff: Time,
     pub start: Time,
     pub deadline: Duration,
@@ -108,7 +111,9 @@ impl Pending {
     /// Observe finalized samples before time eviction can remove their index
     /// references. No packet can enter a second queue in the same snapshot.
     pub fn observe(&mut self, packet: &Arc<Packet>) {
-        if !self.kind.includes(packet.track()) {
+        if !self.kind.includes(packet.track())
+            || matches!(packet.track(), Track::Audio(source) if self.format.audio(source).is_none())
+        {
             return;
         }
         let slot = packet.track().slot();
@@ -128,7 +133,7 @@ impl Pending {
         self.kind == Save::Video && !self.selection.covered[0]
     }
 
-    pub fn end(&self, format: &Format) -> Result<Time, Error> {
+    pub fn end(&self) -> Result<Time, Error> {
         let complete = |slot: usize| {
             if !self.selection.covered[slot] {
                 return Err(Error::Pending);
@@ -142,7 +147,7 @@ impl Pending {
             Some(track) => complete(track.slot()),
             None => {
                 complete(0)?;
-                for track in format.audio_tracks(self.kind) {
+                for track in self.format.audio_tracks(self.kind) {
                     complete(track.slot())?;
                 }
                 Ok(self.cutoff)
@@ -322,7 +327,7 @@ impl Flight {
                     .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
-    pub fn seal(&mut self, format: &Arc<Format>, range: Range) -> Result<Job, Error> {
+    pub fn seal(&mut self, range: Range) -> Result<Job, Error> {
         let Phase::Pending(p) = &mut self.phase else {
             return Err(Error::Busy);
         };
@@ -335,7 +340,7 @@ impl Flight {
         let job = Job {
             id: self.id,
             kind: self.kind,
-            format: Arc::clone(format),
+            format: Arc::clone(&p.format),
             range,
             packets,
             writer: Arc::clone(&writer),

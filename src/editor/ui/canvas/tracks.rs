@@ -12,16 +12,41 @@ pub(super) fn audible(v: &View, i: usize) -> bool {
 }
 
 fn source(v: &View, i: usize) -> (&str, &'static str, COLORREF) {
-    let name = v.tracks[i].as_str();
+    source_style(&v.tracks[i])
+}
+
+fn source_style(name: &str) -> (&str, &'static str, COLORREF) {
     match name {
         "Game" => (name, "\u{e7fc}", GAME),
         "Microphone" => (name, "\u{e720}", MIC),
         "Discord" => (name, "\u{e7f6}", VOICE),
         _ => {
-            let app = name.split_once(" - ").map_or(name, |(_, s)| s);
-            let label = app.strip_suffix(".exe").unwrap_or(app);
-            (label, "\u{e8d6}", if i == 4 { MINT } else { APP })
+            // Track ordinals can shift when the microphone is disabled or
+            // application slots are empty. Color by stable slot instead.
+            let (slot, app) = name.split_once(" - ").unwrap_or(("", name));
+            let color = match slot {
+                "Auto 1" => VOICE,
+                "Auto 3" | "App 2" => MINT,
+                _ => APP,
+            };
+            let label = app
+                .rsplit_once('.')
+                .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+                .map_or(app, |(base, _)| base);
+            (label, "\u{e8d6}", color)
         }
+    }
+}
+
+#[test]
+fn automatic_tracks_show_app_names_and_distinct_colors() {
+    for (name, label, color) in [
+        ("Auto 1 - chrome.exe", "chrome", VOICE),
+        ("Auto 2 - Player.EXE", "Player", APP),
+        ("Auto 3 - Team - Chat.exe", "Team - Chat", MINT),
+    ] {
+        let (actual, _, shade) = source_style(name);
+        assert_eq!((actual, shade), (label, color));
     }
 }
 

@@ -12,11 +12,11 @@ pub enum Source {
     Game,
     /// Selected input endpoint.
     Microphone,
-    /// Authorized desktop Discord process.
+    /// Authorized desktop Discord process or the first automatic app.
     Discord,
-    /// First selected application process tree.
+    /// First selected application process tree or the second automatic app.
     App1,
-    /// Second selected application process tree.
+    /// Second selected application process tree or the third automatic app.
     App2,
 }
 
@@ -28,6 +28,8 @@ impl Source {
     pub const BASE: [Self; 3] = [Self::Game, Self::Microphone, Self::Discord];
     /// Stable slots for explicitly selected application trees.
     pub const APPS: [Self; 2] = [Self::App1, Self::App2];
+    /// Automatic capture reuses the three auxiliary encoders in file order.
+    pub const AUTOMATIC: [Self; 3] = [Self::Discord, Self::App1, Self::App2];
     /// Iterate in file order, skipping disabled sources at the call site.
     pub const ALL: [Self; 5] = [
         Self::Game,
@@ -46,19 +48,32 @@ impl Source {
             "Discord" => return Some(Self::Discord),
             _ => label.split_once(" - ")?,
         };
-        if !(5..=80).contains(&name.len())
-            || !name.to_ascii_lowercase().ends_with(".exe")
-            || name
-                .chars()
-                .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
-        {
+        if !Self::valid_app_name(name) {
             return None;
         }
         match slot {
+            "Auto 1" => Some(Self::Discord),
+            "Auto 2" => Some(Self::App1),
+            "Auto 3" => Some(Self::App2),
             "App 1" => Some(Self::App1),
             "App 2" => Some(Self::App2),
             _ => None,
         }
+    }
+
+    /// Safe UTF-8 executable basename for a handler and its editor label.
+    /// This file-format check never authorizes a process for recording.
+    pub fn valid_app_name(name: &str) -> bool {
+        (5..=80).contains(&name.len())
+            && name.trim() == name
+            && name
+                .get(name.len() - 4..)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+            && !name.chars().any(|c| {
+                c.is_control()
+                    || r#"\/:*?"<>|"#.contains(c)
+                    || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
     }
 }
 
@@ -111,15 +126,21 @@ impl Key {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Routing {
+    Individual([Option<String>; 2]),
+    System,
+    Automatic([Option<String>; 3]),
+}
+
 /// One negotiated square-pixel, limited Rec.709 session with optional AAC tracks.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Format {
     key: Key,
     size: [u16; 2],
-    avcc: Box<[u8]>,
+    avcc: Arc<[u8]>,
     audio: [Option<[u8; 2]>; 3],
-    applications: [Option<String>; 2],
-    system_audio: bool,
+    routing: Routing,
     mix: bool,
     sound_mix: bool,
 }
@@ -143,10 +164,9 @@ impl Format {
         Ok(Self {
             key,
             size,
-            avcc: Box::default(),
+            avcc: Arc::default(),
             audio,
-            applications: [None, None],
-            system_audio: false,
+            routing: Routing::Individual([None, None]),
             mix: false,
             sound_mix: false,
         })
@@ -179,12 +199,52 @@ impl Format {
     pub fn with_system_audio(mut self) -> Result<Self, Error> {
         if self.audio(Source::Game).is_none()
             || self.audio(Source::Discord).is_some()
-            || self.applications.iter().any(Option::is_some)
+            || !matches!(self.routing, Routing::Individual([None, None]))
         {
             return Err(Error::Format);
         }
-        self.system_audio = true;
+        self.routing = Routing::System;
         Ok(self)
+    }
+
+    /// Reserve three continuous AAC timelines for automatic application capture.
+    /// The producer must supply silence until [crate::Replay::assign_application].
+    /// Unassigned tracks stay out of saved files.
+    ///
+    /// # Errors
+    /// Requires game sound and no previously selected application or system
+    /// routing. The Discord slot is reserved even if its base ASC was absent.
+    pub fn with_automatic(mut self) -> Result<Self, Error> {
+        if self.audio(Source::Game).is_none()
+            || !matches!(self.routing, Routing::Individual([None, None]))
+        {
+            return Err(Error::Format);
+        }
+        self.routing = Routing::Automatic([None, None, None]);
+        Ok(self)
+    }
+
+    pub(crate) fn assign_application(&mut self, source: Source, name: &str) -> Result<(), Error> {
+        let Routing::Automatic(slots) = &mut self.routing else {
+            return Err(Error::Disabled);
+        };
+        let slot = Source::AUTOMATIC
+            .iter()
+            .position(|&s| s == source)
+            .ok_or(Error::Disabled)?;
+        if slots[slot].is_some() || !Source::valid_app_name(name) {
+            return Err(Error::Format);
+        }
+        let normalized = name.to_lowercase();
+        if slots.iter().flatten().any(|label| {
+            label
+                .split_once(" - ")
+                .is_some_and(|(_, app)| app.to_lowercase() == normalized)
+        }) {
+            return Err(Error::Format);
+        }
+        slots[slot] = Some(format!("Auto {} - {name}", slot + 1));
+        Ok(())
     }
 
     /// Enable a separate 48 kHz stereo AAC-LC stream in a stable app slot.
@@ -193,30 +253,33 @@ impl Format {
     /// # Errors
     /// Rejects fixed sources, duplicate slots and invalid executable names.
     pub fn with_application(mut self, source: Source, name: &str) -> Result<Self, Error> {
+        let Routing::Individual(slots) = &mut self.routing else {
+            return Err(Error::Format);
+        };
         let slot = Source::APPS
             .iter()
             .position(|&s| s == source)
             .ok_or(Error::Format)?;
-        let label = format!("App {} - {name}", slot + 1);
-        if self.system_audio
-            || self.applications[slot].is_some()
-            || Source::from_label(&label) != Some(source)
-        {
+        if slots[slot].is_some() || !Source::valid_app_name(name) {
             return Err(Error::Format);
         }
-        self.applications[slot] = Some(label);
+        slots[slot] = Some(format!("App {} - {name}", slot + 1));
         Ok(self)
     }
 
     /// MP4 handler name, or an empty string for an unassigned app slot.
     pub fn label(&self, source: Source) -> &str {
-        match source {
-            Source::Game if self.system_audio => Source::SYSTEM_LABEL,
-            Source::Game => "Game",
-            Source::Microphone => "Microphone",
-            Source::Discord => "Discord",
-            Source::App1 => self.applications[0].as_deref().unwrap_or_default(),
-            Source::App2 => self.applications[1].as_deref().unwrap_or_default(),
+        match (&self.routing, source) {
+            (Routing::System, Source::Game) => Source::SYSTEM_LABEL,
+            (_, Source::Game) => "Game",
+            (_, Source::Microphone) => "Microphone",
+            (Routing::Automatic(slots), Source::Discord) => slots[0].as_deref().unwrap_or_default(),
+            (Routing::Automatic(slots), Source::App1) => slots[1].as_deref().unwrap_or_default(),
+            (Routing::Automatic(slots), Source::App2) => slots[2].as_deref().unwrap_or_default(),
+            (_, Source::Discord) => "Discord",
+            (Routing::Individual(slots), Source::App1) => slots[0].as_deref().unwrap_or_default(),
+            (Routing::Individual(slots), Source::App2) => slots[1].as_deref().unwrap_or_default(),
+            (Routing::System, _) => "",
         }
     }
 
@@ -244,12 +307,7 @@ impl Format {
     /// # Errors
     /// Returns [Error::Format] if fewer than two original sources are enabled.
     pub fn with_sound_mix(mut self) -> Result<Self, Error> {
-        if Source::ALL
-            .into_iter()
-            .filter(|&s| self.audio(s).is_some())
-            .count()
-            < 2
-        {
+        if Source::ALL.into_iter().filter(|&s| self.accepts(s)).count() < 2 {
             return Err(Error::Format);
         }
         self.sound_mix = true;
@@ -263,8 +321,7 @@ impl Format {
 
     pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
         let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
-        format.applications.clone_from(&self.applications);
-        format.system_audio = self.system_audio;
+        format.routing.clone_from(&self.routing);
         format.mix = self.mix;
         format.sound_mix = self.sound_mix;
         Ok(format)
@@ -300,12 +357,21 @@ impl Format {
     pub fn avcc(&self) -> &[u8] {
         &self.avcc
     }
-    /// Return the named track's AudioSpecificConfig, or absence if disabled.
+    /// Return the named track's AudioSpecificConfig, or absence if disabled
+    /// or still reserved for a future automatic assignment.
     pub fn audio(&self, source: Source) -> Option<[u8; 2]> {
-        match source {
-            Source::App1 | Source::App2 => (!self.label(source).is_empty()).then_some([0x11, 0x90]),
-            _ => self.audio[source as usize],
+        if self.automatic(source) || Source::APPS.contains(&source) {
+            return (!self.label(source).is_empty()).then_some([0x11, 0x90]);
         }
+        self.audio[source as usize]
+    }
+
+    fn automatic(&self, source: Source) -> bool {
+        matches!(self.routing, Routing::Automatic(_)) && Source::AUTOMATIC.contains(&source)
+    }
+
+    fn accepts(&self, source: Source) -> bool {
+        self.automatic(source) || self.audio(source).is_some()
     }
 
     pub(crate) fn check(&self, sample: Sample<'_>) -> Result<bool, Error> {
@@ -334,7 +400,7 @@ impl Format {
                 }
                 avc_sample::inspect(&self.avcc, sample.bytes).ok_or(Error::Packet)
             }
-            Track::Audio(source) if self.audio(source).is_none() => Err(Error::Disabled),
+            Track::Audio(source) if !self.accepts(source) => Err(Error::Disabled),
             Track::Mix if !self.mix => Err(Error::Disabled),
             Track::SoundMix if !self.sound_mix => Err(Error::Disabled),
             Track::Audio(_) | Track::Mix | Track::SoundMix => {

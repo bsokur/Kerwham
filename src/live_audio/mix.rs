@@ -85,6 +85,8 @@ struct Input {
 
 struct Alignment {
     inputs: Vec<Input>,
+    // Reserved app lanes have a clock but no signal before discovery.
+    reserved: [bool; Source::ALL.len()],
     origin: Option<i64>,
     limiter: Option<Limiter>,
 }
@@ -110,6 +112,7 @@ impl Alignment {
         }
         Ok(Self {
             inputs,
+            reserved: [false; Source::ALL.len()],
             origin: None,
             limiter: levels
                 .iter()
@@ -178,7 +181,12 @@ impl Alignment {
         // Only one input gained one block. At most one block can be ready.
         // Five full-scale inputs at 200% sum to at most 32,768,000 in
         // magnitude. Stay wide through averaging and limiting.
-        let count = i32::try_from(self.inputs.len()).map_err(|_| Error::Size)?;
+        let count = self
+            .inputs
+            .iter()
+            .filter(|i| !self.reserved[i.source as usize])
+            .count()
+            .max(1) as i32;
         let mut frames = [[0i32; 2]; FRAMES];
         for pair in &mut frames {
             let mut sum = [0i32; 2];
@@ -215,6 +223,20 @@ pub(crate) struct Mixer {
 }
 
 impl Mixer {
+    pub(crate) fn reserve_apps(&mut self) {
+        for bus in &mut self.buses {
+            for source in Source::AUTOMATIC {
+                bus.alignment.reserved[source as usize] = true;
+            }
+        }
+    }
+
+    pub(crate) fn assign_app(&mut self, source: Source) {
+        for bus in &mut self.buses {
+            bus.alignment.reserved[source as usize] = false;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(levels: Levels) -> Result<Self, Error> {
         Self::for_saves(Some(levels), None)?.ok_or(Error::NoAudio)
@@ -246,7 +268,7 @@ impl Mixer {
         Ok(Some(Self { buses, shared }))
     }
 
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         source: Source,
         origin: i64,
@@ -278,6 +300,24 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_silent_lanes_do_not_attenuate_game_audio() -> Result<(), Error> {
+        let mut alignment = Alignment::new([Some(100), None, Some(100), Some(100), Some(100)])?;
+        alignment.reserved = [false, false, true, true, true];
+        let mut out = [0; 2048];
+        for count in 0..=3 {
+            alignment.push(Source::Game, SECOND, &[12000; 2048], &mut out)?;
+            for source in Source::AUTOMATIC {
+                alignment.push(source, SECOND, &[0; 2048], &mut out)?;
+            }
+            assert_eq!(out, [12000 / (count + 1) as i16; 2048]);
+            if count < 3 {
+                alignment.reserved[2 + count] = false;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn application_mix_uses_saved_levels_without_changing_the_originals() -> Result<(), Error> {

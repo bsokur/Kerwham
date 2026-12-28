@@ -25,7 +25,7 @@ pub(crate) struct Audio {
     pub(crate) start_sample: u32,
     pub(crate) units: u32,
     asc: [u8; 2],
-    // "App 1 - " plus up to 80 UTF-8 bytes, terminator and alignment.
+    // "Auto 1 - " plus up to 80 UTF-8 bytes and a terminator.
     label: [u8; 90],
 }
 
@@ -414,6 +414,10 @@ mod tests {
 
     #[test]
     fn application_handlers_are_bounded_and_match_the_source() -> Result<(), Error> {
+        let auto = audio(2, &format!("Auto 1 - {}.exe", "é".repeat(38)))?;
+        assert_eq!(auto.label[89], 0);
+        audio(3, "Auto 2 - chrome.exe")?;
+        audio(4, "Auto 3 - Editor.exe")?;
         let app = audio(3, &format!("App 1 - {}.exe", "é".repeat(38)))?;
         assert_eq!(app.label[88], 0);
         assert!(track_count(&[app; AUDIO_LIMIT + 1]).is_err());
@@ -424,6 +428,9 @@ mod tests {
             "App 1 - a\0b.exe",
             "App 1 - ../other.exe",
             "App 2 - other.exe",
+            "Auto 1 - other.exe",
+            "Auto 2 - other\u{202e}.exe",
+            "Auto 4 - other.exe",
             &format!("App 1 - {}.exe", "é".repeat(39)),
         ] {
             assert!(matches!(audio(3, invalid), Err(Error::InvalidLabel)));

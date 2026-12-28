@@ -14,11 +14,13 @@ const MAX_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_EXCLUSIONS: usize = 32;
 const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
 const SOUND_NAMES: [&str; Source::ALL.len()] = ["game", "mic", "discord", "app1", "app2"];
+const AUTO_NAMES: [&str; 3] = ["game", "mic", "apps"];
+const AUTO_DEFAULT: [bool; 3] = [true, false, true];
 
 // Keep the original single-source spelling. The enclosing mix(...) makes an
 // incomplete list invalid and prevents older versions from choosing one input.
-fn encode_choice(chosen: [bool; 5]) -> String {
-    let names: Vec<_> = SOUND_NAMES
+fn encode_choice<const N: usize>(keys: [&str; N], chosen: [bool; N]) -> String {
+    let names: Vec<_> = keys
         .into_iter()
         .zip(chosen)
         .filter_map(|(name, selected)| selected.then_some(name))
@@ -29,18 +31,18 @@ fn encode_choice(chosen: [bool; 5]) -> String {
     }
 }
 
-fn decode_choice(text: &str) -> Result<[bool; 5], Error> {
+fn decode_choice<const N: usize>(keys: [&str; N], text: &str) -> Result<[bool; N], Error> {
     let names = text
         .strip_prefix("mix(")
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(text);
-    let mut chosen = [false; 5];
+    let mut chosen = [false; N];
     for name in names.split(',') {
-        let slot = SOUND_NAMES.iter().position(|&n| n == name).ok_or(INVALID)?;
+        let slot = keys.iter().position(|&n| n == name).ok_or(INVALID)?;
         chosen[slot] = true;
     }
     // Require canonical order and reject duplicates or a missing wrapper.
-    if encode_choice(chosen) != text {
+    if encode_choice(keys, chosen) != text {
         return Err(INVALID);
     }
     Ok(chosen)
@@ -85,6 +87,10 @@ pub(crate) struct Settings {
     /// Individual input settings remain intact while this mode is active.
     pub(crate) system: Option<String>,
     pub(crate) system_chosen: [bool; 2],
+    /// Explicit authorization for automatic audio discovery, independent of
+    /// automatic game detection. No discovered process identity is persisted.
+    pub(crate) automatic: bool,
+    pub(crate) automatic_chosen: [bool; 3],
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
     pub(crate) chime: bool,
@@ -101,6 +107,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("mode", &self.mode)
             .field("system", &self.system.is_some())
+            .field("automatic", &self.automatic)
             .field("enabled", &self.enabled)
             .field("remembered", &self.remembered)
             .field("chosen", &self.chosen)
@@ -122,6 +129,8 @@ impl Settings {
             chosen: [true, false, false, false, false],
             system: None,
             system_chosen: [true, false],
+            automatic: false,
+            automatic_chosen: AUTO_DEFAULT,
             folder,
             limit_gib: 0,
             chime: false,
@@ -141,9 +150,19 @@ impl Settings {
         }
     }
 
+    pub(crate) fn individual(&self) -> bool {
+        self.system.is_none() && !self.automatic
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.audio.validate()?;
-        if !self.chosen.contains(&true) || !self.system_chosen.contains(&true) {
+        if self.automatic && self.system.is_some() {
+            return Err(INVALID);
+        }
+        if !self.chosen.contains(&true)
+            || !self.system_chosen.contains(&true)
+            || !self.automatic_chosen.contains(&true)
+        {
             return Err(Error::Settings(
                 "Choose at least one source for audio saves.",
             ));
@@ -214,15 +233,20 @@ impl Settings {
     }
 
     /// Resolve the session plan without modifying the independent app profile.
-    /// No process identity or app permission reaches the endpoint recorder.
+    /// Strip manual app identities and Discord grants from the other modes.
+    /// Automatic tracks are assigned separately by the live recorder.
     pub(crate) fn recording_inputs(&self) -> ([bool; 3], AudioSettings) {
-        if self.system.is_none() {
+        if self.individual() {
             return (self.enabled, self.audio.clone());
         }
         (
             [true, self.enabled[1], false],
             AudioSettings {
-                game: self.audio.system,
+                game: if self.automatic {
+                    self.audio.game
+                } else {
+                    self.audio.system
+                },
                 system: self.audio.system,
                 microphone: self.audio.microphone,
                 ..AudioSettings::default()
@@ -233,6 +257,8 @@ impl Settings {
     pub(crate) fn recording_sources(&self) -> [bool; 5] {
         if self.system.is_some() {
             [true, self.enabled[1], false, false, false]
+        } else if self.automatic {
+            [true, self.enabled[1], true, true, true]
         } else {
             self.audio.enabled(self.enabled)
         }
@@ -244,6 +270,9 @@ impl Settings {
         let chosen = if self.system.is_some() {
             let [system, mic] = self.system_chosen;
             [system, mic, false, false, false]
+        } else if self.automatic {
+            let [game, mic, apps] = self.automatic_chosen;
+            [game, mic, apps, apps, apps]
         } else {
             self.chosen
         };
@@ -256,13 +285,15 @@ impl Settings {
             .into_iter()
             .map(u8::from)
             .sum::<u8>();
-        let mixed = if self.system.is_some() {
+        // Budget all three reserved app tracks, even before discovery.
+        let mixed = if self.automatic {
+            true
+        } else if self.system.is_some() {
             let (enabled, audio) = self.recording_inputs();
-            crate::live_audio::mix_sources(enabled, &audio)
+            crate::live_audio::mix_sources(enabled, &audio).is_some()
         } else {
-            crate::live_audio::mix_sources(self.enabled, &self.audio)
-        }
-        .is_some();
+            crate::live_audio::mix_sources(self.enabled, &self.audio).is_some()
+        };
         let estimate = if self.sound_sources().into_iter().filter(|&on| on).count() >= 2 {
             Policy::estimate_with_sound_mix
         } else {
@@ -285,10 +316,12 @@ impl Settings {
 
     pub(crate) fn save(&self, path: &Path) -> Result<(), Error> {
         self.validate()?;
-        let choice = encode_choice(self.chosen);
-        // Older readers must reject a system-mode profile, even if every
+        let choice = encode_choice(SOUND_NAMES, self.chosen);
+        // Older readers must reject a newer audio mode, even if every
         // stored individual input would otherwise be valid.
-        let version = if self.system.is_some()
+        let version = if self.automatic || self.automatic_chosen != AUTO_DEFAULT {
+            4
+        } else if self.system.is_some()
             || self.system_chosen != [true, false]
             || self.audio.system != AudioSettings::default().system
         {
@@ -316,7 +349,7 @@ impl Settings {
             Quality::Custom { height, fps, mbps } => format!("{height},{fps},{mbps}"),
         };
         text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
-        if version == 3 {
+        if version >= 3 {
             match &self.system {
                 Some(id) => text.push_str(&format!("system=endpoint:{id}\n")),
                 None => text.push_str("system=off\n"),
@@ -330,6 +363,13 @@ impl Settings {
             text.push_str(&format!(
                 "system_choice={selected}\nsystem_mix={}|{}\n",
                 self.audio.system.mix, self.audio.system.volume
+            ));
+        }
+        if version == 4 {
+            let choice = encode_choice(AUTO_NAMES, self.automatic_chosen);
+            text.push_str(&format!(
+                "automatic_tracks={}\nautomatic_choice={choice}\n",
+                self.automatic
             ));
         }
         if extended {
@@ -387,12 +427,12 @@ impl Settings {
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
         // V1 allowed a file to end at several historical boundaries. A
-        // truncated v2 or v3 must never be accepted as an unrestricted policy.
+        // truncated extended file must never become an unrestricted policy.
         let (header, body) = text.split_once('\n').ok_or(INVALID)?;
         let extended = header != "Kerwham/1";
         let body = match header {
             "Kerwham/1" => body,
-            "Kerwham/2" | "Kerwham/3" => body.strip_suffix("end\n").ok_or(INVALID)?,
+            "Kerwham/2" | "Kerwham/3" | "Kerwham/4" => body.strip_suffix("end\n").ok_or(INVALID)?,
             _ => return Err(INVALID),
         };
         let mut lines = body.strip_suffix('\n').ok_or(INVALID)?.split('\n');
@@ -410,9 +450,11 @@ impl Settings {
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
             remembered: Remembered::default(),
             audio: AudioSettings::default(),
-            chosen: decode_choice(field("choice=")?)?,
+            chosen: decode_choice(SOUND_NAMES, field("choice=")?)?,
             system: None,
             system_chosen: [true, false],
+            automatic: false,
+            automatic_chosen: AUTO_DEFAULT,
             folder: field("folder=")?.into(),
             limit_gib: 0,
             chime: false,
@@ -467,7 +509,7 @@ impl Settings {
                 .parse()
                 .map_err(|_| INVALID)?;
         }
-        if header == "Kerwham/3" {
+        if matches!(header, "Kerwham/3" | "Kerwham/4") {
             settings.system = match lines
                 .next()
                 .and_then(|v| v.strip_prefix("system="))
@@ -484,6 +526,18 @@ impl Settings {
             };
             settings.audio.system =
                 apps::Playback::parse(lines.next().ok_or(INVALID)?, "system_mix=")?;
+        }
+        if header == "Kerwham/4" {
+            settings.automatic = match lines.next() {
+                Some("automatic_tracks=true") => true,
+                Some("automatic_tracks=false") => false,
+                _ => return Err(INVALID),
+            };
+            let choice = lines
+                .next()
+                .and_then(|s| s.strip_prefix("automatic_choice="))
+                .ok_or(INVALID)?;
+            settings.automatic_chosen = decode_choice(AUTO_NAMES, choice)?;
         }
         if let Some(auto) = lines.next() {
             settings.mode = match (extended, auto) {
@@ -567,6 +621,115 @@ impl Settings {
 mod tests {
     use super::*;
     use std::{env, fs};
+
+    #[test]
+    fn automatic_tracks_keep_manual_grants_separate_and_budget_all_slots() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-auto-audio-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.history = 300;
+        s.enabled = [false, true, true];
+        s.remembered.mic_id = Some("fixture-mic".into());
+        s.remembered.discord = true;
+        s.audio.game.volume = 73;
+        s.audio.microphone.volume = 144;
+        let mut app = AppTrack::selected(crate::identity::Application::fixture("Talk.exe")?);
+        app.permission = Permission::Remembered;
+        s.audio.slots[0] = Some(app);
+        s.chosen = [false, false, true, true, false];
+        s.save(&path)?;
+        let manual = Settings::load(&path, dir.clone())?;
+        assert!(manual.individual());
+        assert_eq!(manual.automatic_chosen, [true, false, true]);
+
+        s.automatic = true;
+        let (enabled, audio) = s.recording_inputs();
+        assert_eq!(enabled, [true, true, false]);
+        assert!(audio.slots.iter().all(Option::is_none));
+        assert_eq!(audio.game.volume, 73);
+        assert_eq!(audio.microphone.volume, 144);
+        assert_eq!(s.recording_sources(), [true; 5]);
+        assert_eq!(s.sound_sources(), [true, false, true, true, true]);
+        let budget = Policy::estimate_with_sound_mix(
+            Policy::new(s.history, s.grace)?,
+            10,
+            5,
+            true,
+            60,
+            Limits::new(PAYLOAD, 65_536)?,
+        )?;
+        assert_eq!(i64::from(s.estimate_seconds()?), budget / SECOND);
+        for bits in 1..8 {
+            let selected = std::array::from_fn(|i| (bits & (1 << i)) != 0);
+            s.automatic_chosen = selected;
+            s.save(&path)?;
+            let mut loaded = Settings::load(&path, dir.clone())?;
+            assert_eq!(loaded, s);
+            let [game, mic, apps] = selected;
+            assert_eq!(loaded.sound_sources(), [game, mic, apps, apps, apps]);
+            loaded.automatic = false;
+            assert_eq!(loaded.sound_sources(), manual.chosen);
+            assert_eq!(loaded.recording_inputs(), manual.recording_inputs());
+            loaded.save(&path)?;
+            assert!(Settings::load(&path, dir.clone())?.individual());
+        }
+        s.remembered.mic_id = None;
+        s.automatic_chosen = [false, true, false];
+        s.save(&path)?;
+        let loaded = Settings::load(&path, dir.clone())?;
+        assert_eq!(loaded.sound_sources(), [false; 5]);
+        assert_eq!(loaded.recording_sources(), [true, false, true, true, true]);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_tracks_require_complete_explicit_grant_and_no_endpoint() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-auto-policy-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        for (mode, output) in [
+            (CaptureMode::Approved, None),
+            (CaptureMode::Detected, None),
+            (CaptureMode::Detected, Some("device".to_owned())),
+        ] {
+            s.mode = mode;
+            s.system = output;
+            s.save(&path)?;
+            assert!(!Settings::load(&path, dir.clone())?.automatic);
+        }
+        s.automatic = true;
+        assert!(s.save(&path).is_err());
+        s.system = None;
+        s.save(&path)?;
+        let profile = fs::read_to_string(&path)?;
+        assert!(profile.starts_with("Kerwham/4\n"));
+        for (i, _) in profile.match_indices('\n') {
+            if i + 1 < profile.len() {
+                fs::write(&path, &profile[..=i])?;
+                assert!(Settings::load(&path, dir.clone()).is_err());
+            }
+        }
+        for invalid in [
+            profile.replace("Kerwham/4", "Kerwham/3"),
+            profile.replace("automatic_tracks=true\n", ""),
+            profile.replace("automatic_tracks=true", "automatic_tracks=1"),
+            profile.replace("system=off", "system=endpoint:any"),
+            profile.replace("automatic_choice=mix(game,apps)\n", ""),
+            profile.replace("mix(game,apps)", "mix(apps,game)"),
+            profile.replace("mix(game,apps)", "mix(game,discord)"),
+            profile.replace("mix(game,apps)", "mix(apps,apps)"),
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(Settings::load(&path, dir.clone()).is_err());
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn system_mode_masks_processes_and_restores_individual_preferences() -> Result<(), Error> {
@@ -1048,12 +1211,15 @@ mod tests {
             .zip(["game", "mic", "discord", "app1", "app2"])
         {
             let single = Source::ALL.map(|s| s == source);
-            assert_eq!(decode_choice(name)?, single);
-            assert_eq!(encode_choice(single), name);
+            assert_eq!(decode_choice(SOUND_NAMES, name)?, single);
+            assert_eq!(encode_choice(SOUND_NAMES, single), name);
         }
         for mask in 1..32 {
             let choice = std::array::from_fn(|i| mask & (1 << i) != 0);
-            assert_eq!(decode_choice(&encode_choice(choice))?, choice);
+            assert_eq!(
+                decode_choice(SOUND_NAMES, &encode_choice(SOUND_NAMES, choice))?,
+                choice
+            );
         }
         Ok(())
     }

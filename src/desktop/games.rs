@@ -37,6 +37,13 @@ impl App {
     }
 
     fn approval_audio(&self) -> String {
+        if self.draft.automatic {
+            return format!(
+                "This launch · {}. {}. Up to three apps on any output, including browser tabs, calls and alerts.",
+                enabled_names(&self.draft),
+                self.voice_scope()
+            );
+        }
         if self.draft.system.is_some() {
             return format!(
                 "This launch · {}. {}. All sound on the selected output includes calls and notifications.",

@@ -52,7 +52,7 @@ fn system_session_maps_both_shortcuts_and_preserves_individual_choices() -> Resu
     Ok(())
 }
 
-struct Temporary(PathBuf);
+pub(super) struct Temporary(pub(super) PathBuf);
 
 impl Drop for Temporary {
     fn drop(&mut self) {

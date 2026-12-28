@@ -9,6 +9,8 @@ use std::sync::{
 
 #[derive(Clone, Default)]
 pub(crate) struct Status {
+    pub(crate) automatic_apps: Vec<String>,
+    pub(crate) automatic_full: bool,
     pub(crate) line: String,
     pub(crate) source: String,
     pub(crate) notice: String,
@@ -25,6 +27,8 @@ pub(crate) struct Status {
 
 #[derive(Default)]
 pub(super) struct Bridge {
+    #[cfg(test)]
+    pub(super) allowed_app: Arc<Mutex<Option<Process>>>,
     pub(super) detected: bool,
     pub(super) stop: Arc<AtomicBool>,
     snapshot: Mutex<Status>,
@@ -34,6 +38,12 @@ pub(super) struct Bridge {
 }
 
 impl Bridge {
+    pub(super) fn clear_apps(&self) {
+        let mut status = self.status();
+        status.automatic_apps.clear();
+        status.automatic_full = false;
+    }
+
     pub(super) fn sample_if_requested(&self, session: &Session<'_>) {
         if self.sample.swap(false, Ordering::Acquire) {
             let metrics = metrics::Sample::read(session);
@@ -115,7 +125,6 @@ impl Bridge {
         let fresh =
             frozen || still || video.is_some_and(|v| v.end().0.saturating_add(SECOND / 4) >= clock);
         let audio = session
-            .options
             .sound_save()
             .is_some_and(|kind| session.replay.coverage(kind).is_ok());
         let line = match session.replay.state() {
@@ -164,6 +173,8 @@ impl Bridge {
         let mut status = self.status();
         status.line = "Stopped".into();
         status.source.clear();
+        status.automatic_apps.clear();
+        status.automatic_full = false;
         status.game = None;
         status.video = false;
         status.audio = false;
@@ -186,6 +197,7 @@ pub(super) fn recording_options(settings: &Settings) -> Result<Options, Error> {
         audio_key: settings.audio_key,
         enabled,
         system: settings.system.clone(),
+        automatic: settings.automatic,
         audio,
         sound: settings.sound_sources(),
     })
@@ -386,6 +398,9 @@ impl Drop for Recorder {
 
 #[cfg(test)]
 mod system;
+
+#[cfg(test)]
+mod automatic;
 
 #[cfg(test)]
 mod tests {

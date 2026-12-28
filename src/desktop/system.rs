@@ -1,11 +1,22 @@
-//! Output selection always binds one explicit render ID. The settings thread
-//! sees display names, but never a loopback client or any captured samples.
+//! The settings thread controls audio scope, never loopback clients or samples.
 use super::*;
 use voice::Endpoint;
 
 const MISSING: Error = Error::Settings(
     "Selected output unavailable. Reconnect it or choose another output in Audio mixer.",
 );
+const AUTOMATIC_SCOPE: &str = concat!(
+    "Record the game and up to three other active apps on separate tracks across all playback devices. ",
+    "This can include browser tabs, calls and alerts. Tabs in the same browser share a track. ",
+    "Clips show executable names.\n\nEach slot stays assigned until recording stops, even if an app closes. ",
+    "Additional apps are skipped. Microphone recording stays separate."
+);
+
+enum Mode {
+    Individual,
+    System(Endpoint),
+    Automatic,
+}
 
 pub(super) fn outputs() -> Result<Vec<Endpoint>, Error> {
     std::thread::Builder::new()
@@ -42,10 +53,15 @@ impl App {
     pub(super) fn choose_audio_mode(&mut self) -> Result<(), Error> {
         match self.pick(
             AUDIO_MODE,
-            &["Individual apps".into(), "All system audio…".into()],
+            &[
+                "Individual apps".into(),
+                "All system audio…".into(),
+                "Automatic tracks…".into(),
+            ],
         )? {
-            Some(0) if self.draft.system.is_some() => self.set_output(None, Self::confirm),
+            Some(0) if !self.draft.individual() => self.set_output(None, Self::confirm),
             Some(1) => self.choose_output(AUDIO_MODE),
+            Some(2) => self.set_automatic(Self::confirm),
             _ => Ok(()),
         }
     }
@@ -74,9 +90,9 @@ impl App {
         if self.worker.is_some() {
             return Ok(());
         }
-        if let Some((id, name)) = &output {
-            if Some(id) == self.draft.system.as_ref() {
-                self.output_name = Some(name.clone());
+        if let Some((id, name)) = output {
+            if Some(&id) == self.draft.system.as_ref() {
+                self.output_name = Some(name);
                 return self.preferences();
             }
             self.read_levels()?;
@@ -86,46 +102,77 @@ impl App {
             if !confirm(self, "Record all system audio?", &prompt) {
                 return Ok(());
             }
-        } else {
-            // An incomplete volume edit must never prevent revocation.
-            let _ = self.read_levels();
+            return self.replace_mode(Mode::System((id, name)));
         }
+        // An incomplete volume edit must never prevent revocation.
+        let _ = self.read_levels();
+        self.replace_mode(Mode::Individual)
+    }
 
+    pub(super) fn set_automatic(
+        &mut self,
+        confirm: impl FnOnce(&Self, &str, &str) -> bool,
+    ) -> Result<(), Error> {
+        if self.worker.is_some() || self.draft.automatic {
+            return Ok(());
+        }
+        self.read_levels()?;
+        let prompt = format!(
+            "{AUTOMATIC_SCOPE}\n\nAllow automatic tracks until Kerwham exits, including automatic game recordings? Only record with permission. Use Save settings to remember this mode."
+        );
+        if !confirm(self, "Record apps automatically?", &prompt) {
+            return Ok(());
+        }
+        self.replace_mode(Mode::Automatic)
+    }
+
+    fn replace_mode(&mut self, mode: Mode) -> Result<(), Error> {
         // Replace the previous grant immediately, even if the new selection
         // is session-only. Never promote other unsaved changes in this write.
-        let failed = self.saved.system.take().is_some() && self.saved.save(&self.file).is_err();
+        let revoke = !self.saved.individual();
+        self.saved.system = None;
+        self.saved.automatic = false;
+        let failed = revoke && self.saved.save(&self.file).is_err();
         if failed {
             self.disarm();
         }
-        (self.draft.system, self.output_name) = output.unzip();
-        let system = self.draft.system.is_some();
+        self.draft.automatic = matches!(mode, Mode::Automatic);
+        (self.draft.system, self.output_name) = match mode {
+            Mode::System((id, name)) => (Some(id), Some(name)),
+            _ => (None, None),
+        };
         self.load_primary_level()?;
         if self.page == MIXER {
-            self.form.page(MIXER, system)?;
+            self.form.page(MIXER, !self.draft.individual())?;
         }
         self.preferences()?;
         if failed {
             self.games_status()?;
             return Err(Error::Settings(
-                "Could not forget the previous output on disk. Detection paused. Retry Save settings before restarting.",
+                "Could not forget the previous audio mode on disk. Detection paused. Retry Save settings before restarting.",
             ));
         }
         self.form.text(
             NOTICE,
-            if system {
+            if self.draft.automatic {
+                "Automatic tracks are on for this launch. Save settings to remember this mode."
+            } else if self.draft.system.is_some() {
                 "All system audio is on for this launch. Save settings to remember the output."
             } else {
-                "System audio off. Your individual app choices are active again."
+                "Your individual app choices are active again."
             },
         )
     }
 
-    pub(super) fn remember_output(
+    pub(super) fn remember_audio_mode(
         &self,
         next: &mut Settings,
         confirm: impl FnOnce(&Self, &str, &str) -> bool,
     ) -> Result<(), Error> {
-        if next.system.is_some() && next.system != self.saved.system {
+        if next.automatic && !self.saved.automatic {
+            let prompt = voice::disclosure(&self.draft, AUTOMATIC_SCOPE);
+            next.automatic = confirm(self, "Remember automatic tracks?", &prompt);
+        } else if next.system.is_some() && next.system != self.saved.system {
             let name = self.output_name.as_deref().ok_or(MISSING)?;
             let prompt = voice::disclosure(
                 &self.draft,

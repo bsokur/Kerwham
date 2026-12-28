@@ -1,7 +1,9 @@
 //! A detected game may have no render stream when its window first appears.
 //! On the test GPU, polling the video transform then held the coordinator
 //! longer than Windows retained the process audio. Give these inputs a
-//! dedicated MTA. Only encoded units cross back to the replay owner.
+//! dedicated MTA. Only encoded units and bounded track metadata cross
+//! back to the replay owner, in the same FIFO.
+mod automatic;
 use super::*;
 use std::sync::{
     Arc,
@@ -13,6 +15,7 @@ use std::sync::{
 struct Mixes {
     playback: Option<Levels>,
     sound: Option<Levels>,
+    automatic: Option<automatic::Config>,
 }
 
 // Decide the route before crossing to the audio MTA. System loopback is
@@ -116,16 +119,23 @@ struct Unit {
     data: Box<[u8]>,
 }
 
+enum Message {
+    Packet(Unit),
+    Assigned(Source, String),
+    Full,
+    Unavailable,
+}
+
 struct Worker {
     retired: Arc<AtomicBool>,
     start: Option<SyncSender<()>>,
     ready: Receiver<()>,
-    packets: Receiver<Unit>,
+    packets: Receiver<Message>,
     thread: Option<JoinHandle<Result<(), Error>>>,
 }
 
 impl Worker {
-    fn open(devices: Vec<Device>, mixes: Mixes, stop: Arc<AtomicBool>) -> Result<Self, Error> {
+    fn open(devices: Vec<Device>, mut mixes: Mixes, stop: Arc<AtomicBool>) -> Result<Self, Error> {
         let retired = Arc::new(AtomicBool::new(false));
         let retired_flag = Arc::clone(&retired);
         let (start, commands) = mpsc::sync_channel(1);
@@ -137,11 +147,20 @@ impl Worker {
                 let _mta = crate::initialize()?;
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
+                    let config = mixes.automatic.take();
                     let mut bank = Bank::open(devices, mixes, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
                     commands.recv().map_err(|_| Error::Cancelled)?;
+                    let mut apps = config
+                        .map(|config| {
+                            automatic::Apps::start(
+                                config,
+                                bank.mixer.as_mut().ok_or(Error::NoAudio)?,
+                            )
+                        })
+                        .transpose()?;
                     bank.start(cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     drop(ready);
@@ -149,6 +168,9 @@ impl Worker {
                         bank.pump(cancelled, |track, pts, duration, bytes| {
                             enqueue(&send, track, pts, duration, bytes)
                         })?;
+                        if let Some(apps) = &mut apps {
+                            apps.pump(bank.mixer.as_mut().ok_or(Error::NoAudio)?, &send)?;
+                        }
                         thread::sleep(Duration::from_millis(2));
                     }
                     Ok(())
@@ -184,7 +206,7 @@ impl Worker {
 }
 
 fn enqueue(
-    send: &SyncSender<Unit>,
+    send: &SyncSender<Message>,
     track: Track,
     pts: i64,
     duration: i64,
@@ -199,7 +221,11 @@ fn enqueue(
         duration,
         data: bytes.into(),
     };
-    send.try_send(unit).map_err(|error| match error {
+    post(send, Message::Packet(unit))
+}
+
+fn post(send: &SyncSender<Message>, message: Message) -> Result<(), Error> {
+    send.try_send(message).map_err(|error| match error {
         TrySendError::Full(_) => Error::AudioBacklog,
         TrySendError::Disconnected(_) => Error::Cancelled,
     })
@@ -235,9 +261,13 @@ impl Inputs {
         let mixes = Mixes {
             playback: opts.contributors(),
             sound: opts.sound_levels(),
+            automatic: opts
+                .automatic
+                .then(|| automatic::Config::new(game, session.desktop.ok_or(Error::NoAudio)?))
+                .transpose()?,
         };
         if let Some(ui) = session.desktop
-            && (ui.detected || opts.system.is_some())
+            && (ui.detected || opts.system.is_some() || opts.automatic)
             && !devices.is_empty()
         {
             return Worker::open(devices, mixes, Arc::clone(&ui.stop))
@@ -281,8 +311,35 @@ impl Inputs {
                 }
                 for _ in 0..SLOTS {
                     match worker.packets.try_recv() {
-                        Ok(unit) => {
+                        Ok(Message::Packet(unit)) => {
                             admit(session, unit.track, unit.pts, unit.duration, &unit.data)?
+                        }
+                        Ok(Message::Assigned(source, name)) => {
+                            session.replay.assign_application(source, &name)?;
+                            let index = Source::AUTOMATIC
+                                .iter()
+                                .position(|s| *s == source)
+                                .ok_or(Error::NoAudio)?;
+                            session.assigned[index] = true;
+                            if let Some(ui) = session.desktop {
+                                let row = session.assigned[..index]
+                                    .iter()
+                                    .filter(|&&assigned| assigned)
+                                    .count();
+                                ui.status().automatic_apps.insert(row, name);
+                            }
+                        }
+                        Ok(Message::Full) => {
+                            if let Some(ui) = session.desktop {
+                                ui.status().automatic_full = true;
+                            }
+                        }
+                        Ok(Message::Unavailable) => {
+                            if let Some(ui) = session.desktop {
+                                ui.notice(
+                                    "Some app audio was unavailable. Check Audio mixer.".into(),
+                                );
+                            }
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return Err(worker.failure()),
@@ -340,7 +397,9 @@ mod tests {
         }
         assert!(matches!(send(100), Err(Error::AudioBacklog)));
         for n in 0..SLOTS as i64 {
-            let unit = rx.try_recv().map_err(|_| Error::NoAudio)?;
+            let Message::Packet(unit) = rx.try_recv().map_err(|_| Error::NoAudio)? else {
+                return Err(Error::NoAudio);
+            };
             assert_eq!(unit.pts, n);
             assert_eq!(&*unit.data, &[n as u8]);
         }

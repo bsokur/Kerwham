@@ -319,19 +319,24 @@ pub(super) fn launch(sign_in: bool) -> ExitCode {
     }
 }
 
-// Sound saves and the status strip both follow recording permissions,
-// independently of playback mix membership and volume.
+// F9 and the status strip group automatic apps in one menu row. The group
+// uses the first app slot as its ID, never a Discord capture preference.
 fn enabled_sources(settings: &Settings) -> impl Iterator<Item = Source> + Clone + use<> {
+    let rows = if settings.automatic {
+        Source::BASE.len()
+    } else {
+        Source::ALL.len()
+    };
     Source::ALL
         .into_iter()
+        .take(rows)
         .zip(settings.recording_sources())
         .filter_map(|(source, on)| on.then_some(source))
 }
 
 fn sound_label(settings: &Settings) -> String {
     let selected = settings.sound_sources();
-    let names = Source::ALL
-        .into_iter()
+    let names = enabled_sources(settings)
         .filter(|&s| selected[s as usize])
         .map(|s| apps::name(settings, s))
         .collect::<Vec<_>>();
@@ -340,6 +345,7 @@ fn sound_label(settings: &Settings) -> String {
         0 => "Choose a track".into(),
         1 => names[0].into(),
         2 if names.iter().map(|s| s.len()).sum::<usize>() <= 18 => names.join(" + "),
+        _ if settings.automatic => "All sources".into(),
         n => format!("{n} tracks"),
     }
 }
@@ -380,12 +386,21 @@ fn choose_sound(
 fn apply_sound(settings: &mut Settings, selection: [bool; 5]) {
     if settings.system.is_some() {
         settings.system_chosen = [selection[0], selection[1]];
+    } else if settings.automatic {
+        settings.automatic_chosen = [selection[0], selection[1], selection[2]];
     } else {
         settings.chosen = selection;
     }
 }
 
 fn enabled_names(settings: &Settings) -> String {
+    if settings.automatic {
+        return if settings.enabled[1] {
+            "Game  +  Microphone  +  Automatic apps".into()
+        } else {
+            "Game  +  Automatic apps".into()
+        };
+    }
     let names = enabled_sources(settings)
         .map(|source| apps::name(settings, source))
         .collect::<Vec<_>>();
@@ -395,6 +410,18 @@ fn enabled_names(settings: &Settings) -> String {
         names.join("  +  ")
     }
 }
+
+fn live_names(settings: &Settings, status: &Status) -> String {
+    let names = enabled_names(settings);
+    if !settings.automatic {
+        names
+    } else if status.automatic_full {
+        format!("{names}  ·  3/3  ·  Other apps skipped")
+    } else {
+        format!("{names}  ·  {}/3", status.automatic_apps.len())
+    }
+}
+
 fn on(value: bool) -> &'static str {
     if value { "On" } else { "Off" }
 }
@@ -514,7 +541,7 @@ impl App {
         app.form.text(GRACE, &app.draft.grace.to_string())?;
         app.form.text(LIMIT, &app.draft.limit_gib.to_string())?;
         app.load_levels()?;
-        app.form.page(RECORDING, app.draft.system.is_some())?;
+        app.form.page(RECORDING, !app.draft.individual())?;
         let restored = app
             .resolve_output(outputs)
             .and(app.resolve_microphone(devices));
@@ -607,6 +634,9 @@ impl App {
     }
     fn sync(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
+        if !active {
+            self.status = Status::default();
+        }
         for &id in EDITABLE {
             self.form.enable(id, !active)?
         }
@@ -628,7 +658,6 @@ impl App {
             },
         )?;
         if !active {
-            self.status = Status::default();
             self.form.text(STATUS, "Capture off")?;
             self.form.text(SOURCE, "")?;
             self.form.enable(VIDEO, false)?;
@@ -734,6 +763,12 @@ impl App {
                 },
             )?;
         }
+        let apps_changed = self.draft.automatic
+            && (current.automatic_apps != self.status.automatic_apps
+                || current.automatic_full != self.status.automatic_full);
+        if apps_changed {
+            self.automatic_summary(&current)?;
+        }
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
             let resume = self.automatic_session
@@ -773,19 +808,23 @@ impl App {
                 INPUTS,
                 "All inputs stopped. Only the frozen replay can be saved.",
             )?;
-        } else if current.fps != self.status.fps && current.fps > 0 && !current.frozen {
+        } else if (current.fps != self.status.fps || apps_changed)
+            && current.fps > 0
+            && !current.frozen
+        {
             self.form.text(
                 INPUTS,
                 &format!(
                     "{}\t{}p   ·   {} fps   ·   {} Mb/s",
-                    enabled_names(&self.draft),
+                    live_names(&self.draft, &current),
                     self.draft.quality.height(),
                     current.fps,
                     self.draft.quality.mbps()
                 ),
             )?;
         }
-        if current.line != self.status.line || current.source != self.status.source {
+        if current.line != self.status.line || current.source != self.status.source || apps_changed
+        {
             self.form.text(STATUS, &current.line)?;
             self.form.text(SOURCE, &current.source)?;
             if self.tray.available()
@@ -794,7 +833,7 @@ impl App {
                     .update(&format!(
                         "Kerwham · {}\n{} · {}",
                         current.line,
-                        enabled_names(&self.draft),
+                        live_names(&self.draft, &current),
                         current.source
                     ))
                     .is_err()
@@ -876,7 +915,7 @@ impl App {
             self.draft.audio_key
         );
         let inputs = if active {
-            enabled_names(&self.draft)
+            live_names(&self.draft, &self.status)
         } else {
             self.detection().to_owned()
         };
@@ -919,10 +958,12 @@ impl App {
         Ok(())
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
-        if self.draft.system.is_some() {
+        if !self.draft.individual() {
             match id {
                 DISCORD => return self.command(MIXER),
-                APP_GAME | MIX_DISCORD if self.worker.is_none() => return self.choose_output(id),
+                APP_GAME | MIX_DISCORD if self.draft.system.is_some() && self.worker.is_none() => {
+                    return self.choose_output(id);
+                }
                 APP_GAME | GAME | MIX_DISCORD | APP_DISCORD..=APP_TWO | MIX_PRESET..=MIX_TWO => {
                     return Ok(());
                 }
@@ -998,7 +1039,7 @@ impl App {
             EXPORT => self.export_diagnostics(),
             RESCAN => self.scan(),
             page if PAGES.iter().any(|&(id, _)| page == id) => {
-                self.form.page(page, self.draft.system.is_some())?;
+                self.form.page(page, !self.draft.individual())?;
                 self.page = page;
                 self.diagnostics()?;
                 if page == STORAGE {
