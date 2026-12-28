@@ -14,6 +14,7 @@ pub(crate) enum Fault {
     VideoLead(i64),
     VideoStall(i64),
     VideoSequence,
+    VideoRewind(i64),
 }
 
 impl std::fmt::Display for Fault {
@@ -34,9 +35,16 @@ impl std::fmt::Display for Fault {
                 f,
                 "Window frame progress outside the two-second limit ({delta} ticks)"
             ),
-            Self::VideoSequence => f.write_str("Invalid or non-increasing window timestamp"),
+            Self::VideoSequence => f.write_str("Invalid window timestamp"),
+            Self::VideoRewind(delta) => write!(f, "Window time moved back by {delta} ticks"),
         }
     }
+}
+
+/// High-water mark of raw WGC timestamps, independent of encoder pacing
+/// and static resubmissions. Only a newer frame may replace the GPU image.
+pub(crate) fn newer_frame(pts: i64, observed: Option<i64>) -> bool {
+    pts >= 0 && observed.is_none_or(|prior| pts > prior)
 }
 
 pub(crate) const END: i64 = 30 * SECOND;

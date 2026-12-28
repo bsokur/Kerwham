@@ -89,8 +89,8 @@ impl View {
             stats.queue_peak, stats.skips
         );
         self.rows[6] = format!(
-            "Paced drops   {}    ·    Repeats   {}",
-            stats.paced, stats.repeats
+            "Paced {}   ·   Stale {}   ·   Repeats {}",
+            stats.paced, stats.stale, stats.repeats
         );
         self.rows[7] = d
             .rates

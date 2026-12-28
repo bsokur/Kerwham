@@ -125,12 +125,14 @@ fn surface(frame: &Frame, size: SizeInt32) -> Result<ID3D11Texture2D, Error> {
 
 /// Preserve the latest valid image for live replay, even if pacing or input
 /// pressure prevents encoding this particular update. No WinRT lease escapes.
+/// Return stale timestamps to the clock too. Only an empty pool is quiet.
 pub(crate) fn remember_next(
     source: &Source,
     pool: &Direct3D11CaptureFramePool,
     gate: &Gate,
     size: SizeInt32,
     converter: &mut Converter,
+    observed: Option<i64>,
 ) -> Result<Option<i64>, Error> {
     let Some(frame) = Frame::next(pool)? else {
         return Ok(None);
@@ -138,7 +140,11 @@ pub(crate) fn remember_next(
     source.check()?;
     check(gate)?;
     let timestamp = frame.0.SystemRelativeTime()?.Duration;
-    converter.remember(&surface(&frame, size)?)?;
+    if crate::timing::newer_frame(timestamp, observed) {
+        converter.remember(&surface(&frame, size)?)?;
+    } else if frame.0.ContentSize()? != size {
+        return Err(Error::Size);
+    }
     frame.close()?;
     Ok(Some(timestamp))
 }

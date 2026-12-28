@@ -6,7 +6,7 @@ use crate::{
     encoder::Packet,
     picker::Source,
     quality::Quality,
-    timing::{Fault, SECOND, credit_backoff},
+    timing::{Fault, SECOND, credit_backoff, newer_frame},
 };
 use std::{
     cell::Cell,
@@ -68,6 +68,7 @@ struct Cadence {
     fps: u32,
     origin: Option<i64>,
     observed: Option<i64>,
+    stale_since: Option<i64>,
     arrival: Option<i64>,
     last: Option<i64>,
     due: i128,
@@ -80,6 +81,7 @@ impl Cadence {
             fps,
             origin: None,
             observed: None,
+            stale_since: None,
             arrival: None,
             last: None,
             due: 0,
@@ -97,9 +99,28 @@ impl Cadence {
     }
 
     fn update(&mut self, pts: i64, now: i64) -> Result<bool, Error> {
-        if pts < 0 || pts > now || self.observed.is_some_and(|prior| pts <= prior) {
+        if pts < 0 || pts > now || self.arrival.is_some_and(|at| now < at) {
             return Err(Error::ReplayTiming(Fault::VideoSequence));
         }
+        if !newer_frame(pts, self.observed) {
+            // Reject a clock jump. A duplicate or a short inversion within
+            // the same two-period window as early delivery can be discarded.
+            let rewind = self.observed.ok_or(Error::Clock)? - pts;
+            // Subtracting two tick-quantized timestamps can round up.
+            let fps = i64::from(self.fps);
+            if rewind > (2 * SECOND + fps - 1) / fps {
+                return Err(Error::ReplayTiming(Fault::VideoRewind(rewind)));
+            }
+            // Activity isn't progress. Don't let duplicate bursts trigger
+            // a static resubmission, or sparse ones hide a frozen clock.
+            let stalled = now - *self.stale_since.get_or_insert(now);
+            if stalled > 2 * SECOND {
+                return Err(Error::ReplayTiming(Fault::VideoStall(stalled)));
+            }
+            self.arrival = Some(now);
+            return Ok(false);
+        }
+        self.stale_since = None;
         self.arrival = Some(now);
         self.observed = Some(pts);
         // An initial WGC snapshot can predate the session. Keep the owned
@@ -148,6 +169,7 @@ pub(crate) struct Stats {
     pub(crate) inputs: u64,
     pub(crate) repeats: u64,
     pub(crate) paced: u64,
+    pub(crate) stale: u64,
     pub(crate) skips: u64,
     pub(crate) peak: u32,
     pub(crate) overloaded: bool,
@@ -232,7 +254,9 @@ pub(crate) fn run(
             }
             let update = match deferred.take() {
                 Some(pts) => Some(pts),
-                None => capture::remember_next(source, pool, gate, capture.size, &mut converter)?,
+                None => capture::remember_next(
+                    source, pool, gate, capture.size, &mut converter, clock.observed,
+                )?,
             };
             let now = crate::qpc()?;
             clock.check_progress(now)?;
@@ -243,7 +267,11 @@ pub(crate) fn run(
                     continue;
                 }
                 if !clock.update(pts, now)? {
-                    stats.paced += 1;
+                    if clock.stale_since.is_some() {
+                        stats.stale += 1;
+                    } else {
+                        stats.paced += 1;
+                    }
                     continue;
                 }
             } else if !clock.heartbeat(now, heartbeat.get()) {
@@ -290,8 +318,8 @@ pub(crate) fn run(
     // cached image after the stop decision or deliver a late transform output.
     let closed = encoder.close();
     println!(
-        "Replay video inputs={} static heartbeats={} paced={} capacity skips={} peak NV12={peak}",
-        stats.inputs, stats.repeats, stats.paced, stats.skips
+        "Replay video inputs={} static heartbeats={} paced={} capacity skips={} peak NV12={peak} stale={}",
+        stats.inputs, stats.repeats, stats.paced, stats.skips, stats.stale
     );
     capture::retired(result, closed.map_err(Error::from))
 }
@@ -326,9 +354,80 @@ mod tests {
             scheduled(i64::MAX, SECOND, clock.fps),
             Err(Error::ReplayTiming(Fault::VideoLead(_)))
         ));
+        assert!(!clock.update(pts, pts)?);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_snapshot_and_late_frames_do_not_replace_the_latest_image() -> Result<(), Error> {
+        for fps in [30, 60] {
+            let mut clock = Cadence::new(SECOND, fps);
+            let period = SECOND / i64::from(fps);
+            let snapshot = SECOND - period;
+            assert!(newer_frame(snapshot, clock.observed));
+            assert!(!clock.update(snapshot, SECOND)?);
+            assert!(!newer_frame(snapshot, clock.observed));
+            assert!(!clock.update(snapshot, SECOND + 1)?);
+            let first = SECOND + period;
+            assert!(clock.update(first, first)?);
+            assert_eq!(clock.submit(first)?, 0);
+            let due = clock.due;
+            let limit = if fps == 60 { 333_334 } else { 666_667 };
+            for pts in [first, first - 1, first - period, first - limit] {
+                assert!(!newer_frame(pts, clock.observed));
+                assert!(!clock.update(pts, first + 1)?);
+                assert_eq!(clock.observed, Some(first));
+                assert_eq!(clock.last, Some(first));
+                assert_eq!(clock.due, due);
+            }
+            assert!(matches!(
+                clock.update(first - limit - 1, first + 1),
+                Err(Error::ReplayTiming(Fault::VideoRewind(_)))
+            ));
+            let next = first + period;
+            assert!(newer_frame(next, clock.observed));
+            assert!(clock.update(next, next)?);
+            assert_eq!(clock.submit(next)?, period);
+            assert!(clock.stale_since.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_clock_and_repeated_stale_input_still_stop() -> Result<(), Error> {
+        let mut clock = Cadence::new(SECOND, 60);
+        assert!(!newer_frame(-1, None));
+        assert!(clock.update(-1, SECOND).is_err());
+        assert!(clock.update(SECOND, SECOND)?);
+        clock.submit(SECOND)?;
         assert!(matches!(
-            clock.update(pts, pts),
-            Err(Error::ReplayTiming(Fault::VideoSequence))
+            clock.update(SECOND - SECOND / 10, SECOND),
+            Err(Error::ReplayTiming(Fault::VideoRewind(_)))
+        ));
+        for now in [SECOND, 2 * SECOND, 3 * SECOND] {
+            assert!(!clock.update(SECOND, now)?);
+            assert!(!clock.heartbeat(now, Some(now)));
+        }
+        assert!(clock.check_progress(3 * SECOND + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn static_heartbeats_cannot_hide_sparse_duplicates() -> Result<(), Error> {
+        let mut clock = Cadence::new(SECOND, 60);
+        assert!(clock.update(SECOND, SECOND)?);
+        clock.submit(SECOND)?;
+        assert!(!clock.update(SECOND, SECOND + 1)?);
+        for now in [2 * SECOND, 3 * SECOND] {
+            assert!(clock.heartbeat(now, None));
+            clock.submit(now)?;
+            assert!(!clock.update(SECOND, now + 1)?);
+        }
+        // The encoder advanced, but the source clock stayed frozen.
+        clock.check_progress(3 * SECOND + 2)?;
+        assert!(matches!(
+            clock.update(SECOND, 3 * SECOND + 2),
+            Err(Error::ReplayTiming(Fault::VideoStall(_)))
         ));
         Ok(())
     }
