@@ -10,11 +10,13 @@ use std::{
     ptr::{self, NonNull},
 };
 
-// Must agree with mux.c. No selectable source uses the derived mix ID.
+// Must agree with mux.c. The two derived tracks never share a file.
 pub(crate) const PLAYBACK_MIX: u32 = kerwham::Source::ALL.len() as u32;
+pub(crate) const SOUND_MIX: u32 = PLAYBACK_MIX + 1;
 pub(crate) const AUDIO_LIMIT: usize = kerwham::Source::ALL.len() + 1;
 
-/// Optional playback mix, then enabled originals in stable source order.
+/// MP4 uses an optional playback mix followed by originals in source order.
+/// M4A carries one original or a single dedicated sound mix.
 /// The verifier expects these exact raw AAC units and offsets at 48 kHz.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,6 +41,7 @@ impl Audio {
     ) -> Result<Self, Error> {
         let id = match label {
             "Playback Mix" => PLAYBACK_MIX,
+            "Sound Mix" => SOUND_MIX,
             _ => kerwham::Source::from_label(label).ok_or(Error::InvalidLabel)? as u32,
         };
         let mut handler = [0; 90];
@@ -363,18 +366,24 @@ mod tests {
             Err(Error::Native("container header", _))
         ));
         let mix = audio(PLAYBACK_MIX, "Playback Mix")?;
+        let sound = audio(SOUND_MIX, "Sound Mix")?;
         let game = audio(0, "Game")?;
         let mic = audio(1, "Microphone")?;
         let app = audio(4, "App 2 - Talks.exe")?;
-        assert!(matches!(
-            Mux::new(create()?, &[], &[mix]),
-            Err(Error::Native("container header", _))
-        ));
+        for invalid in [&[mix][..], &[sound, game], &[sound, sound]] {
+            assert!(matches!(
+                Mux::new(create()?, &[], invalid),
+                Err(Error::Native("container header", _))
+            ));
+        }
         let avcc = [
             1, 100, 0, 42, 255, 225, 0, 5, 103, 100, 0, 42, 128, 1, 0, 2, 104, 192,
         ];
         for invalid in [
             &[mix][..],
+            &[sound],
+            &[sound, game],
+            &[mix, game, sound],
             &[game, mix, mic],
             &[mix, mix, game],
             &[mix, mic, game],
@@ -411,6 +420,7 @@ mod tests {
         for invalid in [
             "Discord",
             "Playback Mix",
+            "Sound Mix",
             "App 1 - a\0b.exe",
             "App 1 - ../other.exe",
             "App 2 - other.exe",

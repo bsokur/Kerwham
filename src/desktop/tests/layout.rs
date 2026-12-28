@@ -141,6 +141,107 @@ fn caption(form: &Form, id: u16) -> Result<String, Error> {
 }
 
 #[test]
+fn audio_source_menu_keeps_the_correct_ids_when_tracks_are_hidden() -> Result<(), Error> {
+    use crate::{
+        identity::Application,
+        settings::{AppTrack, Permission},
+    };
+    let mut settings = Settings::defaults(std::env::temp_dir());
+    let mut off = AppTrack::selected(Application::fixture("Hidden.exe")?);
+    off.permission = Permission::Off;
+    off.mix = true;
+    let mut on = AppTrack::selected(Application::fixture("Chat.exe")?);
+    on.volume = 0;
+    settings.audio.slots = [Some(off), Some(on)];
+    settings.enabled = [false, true, true];
+    let sources = enabled_sources(&settings);
+    assert_eq!(
+        sources
+            .clone()
+            .map(|s| apps::name(&settings, s))
+            .collect::<Vec<_>>(),
+        ["Microphone", "Discord", "Chat.exe"]
+    );
+    assert_eq!(sources.clone().nth(2), Some(Source::App2));
+    let mut edits = [0, 2, 3].into_iter();
+    let selection = choose_sound(&settings, |labels, checks| {
+        assert_eq!(labels, ["Microphone", "Discord", "Chat.exe"]);
+        let row = edits.next();
+        if row == Some(3) {
+            assert_eq!(checks, [true, false, true]);
+        }
+        Ok(row)
+    })?
+    .ok_or(Error::NoAudio)?;
+    assert_eq!(selection, [false, true, false, false, true]);
+    settings.chosen = selection;
+    let mut cancel = [2, 0].into_iter();
+    assert_eq!(choose_sound(&settings, |_, _| Ok(cancel.next()))?, None);
+    assert_eq!(settings.chosen, selection);
+    settings.enabled = [false; 3];
+    settings.audio.slots[1] = None;
+    assert!(enabled_sources(&settings).next().is_none());
+    assert_eq!(choose_sound(&settings, |_, _| Err(Error::NoAudio))?, None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "native audio source control with a disposable profile and simulated tracks"]
+fn audio_source_follows_the_key_and_never_switches_inputs_implicitly() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    assert_eq!(caption(&app.form, TRACK)?, "F9 audio sources   Game");
+    app.command(APP_GAME)?;
+    app.sync()?;
+    assert!(!enabled(&app.form, TRACK)?);
+    assert_eq!(
+        caption(&app.form, TRACK)?,
+        "F9 audio sources   No tracks enabled"
+    );
+    app.draft.enabled[2] = true;
+    app.draft.audio_key = 6;
+    app.preferences()?;
+    assert!(enabled(&app.form, TRACK)?);
+    assert_eq!(
+        caption(&app.form, TRACK)?,
+        "F6 audio sources   Choose a track"
+    );
+    assert_eq!(caption(&app.form, AUDIO)?, "Sound off");
+    assert_eq!(app.draft.chosen, [true, false, false, false, false]);
+    app.command(GAME)?;
+    assert_eq!(caption(&app.form, TRACK)?, "F6 audio sources   Game");
+    // Clear Game, select Discord, restore Game, then commit both.
+    let mut edits = [0, 1, 0, 2].into_iter();
+    app.draft.chosen = choose_sound(&app.draft, |labels, checks| {
+        assert_eq!(labels, ["Game", "Discord"]);
+        let popup = Popup::new(labels, Some(checks))?;
+        // SAFETY: query the test's own live, unshared menu on its STA.
+        unsafe {
+            assert_eq!(GetMenuItemCount(Some(popup.0)), 5);
+            for (row, &checked) in checks.iter().enumerate() {
+                let state = GetMenuState(popup.0, row as u32, MF_BYPOSITION);
+                assert_ne!(state, u32::MAX);
+                assert_eq!(state & MF_CHECKED.0 != 0, checked);
+            }
+            let done = GetMenuState(popup.0, 3, MF_BYPOSITION);
+            assert_ne!(done, u32::MAX);
+            assert_eq!(done & MF_GRAYED.0 == 0, checks.contains(&true));
+        }
+        Ok(edits.next())
+    })?
+    .ok_or(Error::NoAudio)?;
+    app.preferences()?;
+    assert_eq!(
+        caption(&app.form, TRACK)?,
+        "F6 audio sources   Game + Discord"
+    );
+    assert_eq!(caption(&app.form, AUDIO)?, "Save sound   F6");
+    assert!(!app.file.exists() && app.worker.is_none());
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native Settings, simulated microphone and temporary preferences"]
 fn microphone_action_matches_permission_on_both_pages() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;

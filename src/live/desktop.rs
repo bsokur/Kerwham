@@ -115,9 +115,9 @@ impl Bridge {
         let fresh =
             frozen || still || video.is_some_and(|v| v.end().0.saturating_add(SECOND / 4) >= clock);
         let audio = session
-            .replay
-            .coverage(Save::Audio(session.options.chosen))
-            .is_ok();
+            .options
+            .sound_save()
+            .is_some_and(|kind| session.replay.coverage(kind).is_ok());
         let line = match session.replay.state() {
             State::Frozen { until } => format!(
                 "Frozen · {} s remaining",
@@ -143,7 +143,7 @@ impl Bridge {
             status.history = session.history;
             status.frozen = frozen;
             status.video = video.is_some() && fresh;
-            status.audio = audio && session.options.audio_key().is_some();
+            status.audio = audio;
         }
         Ok(())
     }
@@ -185,7 +185,7 @@ fn recording_options(settings: &Settings) -> Result<Options, Error> {
         audio_key: settings.audio_key,
         enabled: settings.enabled,
         audio: settings.audio.clone(),
-        chosen: settings.chosen,
+        sound: settings.sound_sources(),
     })
 }
 
@@ -394,7 +394,7 @@ mod tests {
     fn mixer_affects_only_default_playback_even_if_every_source_is_muted() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
         settings.enabled = [true, true, false];
-        settings.chosen = Source::Microphone;
+        settings.chosen = Source::ALL.map(|s| s == Source::Microphone);
         settings.audio.game.volume = 65;
         settings.audio.microphone.volume = 175;
         for (game, microphone, expected) in [
@@ -414,7 +414,7 @@ mod tests {
             assert!(format.has_mix());
             assert!(format.audio(Source::Game).is_some());
             assert!(format.audio(Source::Microphone).is_some());
-            assert_eq!(options.chosen, Source::Microphone);
+            assert_eq!(options.sound_save(), Some(Save::Audio(Source::Microphone)));
             assert_eq!(options.audio_key(), Some(9));
         }
         settings.audio.game.mix = true;
@@ -426,9 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn f9_uses_only_selected_enabled_inputs_even_with_a_different_f8_mix() -> Result<(), Error> {
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        settings.chosen = [true, false, true, false, true];
+        settings.enabled = [true; 3];
+        settings.audio.game.volume = 0;
+        settings.audio.microphone.volume = 175;
+        let options = recording_options(&settings)?;
+        assert_eq!(options.sound_save(), Some(Save::SoundMix));
+        assert_eq!(
+            options.sound_levels(),
+            Some([Some(100), None, Some(100), None, None])
+        );
+        assert_eq!(
+            options.contributors(),
+            Some([None, Some(175), None, None, None])
+        );
+        let format = options.format(KEY, options.quality)?;
+        assert!(format.has_mix() && format.has_sound_mix());
+        assert_eq!(options.audio_key(), Some(9));
+
+        settings.enabled[0] = false;
+        let solo = recording_options(&settings)?;
+        assert_eq!(solo.sound_save(), Some(Save::Audio(Source::Discord)));
+        assert_eq!(solo.sound_levels(), None);
+        assert!(!solo.format(KEY, solo.quality)?.has_sound_mix());
+        settings.enabled[2] = false;
+        assert_eq!(recording_options(&settings)?.audio_key(), None);
+        // The already armed session remains immutable.
+        assert_eq!(options.sound_save(), Some(Save::SoundMix));
+        Ok(())
+    }
+
+    #[test]
     fn application_choice_follows_the_slot_without_enabling_it() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
-        settings.chosen = Source::App2;
+        settings.chosen = Source::ALL.map(|s| s == Source::App2);
         let mut second = AppTrack::selected(Application::fixture("Two.exe")?);
         second.volume = 40;
         second.mix = true;
@@ -460,6 +493,16 @@ mod tests {
     #[test]
     #[ignore = "WGC of an owned test window and one generated FFplay process, no private inputs"]
     fn application_worker_saves_and_invalidates_on_process_exit() -> Result<(), Error> {
+        application_worker(false)
+    }
+
+    #[test]
+    #[ignore = "two silent generated processes and WGC, no private inputs or global keys"]
+    fn f9_live_game_and_application_share_one_sound_file() -> Result<(), Error> {
+        application_worker(true)
+    }
+
+    fn application_worker(mixed: bool) -> Result<(), Error> {
         use crate::fixture_window::Window;
         use std::fs;
         let _mta = crate::initialize()?;
@@ -478,7 +521,7 @@ mod tests {
         let owner = peer.source()?.pid();
         assert_eq!(target.resolve()?.pid(), owner);
         let mut settings = Settings::defaults(folder.clone());
-        settings.chosen = Source::App2;
+        settings.chosen = [mixed, false, false, false, true];
         let mut track = AppTrack::selected(target.clone());
         track.mix = true;
         track.volume = 50;
@@ -499,13 +542,18 @@ mod tests {
             return Err(error);
         }
         assert_eq!(target.resolve()?.pid(), owner);
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(if mixed { 16 } else { 2 }));
         for (audio, ext) in [(true, ".m4a"), (false, ".mp4")] {
             wait(&recorder, |s| s.video && s.audio)?;
             assert!(recorder.save(audio, false, 60));
             wait(&recorder, |s| {
                 s.notice.starts_with("Saved ") && s.notice.contains(ext)
             })?;
+            if mixed && audio {
+                let notice = recorder.status().notice;
+                assert!(notice.contains("audio mix"));
+                println!("{notice}");
+            }
         }
         peer.stop()?;
         wait(&recorder, |s| s.line == "Stopped")?;
@@ -517,17 +565,60 @@ mod tests {
             Err(Error::Identity | Error::Input(_))
         ));
         assert!(target.resolve().is_err());
+        let mut sounds = 0;
         for file in fs::read_dir(&folder)? {
-            fs::remove_file(file?.path())?;
+            let file = file?.path();
+            if file.extension().is_some_and(|s| s == "m4a") {
+                sounds += 1;
+                if mixed {
+                    verify_live_sound(&file)?;
+                }
+            }
+            fs::remove_file(file)?;
         }
+        assert_eq!(sounds, 1);
         fs::remove_dir(folder)?;
+        Ok(())
+    }
+
+    fn verify_live_sound(file: &std::path::Path) -> Result<(), Error> {
+        use std::{os::windows::process::CommandExt, process::Command};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let output = Command::new(PathBuf::from(env!("KERWHAM_TOOLS")).join("ffprobe.exe"))
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .args([
+                "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-show_entries",
+                "stream=codec_name,profile,sample_rate,channels,duration,nb_frames:stream_tags=handler_name",
+                "-of", "default=noprint_wrappers=1",
+            ])
+            .arg(file)
+            .output()?;
+        assert!(output.status.success() && output.stderr.is_empty());
+        let lines = String::from_utf8_lossy(&output.stdout);
+        println!("{lines}");
+        assert_eq!(lines.matches("codec_name=").count(), 1);
+        for field in [
+            "codec_name=aac",
+            "profile=LC",
+            "sample_rate=48000",
+            "channels=2",
+            "TAG:handler_name=Sound Mix",
+        ] {
+            assert!(lines.lines().any(|s| s == field));
+        }
+        let duration = lines
+            .lines()
+            .find_map(|s| s.strip_prefix("duration="))
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or(Error::Clock)?;
+        assert!((14.95..=15.0).contains(&duration));
         Ok(())
     }
 
     #[test]
     fn playback_choice_never_grants_discord_or_changes_the_sound_key() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
-        settings.chosen = Source::Discord;
+        settings.chosen = Source::ALL.map(|s| s == Source::Discord);
         settings.audio.discord.mix = true;
         let game_only = recording_options(&settings)?;
         assert_eq!(game_only.enabled, [true, false, false]);
@@ -544,7 +635,7 @@ mod tests {
                 Some([Some(100), Some(100), include.then_some(100), None, None])
             );
             assert_eq!(options.audio_key(), Some(9));
-            assert_eq!(options.chosen, Source::Discord);
+            assert_eq!(options.sound_save(), Some(Save::Audio(Source::Discord)));
         }
         Ok(())
     }
@@ -644,7 +735,7 @@ mod tests {
         std::fs::create_dir(&folder)?;
         let mut settings = Settings::defaults(folder.clone());
         settings.enabled = [true, false, false];
-        settings.chosen = Source::Game;
+        settings.chosen = Source::ALL.map(|s| s == Source::Game);
         settings.history = 15;
         // Cancel a selection after the recorder has initialized the MTA
         // and its privacy window. No OS picker or capture item is opened.

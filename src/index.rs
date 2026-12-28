@@ -30,7 +30,7 @@ impl Index {
     pub fn last(&self, track: Track) -> Option<Time> {
         match track {
             Track::Video => self.video.back()?.frames.last(),
-            Track::Audio(_) | Track::Mix => self.audio[track.slot() - 1].back(),
+            Track::Audio(_) | Track::Mix | Track::SoundMix => self.audio[track.slot() - 1].back(),
         }
         .map(|p| p.end())
     }
@@ -69,7 +69,9 @@ impl Index {
                 group.frames.push(packet);
                 self.trim_video(end, policy);
             }
-            Track::Audio(_) | Track::Mix => self.audio[slot - 1].push_back(packet),
+            Track::Audio(_) | Track::Mix | Track::SoundMix => {
+                self.audio[slot - 1].push_back(packet)
+            }
         }
         self.expected[slot] = Some(end);
         self.trim_audio();
@@ -116,9 +118,14 @@ impl Index {
     }
 
     fn trim(track: &mut Packets, end: Time, video: Option<&Group>) {
-        let audio_floor = Time(end.0.saturating_sub(15 * SECOND));
-        // Preserve F9 history even when it precedes the earliest remaining IDR.
-        let floor = video.map_or(audio_floor, |g| g.start.min(audio_floor));
+        let audio_floor = Time(end.0.saturating_sub(Policy::SOUND_HISTORY));
+        // Originals can precede the earliest IDR for F9. Only streams
+        // included in F8 need to reach further back when video is longer.
+        let floor = if track.front().is_some_and(|p| p.track() == Track::SoundMix) {
+            audio_floor
+        } else {
+            video.map_or(audio_floor, |g| g.start.min(audio_floor))
+        };
         while track.front().is_some_and(|p| p.pts() < floor) {
             track.pop_front();
         }
@@ -148,11 +155,11 @@ impl Index {
     }
 
     pub fn complete(&self, kind: Save, format: &Format) -> Option<Time> {
-        match kind {
-            Save::Audio(s) => self.last(Track::Audio(s)),
-            Save::Video => {
+        match kind.sound_track() {
+            Some(track) => self.last(track),
+            None => {
                 let mut end = self.last(Track::Video)?;
-                for track in format.audio_tracks() {
+                for track in format.audio_tracks(kind) {
                     end = end.min(self.last(track)?);
                 }
                 Some(end)
@@ -167,8 +174,9 @@ impl Index {
         policy: Policy,
         format: &Format,
     ) -> Result<Time, Error> {
-        match kind {
-            Save::Video => {
+        format.check_save(kind)?;
+        match kind.sound_track() {
+            None => {
                 let target = Time(cutoff.0.saturating_sub(policy.history));
                 let earliest = Time(target.0.saturating_sub(2 * SECOND));
                 let pos = self.video.partition_point(|g| g.start <= target);
@@ -180,10 +188,9 @@ impl Index {
                     .map(|g| g.start)
                     .ok_or(Error::Waiting)
             }
-            Save::Audio(s) => {
-                format.audio(s).ok_or(Error::Disabled)?;
-                let floor = Time(cutoff.0.saturating_sub(15 * SECOND));
-                let track = &self.audio[s as usize];
+            Some(chosen) => {
+                let floor = Time(cutoff.0.saturating_sub(Policy::SOUND_HISTORY));
+                let track = &self.audio[chosen.slot() - 1];
                 track
                     .get(track.partition_point(|p| p.pts() < floor))
                     .filter(|p| p.end() <= cutoff)
@@ -204,9 +211,9 @@ impl Index {
         if self.complete(kind, format).is_none_or(|end| end < cutoff) {
             return Err(Error::Waiting);
         }
-        let end = match kind {
-            Save::Video => {
-                for t in format.audio_tracks() {
+        let end = match kind.sound_track() {
+            None => {
+                for t in format.audio_tracks(kind) {
                     let track = &self.audio[t.slot() - 1];
                     if track
                         .get(track.partition_point(|p| p.pts() < start))
@@ -217,8 +224,8 @@ impl Index {
                 }
                 cutoff
             }
-            Save::Audio(s) => {
-                let track = &self.audio[s as usize];
+            Some(chosen) => {
+                let track = &self.audio[chosen.slot() - 1];
                 let n = track.partition_point(|p| p.end() <= cutoff);
                 let last = n
                     .checked_sub(1)
@@ -243,14 +250,14 @@ impl Index {
     ) -> Option<Shortage> {
         let target = match kind {
             Save::Video => policy.history,
-            Save::Audio(_) => 15 * SECOND,
+            Save::Audio(_) | Save::SoundMix => Policy::SOUND_HISTORY,
         };
         let length = cutoff.0.abs_diff(start.0);
         if length >= target as u64 && kind == Save::Video {
             return None;
         }
         Some(
-            if matches!(kind, Save::Audio(_)) && (target as u64).saturating_sub(length) < 213_334 {
+            if kind != Save::Video && (target as u64).saturating_sub(length) < 213_334 {
                 Shortage::PacketBoundary
             } else if self.pressure {
                 Shortage::Capacity

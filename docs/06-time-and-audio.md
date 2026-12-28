@@ -17,11 +17,13 @@ Give each enabled source its own bounded conversion state and Media Foundation A
 
 For the [F8 playback mix](26-voice-tracks.md), take complete clock-corrected PCM blocks before compression. Align to the latest contributing input origin, rounding each offset once to the nearest sample frame. Average each channel in 32-bit arithmetic with fixed weights and encode the result once at 160 kb/s. Bound each contributor to ten queued blocks and stop on overflow. Discard queues, partial blocks and the extra encoder with that generation. F8 copies the resulting AAC packets.
 
+Apply the same alignment and block limits to a multi-source F9 mix. Give all selected enabled sources equal weight at original gain. Share the encoder when the F8 contributions and gains are identical. Index F9 separately under the same byte and packet quotas and expire its mix after 15 seconds.
+
 Calculate durations by differencing cumulative sample positions. Compare each device clock to QPC and correct gradual drift with bounded resampling. Handle valid silence as zeros without reading a silent pointer. Bound gap filling by confirmed live time. Never manufacture coverage for a missing source. Invalidate the generation on an unrecoverable discontinuity, clock jump or source loss.
 
 ## Sync proof
 
-Inject distinct synchronized flashes and clicks every five seconds. Save during warm-up and after 30 minutes. Decode each track separately and compare first, middle and final markers against video and each other. Require absolute skew at most 50 ms. Measure input latency and encoder delay before correcting offsets. Repeat after a seek and across a quiet interval. Verify F9 against its chosen source even when video is static.
+Inject distinct synchronized flashes and clicks every five seconds. Save during warm-up and after 30 minutes. Decode each track separately and compare first, middle and final markers against video and each other. Require absolute skew at most 50 ms. Measure input latency and encoder delay before correcting offsets. Repeat after a seek and across a quiet interval. Verify selected and excluded F9 sources even when video is static.
 
 ---
 

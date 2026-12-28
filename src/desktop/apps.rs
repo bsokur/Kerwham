@@ -74,6 +74,8 @@ impl App {
     pub(super) fn mixer_controls(&self) -> Result<(), Error> {
         let idle = self.worker.is_none();
         let s = &self.draft;
+        self.form
+            .enable(TRACK, idle && enabled_sources(s).next().is_some())?;
         self.record_controls(self.status.fps != 0 && !self.status.frozen)?;
         // A selected microphone is an immediate off/revoke action. Only
         // the off state opens the device menu.

@@ -252,7 +252,11 @@ fn metadata(flat: &str) -> Result<Input> {
                     return Err(UNSUPPORTED);
                 }
                 let index = audio.len();
-                let label = source.map_or_else(|| format!("Audio {}", index + 1), |(_, name)| name);
+                let label = if name == Some("Sound Mix") && !picture && n == 0 && aac {
+                    "Sound Mix".to_owned()
+                } else {
+                    source.map_or_else(|| format!("Audio {}", index + 1), |(_, name)| name)
+                };
                 let start_us = time(field("start_time").ok_or(INVALID)?)? - origin_us;
                 let copy_span = if aac {
                     let start = field("start_pts").and_then(|v| v.parse::<i64>().ok());
@@ -570,6 +574,12 @@ format.duration="6.000000""#;
         assert_eq!(info.streams.len(), 1);
         assert_eq!(info.media.audio[0].start_us, 125_000);
         assert_eq!(info.media.audio[0].label, "Audio 1");
+        let sound = flat.replace(r"Game\nstreams.stream.1.index=1", "Sound Mix");
+        let track = metadata(&sound)?.media.audio;
+        assert_eq!(
+            (track[0].label.as_str(), track[0].audio_index),
+            ("Sound Mix", 0)
+        );
         let app = flat.replace(r"Game\nstreams.stream.1.index=1", "App 2 - Chat.exe");
         let solo = metadata(&app)?.media.audio;
         assert_eq!(

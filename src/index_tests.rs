@@ -189,6 +189,33 @@ fn history_and_recovery_limits_use_checked_units() -> Result<(), Error> {
 }
 
 #[test]
+fn sound_mix_estimate_charges_only_the_first_fifteen_seconds() -> Result<(), Error> {
+    let p = Policy::default();
+    let limits = Limits::default();
+    assert_eq!(
+        p.estimate_with_sound_mix(1, 1, true, 30, limits),
+        Err(Error::Settings)
+    );
+    // Video at 1 Mb/s plus two 128 kb/s sources uses 157,000 bytes/s.
+    // The extra 160 kb/s stream costs at most 300,000 bytes.
+    for (seconds, bytes) in [(5, 885_000), (20, 3_440_000)] {
+        assert_eq!(
+            p.estimate_with_sound_mix(1, 2, false, 30, Limits::new(bytes, limits.records())?)?,
+            seconds * SECOND
+        );
+    }
+    // 30 video packets/s and 46.875 packets/s for each of two originals,
+    // one playback mix and a separate F9 mix.
+    for (seconds, records) in [(8, 1740), (19, 3945)] {
+        assert_eq!(
+            p.estimate_with_sound_mix(1, 2, true, 30, Limits::new(limits.bytes(), records)?)?,
+            seconds * SECOND
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn evicting_the_open_group_keeps_the_clock_and_reports_broken_dependencies() -> Result<(), Error> {
     let mut r = Replay::new(Limits::new(6, 1)?);
     r.start(format(1, 0)?, Policy::default())?;

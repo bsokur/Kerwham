@@ -55,7 +55,7 @@ impl Form {
         button(DISCORD, "Discord", 701, 310, 173, 38)?;
         row(MIC, "Microphone", right, 356)?;
         row(MIX_DISCORD, "Include Discord in default mix", right, 402)?;
-        row(TRACK, "Save sound from", right, 448)?;
+        row(TRACK, "F9 audio sources", right, 448)?;
 
         heading(210, "Record audio", left)?;
         heading(211, "Default playback mix", right)?;

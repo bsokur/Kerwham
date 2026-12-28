@@ -40,7 +40,8 @@ struct Options {
     adaptive: bool,
     enabled: [bool; 3],
     audio: AudioSettings,
-    chosen: Source,
+    // Frozen intersection of enabled inputs and the sound shortcut selection.
+    sound: [bool; Source::ALL.len()],
     video_key: u8,
     audio_key: u8,
     policy: Policy,
@@ -97,7 +98,7 @@ impl Options {
             adaptive: false,
             enabled,
             audio,
-            chosen,
+            sound: Source::ALL.map(|source| source == chosen && enabled[chosen as usize]),
             video_key,
             audio_key,
             policy: Policy::new(history, grace)?,
@@ -106,6 +107,20 @@ impl Options {
 
     fn contributors(&self) -> Option<Levels> {
         mix_sources(self.enabled, &self.audio)
+    }
+
+    fn sound_save(&self) -> Option<Save> {
+        let mut sources = Source::ALL.into_iter().filter(|&s| self.sound[s as usize]);
+        let first = sources.next()?;
+        Some(if sources.next().is_some() {
+            Save::SoundMix
+        } else {
+            Save::Audio(first)
+        })
+    }
+
+    fn sound_levels(&self) -> Option<Levels> {
+        (self.sound_save() == Some(Save::SoundMix)).then(|| self.sound.map(|on| on.then_some(100)))
     }
 
     fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
@@ -117,13 +132,22 @@ impl Options {
             }
         }
         if self.contributors().is_some() {
-            return Ok(format.with_mix()?);
+            format = format.with_mix()?;
+        }
+        if self.sound_levels().is_some() {
+            format = format.with_sound_mix()?;
         }
         Ok(format)
     }
 
     fn limited_history(&self) -> Result<Option<i64>, Error> {
-        let estimate = self.policy.estimate_replay(
+        let estimate = if self.sound_levels().is_some() {
+            Policy::estimate_with_sound_mix
+        } else {
+            Policy::estimate_replay
+        };
+        let estimate = estimate(
+            self.policy,
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
             self.audio
                 .enabled(self.enabled)
@@ -138,7 +162,7 @@ impl Options {
     }
 
     fn audio_key(&self) -> Option<u8> {
-        self.audio.enabled(self.enabled)[self.chosen as usize].then_some(self.audio_key)
+        self.sound_save().map(|_| self.audio_key)
     }
 }
 
@@ -402,6 +426,7 @@ impl<'a> Session<'a> {
                         ui.published();
                         let track = match receipt.kind() {
                             Save::Video => "video",
+                            Save::SoundMix => "audio mix",
                             Save::Audio(Source::Game) => "game audio",
                             Save::Audio(Source::Microphone) => "microphone",
                             Save::Audio(Source::Discord) => "Discord audio",
@@ -496,9 +521,12 @@ impl<'a> Session<'a> {
                 Event::Stop => return Ok(false),
                 Event::Video if still => self.replay.request_static(h, now),
                 Event::Video => self.replay.request(Save::Video, h, now),
-                Event::Audio => self
-                    .replay
-                    .request(Save::Audio(self.options.chosen), h, now),
+                Event::Audio => {
+                    let Some(kind) = self.options.sound_save() else {
+                        return Ok(true);
+                    };
+                    self.replay.request(kind, h, now)
+                }
             };
             match request {
                 Ok(id) => {
@@ -608,10 +636,10 @@ impl<'a> Session<'a> {
                 "Capture active. F{} saves video. Ctrl+C stops and clears history.",
                 opts.video_key
             );
-            if let Some(k) = opts.audio_key() {
-                println!("F{k} saves up to 15 s of {:?}.", opts.chosen);
+            if let Some(kind) = opts.sound_save() {
+                println!("F{} saves up to 15 s of {kind:?}.", opts.audio_key);
             } else {
-                println!("Audio shortcut disabled. {:?} is off.", opts.chosen);
+                println!("Audio shortcut disabled. No selected input is on.");
             }
         } else {
             println!("Capture active. Saving disabled.");

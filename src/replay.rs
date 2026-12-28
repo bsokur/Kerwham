@@ -306,9 +306,7 @@ impl Replay {
     /// Returns [Error::Waiting] when any required stream lacks a complete interval.
     pub fn coverage(&self, kind: Save) -> Result<Range, Error> {
         let format = self.format.as_ref().ok_or(Error::Waiting)?;
-        if let Save::Audio(s) = kind {
-            format.audio(s).ok_or(Error::Disabled)?;
-        }
+        format.check_save(kind)?;
         let cutoff = self.index.complete(kind, format).ok_or(Error::Waiting)?;
         self.range(kind, cutoff)
     }

@@ -216,7 +216,6 @@ const EDITABLE: &[u16] = &[
     DISCORD,
     MIC,
     MIX_DISCORD,
-    TRACK,
     BROWSE,
     APPLY,
 ];
@@ -314,11 +313,66 @@ pub(super) fn launch(sign_in: bool) -> ExitCode {
     }
 }
 
-fn enabled_names(settings: &Settings) -> String {
-    let names = Source::ALL
+// Sound saves and the status strip both follow recording permissions,
+// independently of playback mix membership and volume.
+fn enabled_sources(settings: &Settings) -> impl Iterator<Item = Source> + Clone + use<> {
+    Source::ALL
         .into_iter()
         .zip(settings.audio.enabled(settings.enabled))
-        .filter_map(|(source, on)| on.then_some(apps::name(settings, source)))
+        .filter_map(|(source, on)| on.then_some(source))
+}
+
+fn sound_label(settings: &Settings) -> String {
+    let selected = settings.sound_sources();
+    let names = Source::ALL
+        .into_iter()
+        .filter(|&s| selected[s as usize])
+        .map(|s| apps::name(settings, s))
+        .collect::<Vec<_>>();
+    match names.len() {
+        0 if enabled_sources(settings).next().is_none() => "No tracks enabled".into(),
+        0 => "Choose a track".into(),
+        1 => names[0].into(),
+        2 if names.iter().map(|s| s.len()).sum::<usize>() <= 18 => names.join(" + "),
+        n => format!("{n} tracks"),
+    }
+}
+
+// Work on a copy until Done. Dismissing the popup must not change future
+// clips. The row number is never a source ID when inputs are hidden.
+fn choose_sound(
+    settings: &Settings,
+    mut pick: impl FnMut(&[String], &[bool]) -> Result<Option<usize>, Error>,
+) -> Result<Option<[bool; 5]>, Error> {
+    let sources = enabled_sources(settings).collect::<Vec<_>>();
+    let labels = sources
+        .iter()
+        .map(|&s| apps::name(settings, s).to_owned())
+        .collect::<Vec<_>>();
+    let mut checks = sources
+        .iter()
+        .map(|&s| settings.chosen[s as usize])
+        .collect::<Vec<_>>();
+    while !checks.is_empty() {
+        let Some(row) = pick(&labels, &checks)? else {
+            break;
+        };
+        if row == sources.len() && checks.contains(&true) {
+            let mut selected = [false; 5];
+            for (source, checked) in sources.iter().zip(checks) {
+                selected[*source as usize] = checked;
+            }
+            return Ok(Some(selected));
+        }
+        let checked = checks.get_mut(row).ok_or(Error::NoAudio)?;
+        *checked = !*checked;
+    }
+    Ok(None)
+}
+
+fn enabled_names(settings: &Settings) -> String {
+    let names = enabled_sources(settings)
+        .map(|source| apps::name(settings, source))
         .collect::<Vec<_>>();
     if names.is_empty() {
         String::from("Video only")
@@ -478,8 +532,8 @@ impl App {
 
     fn preferences(&mut self) -> Result<(), Error> {
         let s = &self.draft;
-        let track = apps::name(s, s.chosen);
-        let sound = if s.audio.enabled(s.enabled)[s.chosen as usize] {
+        let track = sound_label(s);
+        let sound = if s.sound_sources().contains(&true) {
             format!("Save sound   F{}", s.audio_key)
         } else {
             "Sound off".into()
@@ -519,17 +573,7 @@ impl App {
                     on(s.audio.discord.mix)
                 ),
             ),
-            (
-                TRACK,
-                format!(
-                    "Save sound from   {track}{}",
-                    if s.audio.enabled(s.enabled)[s.chosen as usize] {
-                        ""
-                    } else {
-                        " (off)"
-                    }
-                ),
-            ),
+            (TRACK, format!("F{} audio sources   {track}", s.audio_key)),
             (PATH_TEXT, format!("Clips folder\t{}", s.folder.display())),
             (
                 INPUTS,
@@ -808,7 +852,7 @@ impl App {
         let video = format!("Save clip\tF{}", self.draft.video_key);
         let audio = format!(
             "Save sound · {}\tF{}",
-            apps::name(&self.draft, self.draft.chosen),
+            sound_label(&self.draft),
             self.draft.audio_key
         );
         let inputs = if active {
@@ -1052,11 +1096,13 @@ impl App {
                 self.draft.enabled[1] = true;
             }
             TRACK => {
-                let labels = Source::ALL.map(|s| apps::name(&self.draft, s).to_owned());
-                let Some(n) = self.pick(TRACK, &labels)? else {
+                let Some(selection) = choose_sound(&self.draft, |labels, checks| {
+                    self.pick_menu(TRACK, labels, Some(checks))
+                })?
+                else {
                     return Ok(());
                 };
-                self.draft.chosen = Source::ALL[n];
+                self.draft.chosen = selection;
             }
             BROWSE => {
                 if let Some(path) = folders::browse(self.form.hwnd, &self.draft.folder)? {
@@ -1077,6 +1123,16 @@ impl App {
                 "This input is on for this launch. Choose Save settings to remember it."
             } else if id == MIX_DISCORD && self.draft.audio.discord.mix && !self.draft.enabled[2] {
                 "Turn on Discord separately to record it. Save settings to keep your mix choice."
+            } else if id == TRACK
+                && self
+                    .draft
+                    .sound_sources()
+                    .into_iter()
+                    .filter(|&on| on)
+                    .count()
+                    > 1
+            {
+                "Selected tracks will mix equally into one M4A. Save settings to keep your choice."
             } else {
                 "Changes apply to your next recording. Save settings to keep them."
             },
@@ -1084,21 +1140,22 @@ impl App {
     }
 
     fn pick(&self, id: u16, labels: &[String]) -> Result<Option<usize>, Error> {
+        self.pick_menu(id, labels, None)
+    }
+
+    fn pick_menu(
+        &self,
+        id: u16,
+        labels: &[String],
+        checks: Option<&[bool]>,
+    ) -> Result<Option<usize>, Error> {
         let child = self.form.control(id)?;
-        // SAFETY: native menu copies each NUL-terminated label. The temporary
-        // owner releases it after synchronous tracking, also on early error.
+        let menu = Popup::new(labels, checks)?;
+        // SAFETY: the STA holds the child, owner and menu through synchronous
+        // tracking. No command is posted to a window after the menu drops.
         unsafe {
             let mut r = RECT::default();
             GetWindowRect(child, &mut r)?;
-            let menu = Popup(CreatePopupMenu()?);
-            for (n, label) in labels.iter().enumerate() {
-                AppendMenuW(
-                    menu.0,
-                    MF_STRING,
-                    n + 1,
-                    &HSTRING::from(label.replace('&', "&&")),
-                )?;
-            }
             let cmd = TrackPopupMenu(
                 menu.0,
                 TPM_RETURNCMD | TPM_NONOTIFY,
@@ -1110,7 +1167,7 @@ impl App {
             );
             Ok((cmd.0 as usize)
                 .checked_sub(1)
-                .filter(|&n| n < labels.len()))
+                .filter(|&n| n < labels.len() + usize::from(checks.is_some())))
         }
     }
 
@@ -1161,6 +1218,43 @@ impl App {
     }
 }
 struct Popup(HMENU);
+impl Popup {
+    fn new(labels: &[String], checks: Option<&[bool]>) -> Result<Self, Error> {
+        if checks.is_some_and(|states| states.len() != labels.len()) {
+            return Err(Error::NoAudio);
+        }
+        // SAFETY: the menu copies each NUL-terminated label. This owner
+        // destroys the unshared menu on the same STA, including on errors.
+        unsafe {
+            let menu = Self(CreatePopupMenu()?);
+            for (n, label) in labels.iter().enumerate() {
+                AppendMenuW(
+                    menu.0,
+                    MF_STRING
+                        | if checks.is_some_and(|states| states[n]) {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    n + 1,
+                    &HSTRING::from(label.replace('&', "&&")),
+                )?;
+            }
+            if let Some(states) = checks {
+                AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
+                let flags = if states.contains(&true) {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                };
+                AppendMenuW(menu.0, flags, labels.len() + 1, w!("Done"))?;
+                AppendMenuW(menu.0, MF_STRING, labels.len() + 2, w!("Cancel"))?;
+            }
+            Ok(menu)
+        }
+    }
+}
+
 impl Drop for Popup {
     fn drop(&mut self) {
         // SAFETY: one unshared popup with no active modal tracking.

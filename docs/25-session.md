@@ -13,7 +13,7 @@ Offer eligible windows with recognizable application names. A manual choice auth
 | Recognized foreground game | In All detected games mode, recheck a single eligible window and its owner after focus settles. | A clean process exit clears history and resumes watching. A deliberate stop keeps detection paused. |
 | Excluded executable | Block automatic starts in both modes. | Replacing the executable at the same path keeps it excluded. Manual selection remains available. |
 | Uncertain or multiple candidates | Stay idle and offer manual selection. | Another game never replaces an active source. |
-| F8 or F9 | F8 saves MP4. F9 saves up to 15 seconds of one track as M4A, defaulting to game audio. | Holding a key triggers once. A second request returns Busy. An unavailable chosen source disables F9. |
+| F8 or F9 | F8 saves MP4. F9 saves up to 15 seconds from one or more selected sources as one stereo M4A, defaulting to game audio. | Holding a key triggers once. A second request returns Busy. F9 is off when no selected source is enabled. |
 | Save completed | Show the file, actual duration and Open folder. | Optional success sound defaults off. Play it only after publication. |
 
 Keep status, commands and errors keyboard accessible with visible focus and screen reader names. Provide text independent of sound and icon color. Allow rebinding. Pair “Ready for chaos.” with actual capture status, including Buffering when applicable.

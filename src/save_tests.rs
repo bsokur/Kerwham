@@ -29,6 +29,13 @@ fn mix(unit: i64) -> Sample<'static> {
     sample
 }
 
+fn sound_mix(unit: i64) -> Sample<'static> {
+    let mut sample = mix(unit);
+    sample.track = Track::SoundMix;
+    sample.bytes = &[7];
+    sample
+}
+
 #[test]
 fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze()
 -> Result<(), Error> {
@@ -46,7 +53,8 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
     let config = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
         .with_application(Source::App1, "Team.exe")?
         .with_application(Source::App2, "通信.EXE")?
-        .with_mix()?;
+        .with_mix()?
+        .with_sound_mix()?;
     assert_eq!(Source::from_label("App 3 - bad.exe"), None);
     assert_eq!(Source::from_label("Playback Mix"), None);
     let mut replay = Replay::new(Limits::default());
@@ -58,9 +66,10 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
             replay.push(audio(s, i, 0))?;
         }
         replay.push(mix(i))?;
+        replay.push(sound_mix(i))?;
     }
     replay.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
-    for kind in [Save::Video, Save::Audio(Source::App2)] {
+    for kind in [Save::Video, Save::Audio(Source::App2), Save::SoundMix] {
         let id = replay.request(kind, at(1), ZERO)?;
         let job = replay.seal(ZERO)?;
         assert_eq!(job.format().label(Source::App2), "App 2 - 通信.EXE");
@@ -72,9 +81,121 @@ fn application_slots_keep_their_labels_and_clocks_across_video_start_and_freeze(
             );
         }
         assert_eq!(job.track_info(Track::Mix).is_some(), kind == Save::Video);
+        assert!(job.format().has_sound_mix());
+        assert_eq!(
+            job.track_info(Track::SoundMix).is_some(),
+            kind == Save::SoundMix
+        );
         drain(job);
         check(&mut replay, id, Outcome::Drained)?;
     }
+    Ok(())
+}
+
+#[test]
+fn sound_mix_requires_two_enabled_originals_and_explicit_opt_in() -> Result<(), Error> {
+    assert!(matches!(format(1, 0)?.with_sound_mix(), Err(Error::Format)));
+    assert!(matches!(
+        format(1, 1)?.with_mix()?.with_sound_mix(),
+        Err(Error::Format)
+    ));
+    let apps = format(1, 0)?
+        .with_application(Source::App1, "Alpha.exe")?
+        .with_application(Source::App2, "Beta.exe")?
+        .with_sound_mix()?;
+    assert!(apps.has_sound_mix());
+    assert!(!apps.has_mix());
+    let mut r = Replay::new(Limits::default());
+    r.start(format(1, 3)?.with_mix()?, Policy::default())?;
+    assert_eq!(r.push(sound_mix(0)), Err(Error::Disabled));
+    assert_eq!(r.coverage(Save::SoundMix), Err(Error::Disabled));
+    assert_eq!(r.request(Save::SoundMix, at(1), ZERO), Err(Error::Disabled));
+    assert_eq!(r.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
+fn sound_mix_has_its_own_warmup_cutoff_and_crash_history() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::default());
+    let config =
+        Format::awaiting_video(KEY, [1280, 720], [Some([0x11, 0x90]); 3])?.with_sound_mix()?;
+    r.start(config, Policy::default())?;
+    assert_eq!(r.request(Save::SoundMix, at(1), ZERO), Err(Error::Waiting));
+    r.push(sound_mix(0))?;
+    let id = r.request(Save::SoundMix, Time(640_001), ZERO)?;
+    assert!(!r.needs_heartbeat());
+    assert!(matches!(r.seal(ZERO), Err(Error::Pending)));
+    for i in 1..4 {
+        r.push(sound_mix(i))?;
+    }
+    let job = r.seal(ZERO)?;
+    assert_eq!(job.range().shortage(), Some(Shortage::WarmingUp));
+    assert_eq!(job.range().end(), Time(640_000));
+    assert_eq!(job.payload_bytes(), 3);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    r.exit(KEY, Exit::ConfirmedCrash, ZERO)?;
+    let id = r.request(Save::SoundMix, at(30), ZERO)?;
+    let job = r.seal(ZERO)?;
+    assert_eq!(job.track_info(Track::SoundMix), Some((at(0), 4)));
+    assert_eq!(job.range(), r.coverage(Save::SoundMix)?);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn sound_mix_expires_before_longer_video_and_never_enters_a_pending_f8() -> Result<(), Error> {
+    // 16 IDRs, 750 units per original, and only the last 703 whole F9
+    // packets. The 704th would exceed both 15 seconds and the record cap.
+    let mut r = Replay::new(Limits::new(4096, 16 + 2 * 750 + 703)?);
+    r.start(format(1, 3)?.with_sound_mix()?, Policy::default())?;
+    for second in 0..16 {
+        r.push(video(1, second, true))?;
+    }
+    for i in 0..750 {
+        r.push(audio(Source::Game, i, 0))?;
+        r.push(audio(Source::Microphone, i, 0))?;
+    }
+    let id = r.request(Save::Video, at(16), ZERO)?;
+    for i in 0..750 {
+        r.push(sound_mix(i))?;
+    }
+    assert_eq!(r.usage().records(), 16 + 2 * 750 + 703);
+    assert_eq!(r.coverage(Save::Video)?.start(), at(0));
+    let job = r.seal(ZERO)?;
+    assert_eq!(job.track_info(Track::SoundMix), None);
+    drain(job);
+    check(&mut r, id, Outcome::Drained)?;
+    let id = r.request(Save::SoundMix, at(16), ZERO)?;
+    let job = r.seal(ZERO)?;
+    assert_eq!(
+        job.track_info(Track::SoundMix),
+        Some((sound_mix(47).pts, 703))
+    );
+    assert_eq!(job.payload_bytes(), 703);
+    assert_eq!(job.range().shortage(), Some(Shortage::PacketBoundary));
+    drain(job);
+    check(&mut r, id, Outcome::Drained)
+}
+
+#[test]
+fn sound_mix_yields_pins_to_pressure_and_cancels_on_pause() -> Result<(), Error> {
+    let mut r = Replay::new(Limits::new(2, 2)?);
+    r.start(format(1, 3)?.with_sound_mix()?, Policy::default())?;
+    r.push(sound_mix(0))?;
+    let id = r.request(Save::SoundMix, at(1), ZERO)?;
+    r.push(sound_mix(1))?;
+    assert_eq!(r.pinned_bytes(), 2);
+    r.push(sound_mix(2))?;
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(
+        r.coverage(Save::SoundMix)?.shortage(),
+        Some(Shortage::Capacity)
+    );
+    let id = r.request(Save::SoundMix, at(1), ZERO)?;
+    r.pause();
+    check(&mut r, id, Outcome::Cancelled)?;
+    assert_eq!(r.usage(), Usage::default());
     Ok(())
 }
 

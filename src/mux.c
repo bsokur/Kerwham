@@ -117,12 +117,15 @@ typedef struct {
     char label[90];
 } Audio;
 _Static_assert(sizeof(Audio) == 104, "Rust Audio layout");
-enum { PLAYBACK_MIX = 5, AUDIO_LIMIT = PLAYBACK_MIX + 1 };
+enum { PLAYBACK_MIX = 5, SOUND_MIX = 6, AUDIO_LIMIT = PLAYBACK_MIX + 1 };
 
 static int valid_audio(const Audio *a, uint32_t n, int video) {
     if (n > AUDIO_LIMIT || (!video && n != 1)) return 0;
-    const uint32_t first_source = (n && a[0].source == PLAYBACK_MIX) ? 1 : 0;
-    if (first_source && (!video || n < 2)) return 0;
+    // Only MP4 may precede originals with a playback mix. The dedicated
+    // sound mix is legal only as the sole stream of an M4A.
+    const uint32_t mix = video ? PLAYBACK_MIX : SOUND_MIX;
+    const uint32_t first_source = (n && a[0].source == mix) ? 1 : 0;
+    if (first_source && video && n < 2) return 0;
     for (uint32_t i = 0; i < n; ++i) {
         if ((i >= first_source && a[i].source >= PLAYBACK_MIX)
             || (i > first_source && a[i-1].source >= a[i].source)
@@ -179,7 +182,7 @@ static int add_audio(AVFormatContext *fmt, const Audio *a, int first) {
     p->profile = AV_PROFILE_AAC_LOW;
     p->sample_rate = 48000;
     p->frame_size = 1024;
-    p->bit_rate = a->source == PLAYBACK_MIX ? 160000 : 128000;
+    p->bit_rate = (a->source == PLAYBACK_MIX || a->source == SOUND_MIX) ? 160000 : 128000;
     av_channel_layout_default(&p->ch_layout, 2);
     p->extradata = av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!p->extradata) return AVERROR(ENOMEM);

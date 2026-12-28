@@ -9,6 +9,12 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
 };
 
+#[derive(Default)]
+struct Mixes {
+    playback: Option<Levels>,
+    sound: Option<Levels>,
+}
+
 struct Bank {
     streams: Vec<Stream>,
     mixer: Option<Mixer>,
@@ -19,11 +25,11 @@ impl Bank {
     fn open(
         devices: Vec<(Source, u32)>,
         mic: Option<&str>,
-        levels: Option<Levels>,
+        mixes: Mixes,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         let mut streams = Vec::with_capacity(devices.len());
-        let mixer = levels.map(Mixer::new).transpose()?;
+        let mixer = Mixer::for_saves(mixes.playback, mixes.sound)?;
         for (source, pid) in devices {
             if cancelled() {
                 return Err(Error::Cancelled);
@@ -88,7 +94,7 @@ impl Worker {
     fn open(
         devices: Vec<(Source, u32)>,
         mic: Option<String>,
-        levels: Option<Levels>,
+        mixes: Mixes,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
         let retired = Arc::new(AtomicBool::new(false));
@@ -102,7 +108,7 @@ impl Worker {
                 let _mta = crate::initialize()?;
                 stop::scoped(stop, || {
                     let cancelled = || stop::cancelled() || retired_flag.load(Ordering::Acquire);
-                    let mut bank = Bank::open(devices, mic.as_deref(), levels, cancelled)?;
+                    let mut bank = Bank::open(devices, mic.as_deref(), mixes, cancelled)?;
                     ready.send(()).map_err(|_| Error::Cancelled)?;
                     // The coordinator rechecks the pinned processes and source
                     // after activation, before giving permission to start.
@@ -208,24 +214,22 @@ impl Inputs {
                 devices.push((source, pid));
             }
         }
-        let levels = opts.contributors();
+        let mixes = Mixes {
+            playback: opts.contributors(),
+            sound: opts.sound_levels(),
+        };
         if let Some(ui) = session.desktop
             && ui.detected
             && !devices.is_empty()
         {
-            return Worker::open(
-                devices,
-                mic.map(str::to_owned),
-                levels,
-                Arc::clone(&ui.stop),
-            )
-            .map(Owner::Background)
-            .map(Self);
+            return Worker::open(devices, mic.map(str::to_owned), mixes, Arc::clone(&ui.stop))
+                .map(Owner::Background)
+                .map(Self);
         }
         Ok(Self(Owner::Local(Box::new(Bank::open(
             devices,
             mic,
-            levels,
+            mixes,
             || session.controls.stopped(),
         )?))))
     }
@@ -298,13 +302,13 @@ mod tests {
     #[test]
     fn shutdown_before_start_joins_without_cancelling_the_next_generation() -> Result<(), Error> {
         let session = Arc::new(AtomicBool::new(false));
-        let worker = Worker::open(vec![], None, None, Arc::clone(&session))?;
+        let worker = Worker::open(vec![], None, Mixes::default(), Arc::clone(&session))?;
         let retired = Arc::clone(&worker.retired);
         drop(worker);
         assert!(retired.load(Ordering::Acquire));
         assert!(!session.load(Ordering::Acquire));
         assert!(matches!(
-            Worker::open(vec![(Source::Game, 0)], None, None, session),
+            Worker::open(vec![(Source::Game, 0)], None, Mixes::default(), session),
             Err(Error::Input(_))
         ));
         Ok(())

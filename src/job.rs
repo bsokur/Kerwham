@@ -108,9 +108,7 @@ impl Pending {
     /// Observe finalized samples before time eviction can remove their index
     /// references. No packet can enter a second queue in the same snapshot.
     pub fn observe(&mut self, packet: &Arc<Packet>) {
-        if let Save::Audio(source) = self.kind
-            && packet.track() != Track::Audio(source)
-        {
+        if !self.kind.includes(packet.track()) {
             return;
         }
         let slot = packet.track().slot();
@@ -140,11 +138,11 @@ impl Pending {
                 .map(|p| p.end())
                 .ok_or(Error::Waiting)
         };
-        match self.kind {
-            Save::Audio(s) => complete(Track::Audio(s).slot()),
-            Save::Video => {
+        match self.kind.sound_track() {
+            Some(track) => complete(track.slot()),
+            None => {
                 complete(0)?;
-                for track in format.audio_tracks() {
+                for track in format.audio_tracks(self.kind) {
                     complete(track.slot())?;
                 }
                 Ok(self.cutoff)

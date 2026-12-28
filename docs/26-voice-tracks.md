@@ -31,9 +31,9 @@ Turning off a saved app revokes permission and keeps the disabled preset. Remova
 
 On enabled source loss, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
 
-## F9 saves one source
+## F9 saves one stereo track
 
-Default to Game. Disable F9 if its chosen source is off. Show the choice and allow an explicit switch to another enabled track. Save only complete AAC packets inside the preceding 15 seconds as a labeled M4A. Report actual duration, including shorter history. Never wait for video or align to an IDR.
+Default to Game. At session start intersect saved choices with enabled sources. Disable F9 if the intersection is empty. Never substitute another input. Copy a single original directly. For two or more selected sources, average their aligned stereo PCM at equal weights and encode **Sound Mix** independently of playback gain. Save only complete AAC packets inside the preceding 15 seconds as a labeled M4A. Report actual duration, including shorter history. Never wait for video or align to an IDR.
 
 During optional crash grace, freeze F9 at that track's last complete end and F8 at the last common playable end. Capture nothing further. The timer defaults to 30 seconds, adjustable from 0 to 60. Lock, pause or source change clears history immediately.
 

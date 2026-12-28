@@ -122,7 +122,7 @@ fn long_replay() -> Result<(), Error> {
         let slot = match v.track() {
             Track::Video => 0,
             Track::Audio(s) => 1 + s as usize,
-            Track::Mix => 4,
+            Track::Mix | Track::SoundMix => 4,
         };
         counts[slot] += 1;
         pinned += v.bytes().len();
@@ -145,16 +145,22 @@ fn long_replay() -> Result<(), Error> {
 
 #[test]
 fn three_sources_and_mix_hit_record_limit_before_payload_limit() -> Result<(), Error> {
-    record_limit_with_mix(&Source::BASE, 36, 12_374, 65_336)
+    record_limit_with_mix(&Source::BASE, false, 36, 12_374, 65_336)
 }
 
 #[test]
 fn five_originals_and_mix_share_one_record_budget() -> Result<(), Error> {
-    record_limit_with_mix(&Source::ALL, 108, 8_999, 65_514)
+    record_limit_with_mix(&Source::ALL, false, 108, 8_999, 65_514)
+}
+
+#[test]
+fn five_originals_and_both_mixes_share_one_record_budget() -> Result<(), Error> {
+    record_limit_with_mix(&Source::ALL, true, 111, 8_858, 64_488)
 }
 
 fn record_limit_with_mix(
     sources: &[Source],
+    sound_mix: bool,
     start: i64,
     units: usize,
     pinned: usize,
@@ -165,6 +171,9 @@ fn record_limit_with_mix(
         format = format
             .with_application(Source::App1, "Calls.exe")?
             .with_application(Source::App2, "Talk.exe")?;
+    }
+    if sound_mix {
+        format = format.with_sound_mix()?;
     }
     let policy = Policy::new(300, 30)?;
     r.start(format, policy)?;
@@ -186,6 +195,9 @@ fn record_limit_with_mix(
                 submit(&mut r, Track::Audio(s), start, tick(unit), &[1])?;
             }
             submit(&mut r, Track::Mix, start, tick(unit), &[2])?;
+            if sound_mix {
+                submit(&mut r, Track::SoundMix, start, tick(unit), &[3])?;
+            }
         }
         assert!(r.usage().records() <= 65_536);
     }
@@ -193,10 +205,14 @@ fn record_limit_with_mix(
     assert_eq!(range.shortage(), Some(Shortage::Capacity));
     assert_eq!(range.start(), Time(start * SECOND));
     assert_eq!(range.end(), Time(300 * SECOND));
-    assert_eq!(
-        policy.estimate_replay(1, sources.len() as u8, true, 60, Limits::default())? / SECOND,
-        range.ticks() / SECOND
-    );
+    let estimate = if sound_mix {
+        let sound = r.coverage(Save::SoundMix)?;
+        assert_eq!(sound.start(), Time(tick(unit - 703)));
+        policy.estimate_with_sound_mix(1, sources.len() as u8, true, 60, Limits::default())?
+    } else {
+        policy.estimate_replay(1, sources.len() as u8, true, 60, Limits::default())?
+    };
+    assert_eq!(estimate / SECOND, range.ticks() / SECOND);
     assert!(r.usage().bytes() < 1_000_000);
     r.request(Save::Video, range.end(), Duration::ZERO)?;
     let job = r.seal(Duration::ZERO)?;
@@ -204,6 +220,7 @@ fn record_limit_with_mix(
         assert_eq!(job.track_info(Track::Audio(s)), job.track_info(Track::Mix));
     }
     assert_eq!(job.track_info(Track::Mix).map(|(_, n)| n), Some(units));
+    assert_eq!(job.track_info(Track::SoundMix), None);
     r.pause();
     assert_eq!(r.usage().records(), pinned);
     drop(job);

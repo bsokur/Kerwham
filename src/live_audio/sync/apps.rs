@@ -1,5 +1,5 @@
-//! Generated PCM only. Check the published F8 file through a fresh decoder,
-//! including the gains in the mix and the untouched originals on both channels.
+//! Generated PCM only. Check published F8 and F9 mixes through a fresh decoder,
+//! including the gains and the untouched F8 originals on both channels.
 use super::*;
 use std::{os::windows::process::CommandExt, process::Command};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -114,6 +114,10 @@ fn check(tracks: &[Levels], microphone: [f64; 2], expected: Levels) {
         }
     }
     println!("Maximum foreign / own amplitude {leakage:.6}");
+    check_mix(mix, expected);
+}
+
+fn check_mix(mix: &Levels, expected: Levels) {
     for (bins, targets) in mix.iter().zip(expected) {
         println!("Mix peaks {bins:.1?}");
         for (&actual, target) in bins.iter().zip(targets) {
@@ -124,6 +128,53 @@ fn check(tracks: &[Levels], microphone: [f64; 2], expected: Levels) {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "five generated PCM sources, Media Foundation AAC and local FFmpeg, no device inputs"]
+fn f9_selected_tones() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    let all = [Some(100); 5];
+    let game_discord_app2 = [Some(100), None, Some(100), None, Some(100)];
+    let mic_app1 = [None, Some(100), None, Some(100), None];
+    // Two independent mixes, shared identical mixes, then F9 alone.
+    for (playback, sound, expected) in [
+        (
+            Some(mic_app1),
+            game_discord_app2,
+            [4000., 0., 4000., 0., 4000.],
+        ),
+        (Some(all), all, [2400.; 5]),
+        (None, mic_app1, [0., 6000., 0., 6000., 0.]),
+    ] {
+        println!("F8 {playback:?}, F9 {sound:?}");
+        let mut replay = Replay::new(Limits::default());
+        // F9 can save while still awaiting the first video configuration.
+        let mut format = Format::awaiting_video(KEY, [1920, 1080], [Some([0x11, 0x90]); 3])?
+            .with_application(Source::App1, "Chat.exe")?
+            .with_application(Source::App2, "Talk.exe")?
+            .with_sound_mix()?;
+        if playback.is_some() {
+            format = format.with_mix()?;
+        }
+        replay.start(format, Policy::new(15, 0)?)?;
+        let mut mixer = Mixer::for_saves(playback, Some(sound))?.ok_or(Error::NoAudio)?;
+        let origin = qpc()?;
+        feed_tones(&mut replay, &mut mixer, origin, [12_000.; 2])?;
+        replay.request(Save::SoundMix, Time(origin + PERIOD), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let dir = env::temp_dir().join(format!("kerwham-f9-tones-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let clip = dir.join(replay_writer::save(&dir, &mut job)?);
+        job.finish();
+        let levels = measure(&clip, 0, false);
+        fs::remove_file(clip)?;
+        fs::remove_dir(dir)?;
+        check_mix(&levels?, [expected; 2]);
+        replay.shutdown();
+        assert_eq!(replay.usage().records(), 0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -174,11 +225,6 @@ fn record(
         .with_mix()?;
     replay.start(format, Policy::new(15, 0)?)?;
     let mut mixer = Mixer::new(gains)?;
-    let mut devices = Source::ALL
-        .into_iter()
-        .map(Device::new)
-        .collect::<Result<Vec<_>, _>>()?;
-    devices[Source::Microphone as usize].amplitude = microphone;
     let origin = qpc()?;
     for (index, bytes) in video.frames.iter().enumerate() {
         let start = index as i64 * SECOND / 60;
@@ -186,19 +232,7 @@ fn record(
         let duration = (index as i64 + 1) * SECOND / 60 - start;
         replay.push(Sample::new(KEY, Track::Video, at, at, duration, bytes))?;
     }
-    // Feed 200 ms beyond the video cutoff without draining the AAC encoders.
-    for step in 1..=520 {
-        let horizon = step * PACKET;
-        for device in &mut devices {
-            device.ingest(
-                &mut replay,
-                Some(&mut mixer),
-                origin,
-                horizon,
-                origin + horizon,
-            )?;
-        }
-    }
+    feed_tones(&mut replay, &mut mixer, origin, microphone)?;
     let now = Duration::ZERO;
     replay.request(Save::Video, Time(origin + PERIOD), now)?;
     let mut job = replay.seal(now)?;
@@ -218,5 +252,26 @@ fn record(
     finished(&mut replay, writer)?;
     replay.shutdown();
     assert_eq!(replay.usage().records(), 0);
+    Ok(())
+}
+
+fn feed_tones(
+    replay: &mut Replay,
+    mixer: &mut Mixer,
+    origin: i64,
+    microphone: [f64; 2],
+) -> Result<(), Error> {
+    let mut devices = Source::ALL
+        .into_iter()
+        .map(Device::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    devices[Source::Microphone as usize].amplitude = microphone;
+    // Feed 200 ms beyond the save cutoff without draining the AAC encoders.
+    for step in 1..=520 {
+        let horizon = step * PACKET;
+        for device in &mut devices {
+            device.ingest(replay, Some(mixer), origin, horizon, origin + horizon)?;
+        }
+    }
     Ok(())
 }

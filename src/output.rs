@@ -114,7 +114,7 @@ impl Temp {
     ) -> Result<String, Error> {
         let ext = match job.kind() {
             kerwham::Save::Video => "mp4",
-            kerwham::Save::Audio(_) => "m4a",
+            kerwham::Save::Audio(_) | kerwham::Save::SoundMix => "m4a",
         };
         for n in 0..32 {
             let name = format!("Kerwham-{stamp}-{}-{n}.{ext}", job.id());

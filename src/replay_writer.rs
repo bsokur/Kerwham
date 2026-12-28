@@ -2,7 +2,7 @@
 //! hardware handles, interleave queue, live inputs or publication on failure.
 use crate::{
     Error,
-    mux::{self, AUDIO_LIMIT, Audio, Mux, PLAYBACK_MIX},
+    mux::{self, AUDIO_LIMIT, Audio, Mux, PLAYBACK_MIX, SOUND_MIX},
     output::Temp,
     stop,
     storage::Reservation,
@@ -33,7 +33,7 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
             }
             u32::try_from(count).map_err(|_| Error::Avc)?
         }
-        Save::Audio(_) => 0,
+        Save::Audio(_) | Save::SoundMix => 0,
     };
     let mut tracks = Vec::with_capacity(AUDIO_LIMIT);
     let mix = (
@@ -41,6 +41,12 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
         PLAYBACK_MIX,
         "Playback Mix",
         job.format().has_mix().then_some([0x11, 0x90]),
+    );
+    let sound = (
+        Track::SoundMix,
+        SOUND_MIX,
+        "Sound Mix",
+        job.format().has_sound_mix().then_some([0x11, 0x90]),
     );
     let sources = Source::ALL.map(|s| {
         (
@@ -50,10 +56,11 @@ fn headers(job: &Job) -> Result<(u32, Vec<Audio>), Error> {
             job.format().audio(s),
         )
     });
-    for (track, id, label, asc) in std::iter::once(mix).chain(sources) {
+    for (track, id, label, asc) in [mix, sound].into_iter().chain(sources) {
         let enabled = match job.kind() {
-            Save::Video => asc.is_some(),
+            Save::Video => track != Track::SoundMix && asc.is_some(),
             Save::Audio(chosen) => track == Track::Audio(chosen),
+            Save::SoundMix => track == Track::SoundMix,
         };
         let info = job.track_info(track);
         if enabled != info.is_some() {
@@ -158,6 +165,7 @@ fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
             Track::Video => None,
             Track::Audio(s) => Some(s as u32),
             Track::Mix => Some(PLAYBACK_MIX),
+            Track::SoundMix => Some(SOUND_MIX),
         };
         if let Some(id) = audio_id {
             let (i, header) = output
@@ -236,6 +244,15 @@ mod tests {
         Ok(())
     }
 
+    fn two_seconds_of_silence(replay: &mut Replay, track: Track) -> Test {
+        let tick = |i| i * UNIT * SECOND / RATE;
+        for i in 0..94_i64 {
+            let at = Time(tick(i));
+            replay.push(Sample::new(KEY, track, at, at, tick(i + 1) - at.0, SILENCE))?;
+        }
+        Ok(())
+    }
+
     fn application_audio(replay: &mut Replay, full: bool) -> Test {
         if full {
             audio(replay, 7, 2 * SECOND)?;
@@ -250,12 +267,36 @@ mod tests {
             if !full && track == Track::Audio(Source::App1) {
                 continue;
             }
-            let tick = |i| i * UNIT * SECOND / RATE;
-            for i in 0..94_i64 {
-                let at = Time(tick(i));
-                replay.push(Sample::new(KEY, track, at, at, tick(i + 1) - at.0, SILENCE))?;
-            }
+            two_seconds_of_silence(replay, track)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_f9_publishes_one_verified_sound_mix_without_video_or_originals() -> Test {
+        let dir = std::env::temp_dir().join(format!("kerwham-f9-mix-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], [Some(ASC), Some(ASC), None])?
+                .with_mix()?
+                .with_sound_mix()?,
+            Policy::default(),
+        )?;
+        audio(&mut replay, 3, 2 * SECOND)?;
+        two_seconds_of_silence(&mut replay, Track::Mix)?;
+        two_seconds_of_silence(&mut replay, Track::SoundMix)?;
+        replay.request(Save::SoundMix, Time(2 * SECOND), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let path = dir.join(save(&dir, &mut job)?);
+        job.finish();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("m4a"));
+        let sound = Audio::new(SOUND_MIX, "Sound Mix", 0, 93, ASC)?;
+        mux::verify(fs::File::open(&path)?, 0, &[sound])?;
+        let game = Audio::new(Source::Game as u32, "Game", 0, 93, ASC)?;
+        assert!(mux::verify(fs::File::open(&path)?, 0, &[game]).is_err());
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
         Ok(())
     }
 
@@ -581,12 +622,18 @@ mod tests {
             let mut format = Format::awaiting_video(KEY, quality.size(), [full.then_some(ASC); 3])?
                 .with_application(Source::App2, "Réunion.exe")?;
             if full {
-                format = format.with_application(Source::App1, "Chat.exe")?;
+                format = format
+                    .with_application(Source::App1, "Chat.exe")?
+                    .with_sound_mix()?;
             }
             let mut replay = Replay::new(Limits::default());
             replay.start(format.with_mix()?, Policy::default())?;
             generated_video(&mut replay, quality)?;
             application_audio(&mut replay, full)?;
+            if full {
+                two_seconds_of_silence(&mut replay, Track::SoundMix)?;
+                trial(&mut replay, &dir, Save::SoundMix, 2 * SECOND)?;
+            }
             trial(&mut replay, &dir, Save::Video, 2 * SECOND)?;
             trial(&mut replay, &dir, Save::Audio(Source::App2), 2 * SECOND)?;
         }

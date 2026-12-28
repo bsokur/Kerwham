@@ -70,6 +70,7 @@ impl Replay {
         if reason == Exit::ConfirmedCrash
             && self.policy.grace > 0
             && (self.coverage(Save::Video).is_ok()
+                || self.coverage(Save::SoundMix).is_ok()
                 || Source::ALL
                     .into_iter()
                     .any(|s| self.coverage(Save::Audio(s)).is_ok()))
@@ -171,10 +172,7 @@ impl Replay {
                 }
             }
         }
-        for t in format.audio_tracks() {
-            if matches!(kind, Save::Audio(chosen) if Track::Audio(chosen) != t) {
-                continue;
-            }
+        for t in format.audio_tracks(kind) {
             let track = &self.index.audio[t.slot() - 1];
             let first = track.partition_point(|p| p.end() < start);
             for p in track.range(first..) {

@@ -13,6 +13,38 @@ use std::{
 const MAX_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_EXCLUSIONS: usize = 32;
 const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
+const SOUND_NAMES: [&str; Source::ALL.len()] = ["game", "mic", "discord", "app1", "app2"];
+
+// Keep the original single-source spelling. The enclosing mix(...) makes an
+// incomplete list invalid and prevents older versions from choosing one input.
+fn encode_choice(chosen: [bool; 5]) -> String {
+    let names: Vec<_> = SOUND_NAMES
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(name, selected)| selected.then_some(name))
+        .collect();
+    match names.as_slice() {
+        [one] => (*one).to_owned(),
+        _ => format!("mix({})", names.join(",")),
+    }
+}
+
+fn decode_choice(text: &str) -> Result<[bool; 5], Error> {
+    let names = text
+        .strip_prefix("mix(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
+    let mut chosen = [false; 5];
+    for name in names.split(',') {
+        let slot = SOUND_NAMES.iter().position(|&n| n == name).ok_or(INVALID)?;
+        chosen[slot] = true;
+    }
+    // Require canonical order and reject duplicates or a missing wrapper.
+    if encode_choice(chosen) != text {
+        return Err(INVALID);
+    }
+    Ok(chosen)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CaptureMode {
@@ -48,7 +80,7 @@ pub(crate) struct Settings {
     pub(crate) enabled: [bool; 3],
     pub(crate) remembered: Remembered,
     pub(crate) audio: AudioSettings,
-    pub(crate) chosen: Source,
+    pub(crate) chosen: [bool; 5],
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
     pub(crate) chime: bool,
@@ -69,7 +101,7 @@ impl Settings {
             enabled: [true, false, false],
             remembered: Remembered::default(),
             audio: AudioSettings::default(),
-            chosen: Source::Game,
+            chosen: [true, false, false, false, false],
             folder,
             limit_gib: 0,
             chime: false,
@@ -91,6 +123,11 @@ impl Settings {
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.audio.validate()?;
+        if !self.chosen.contains(&true) {
+            return Err(Error::Settings(
+                "Choose at least one source for audio saves.",
+            ));
+        }
         // Match the WASAPI endpoint buffer, including its terminating NUL.
         // Reject line breaks on write as well as untrusted IDs on read.
         if let Some(id) = &self.remembered.mic_id
@@ -155,6 +192,12 @@ impl Settings {
             .ok_or(Error::Settings("Invalid clips folder name."))
     }
 
+    /// Saved F9 preferences never enable capture or substitute a different input.
+    pub(crate) fn sound_sources(&self) -> [bool; 5] {
+        let enabled = self.audio.enabled(self.enabled);
+        std::array::from_fn(|i| self.chosen[i] && enabled[i])
+    }
+
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
         let sources = self
             .audio
@@ -163,7 +206,13 @@ impl Settings {
             .map(u8::from)
             .sum::<u8>();
         let mixed = crate::live_audio::mix_sources(self.enabled, &self.audio).is_some();
-        let ticks = Policy::new(self.history, self.grace)?.estimate_replay(
+        let estimate = if self.sound_sources().into_iter().filter(|&on| on).count() >= 2 {
+            Policy::estimate_with_sound_mix
+        } else {
+            Policy::estimate_replay
+        };
+        let ticks = estimate(
+            Policy::new(self.history, self.grace)?,
             u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
             sources,
             mixed,
@@ -179,13 +228,7 @@ impl Settings {
 
     pub(crate) fn save(&self, path: &Path) -> Result<(), Error> {
         self.validate()?;
-        let choice = match self.chosen {
-            Source::Game => "game",
-            Source::Microphone => "mic",
-            Source::Discord => "discord",
-            Source::App1 => "app1",
-            Source::App2 => "app2",
-        };
+        let choice = encode_choice(self.chosen);
         // Preserve the v1 representation where it can express the complete
         // policy. Older readers must reject broader consent or any exclusions.
         let extended = self.mode == CaptureMode::Detected || !self.exclusions.is_empty();
@@ -285,14 +328,7 @@ impl Settings {
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
             remembered: Remembered::default(),
             audio: AudioSettings::default(),
-            chosen: match field("choice=")? {
-                "game" => Source::Game,
-                "mic" => Source::Microphone,
-                "discord" => Source::Discord,
-                "app1" => Source::App1,
-                "app2" => Source::App2,
-                _ => return Err(INVALID),
-            },
+            chosen: decode_choice(field("choice=")?)?,
             folder: field("folder=")?.into(),
             limit_gib: 0,
             chime: false,
@@ -603,7 +639,7 @@ mod tests {
         let mut s = Settings::defaults(dir.clone());
         s.audio.discord.mix = true;
         s.audio.discord.volume = 25;
-        s.chosen = Source::App2;
+        s.chosen = Source::ALL.map(|source| source == Source::App2);
         let mut one = AppTrack::selected(Application::fixture("Chat.exe")?);
         one.volume = 45;
         one.mix = true;
@@ -724,6 +760,98 @@ mod tests {
     }
 
     #[test]
+    fn f9_choices_preserve_legacy_names_and_round_trip_every_subset() -> Result<(), Error> {
+        for (source, name) in Source::ALL
+            .into_iter()
+            .zip(["game", "mic", "discord", "app1", "app2"])
+        {
+            let single = Source::ALL.map(|s| s == source);
+            assert_eq!(decode_choice(name)?, single);
+            assert_eq!(encode_choice(single), name);
+        }
+        for mask in 1..32 {
+            let choice = std::array::from_fn(|i| mask & (1 << i) != 0);
+            assert_eq!(decode_choice(&encode_choice(choice))?, choice);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f9_preferences_do_not_grant_or_substitute_recording_sources() -> Result<(), Error> {
+        use crate::identity::Application;
+        let dir = env::temp_dir().join(format!("kerwham-f9-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        assert_eq!(s.sound_sources(), [true, false, false, false, false]);
+        s.chosen = [false, true, true, true, true];
+        s.enabled = [true; 3];
+        s.audio.slots[0] = Some(AppTrack::selected(Application::fixture("Chat.exe")?));
+        assert_eq!(s.sound_sources(), [false, true, true, true, false]);
+        for mode in [CaptureMode::Manual, CaptureMode::Detected] {
+            s.mode = mode;
+            s.save(&file)?;
+            let mut loaded = Settings::load(&file, dir.clone())?;
+            assert_eq!(loaded.chosen, s.chosen);
+            assert_eq!(loaded.enabled, [true, false, false]);
+            assert_eq!(loaded.remembered, Remembered::default());
+            assert_eq!(loaded.sound_sources(), [false; 5]);
+            loaded.enabled[2] = true;
+            assert_eq!(loaded.sound_sources(), [false, false, true, false, false]);
+        }
+        let valid = fs::read_to_string(&file)?;
+        assert!(valid.contains("choice=mix(mic,discord,app1,app2)\n"));
+        s.chosen = [false; 5];
+        assert!(s.save(&file).is_err());
+        assert_eq!(fs::read_to_string(&file)?, valid);
+        for bad in [
+            "",
+            "mix()",
+            "mix(game)",
+            "game,mic",
+            "mix(game,mic",
+            "mix(game,)",
+            "mix(game,,mic)",
+            "mix(game,game)",
+            "mix(mic,game)",
+            "mix(game,other)",
+            "mix(game,mic)\nchoice=discord",
+        ] {
+            let invalid = valid.replace("mix(mic,discord,app1,app2)", bad);
+            fs::write(&file, &invalid)?;
+            assert!(matches!(
+                Settings::load(&file, dir.clone()),
+                Err(Error::Settings(_))
+            ));
+            assert_eq!(fs::read_to_string(&file)?, invalid);
+        }
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn f9_estimate_charges_only_multiple_enabled_choices() -> Result<(), Error> {
+        let mut s = Settings::defaults(env::temp_dir());
+        s.history = 300;
+        // Make packet count the limiting factor so the 15 seconds of extra
+        // F9 packets affect the estimate even after rounding to whole seconds.
+        s.quality = Quality::Custom {
+            height: 720,
+            fps: 60,
+            mbps: 1,
+        };
+        s.enabled = [true; 3];
+        s.chosen = [true, false, false, true, false];
+        assert_eq!(s.estimate_seconds()?, 264);
+        s.chosen[Source::Microphone as usize] = true;
+        assert_eq!(s.estimate_seconds()?, 261);
+        s.audio.microphone.mix = false;
+        assert_eq!(s.estimate_seconds()?, 300);
+        Ok(())
+    }
+
+    #[test]
     fn preferences_round_trip_without_voice_consent() -> Result<(), Error> {
         let dir = env::temp_dir().join(format!("Kerwham-記録-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -758,7 +886,7 @@ mod tests {
         s.audio_key = 11;
         s.enabled = [false, true, true];
         for source in Source::ALL {
-            s.chosen = source;
+            s.chosen = Source::ALL.map(|candidate| candidate == source);
             s.save(&path)?;
             let loaded = Settings::load(&path, env::temp_dir())?;
             assert_eq!(
@@ -791,7 +919,7 @@ mod tests {
         let path = dir.join("settings.v1");
         let mut s = Settings::defaults(dir.clone());
         s.audio.discord.mix = true;
-        s.chosen = Source::Discord;
+        s.chosen = Source::ALL.map(|source| source == Source::Discord);
         s.mode = CaptureMode::Approved;
         // Session toggles alone must never persist a grant.
         s.enabled = [true; 3];

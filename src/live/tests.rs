@@ -51,8 +51,8 @@ fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
         assert!(opt.format(KEY, opt.quality)?.has_mix());
     }
     assert_eq!(
-        (o.video_key, o.audio_key(), o.chosen),
-        (8, Some(9), Source::Game)
+        (o.video_key, o.audio_key(), o.sound_save()),
+        (8, Some(9), Some(Save::Audio(Source::Game)))
     );
     assert_eq!(options("--no-game --discord")?.audio_key(), None);
     assert!(options("--no-game --discord")?.contributors().is_none());

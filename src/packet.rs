@@ -1,5 +1,5 @@
 //! Checked admission and shared allocation lifetime.
-use crate::{Error, SECOND, Time, avc_sample};
+use crate::{Error, SECOND, Save, Time, avc_sample};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -59,7 +59,7 @@ impl Source {
     }
 }
 
-/// One encoded timeline. Only original sources can be selected by F9.
+/// One independently timed encoded stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Track {
     /// Low-delay AVC without presentation reordering.
@@ -68,17 +68,20 @@ pub enum Track {
     Audio(Source),
     /// Derived stereo AAC-LC playback track for video saves only.
     Mix,
+    /// Derived stereo AAC-LC stream for multi-source sound saves only.
+    SoundMix,
 }
 
 impl Track {
-    pub(crate) const AUDIO_COUNT: usize = Source::ALL.len() + 1;
+    pub(crate) const AUDIO_COUNT: usize = Source::ALL.len() + 2;
     pub(crate) const COUNT: usize = 1 + Self::AUDIO_COUNT;
 
     pub(crate) fn slot(self) -> usize {
         match self {
             Self::Video => 0,
             Self::Audio(source) => source as usize + 1,
-            Self::Mix => Self::AUDIO_COUNT,
+            Self::Mix => Source::ALL.len() + 1,
+            Self::SoundMix => Source::ALL.len() + 2,
         }
     }
 }
@@ -114,6 +117,7 @@ pub struct Format {
     audio: [Option<[u8; 2]>; 3],
     applications: [Option<String>; 2],
     mix: bool,
+    sound_mix: bool,
 }
 
 impl Format {
@@ -139,6 +143,7 @@ impl Format {
             audio,
             applications: [None, None],
             mix: false,
+            sound_mix: false,
         })
     }
 
@@ -209,19 +214,52 @@ impl Format {
         self.mix
     }
 
+    /// Enable the dedicated F9 mix, independent of the F8 playback mix.
+    ///
+    /// # Errors
+    /// Returns [Error::Format] if fewer than two original sources are enabled.
+    pub fn with_sound_mix(mut self) -> Result<Self, Error> {
+        if Source::ALL
+            .into_iter()
+            .filter(|&s| self.audio(s).is_some())
+            .count()
+            < 2
+        {
+            return Err(Error::Format);
+        }
+        self.sound_mix = true;
+        Ok(self)
+    }
+
+    /// Whether the producer supplies a separate [Track::SoundMix] for F9.
+    pub fn has_sound_mix(&self) -> bool {
+        self.sound_mix
+    }
+
     pub(crate) fn configured(&self, avcc: &[u8]) -> Result<Self, Error> {
         let mut format = Self::new(self.key, self.size, avcc, self.audio)?;
         format.applications.clone_from(&self.applications);
         format.mix = self.mix;
+        format.sound_mix = self.sound_mix;
         Ok(format)
     }
 
-    pub(crate) fn audio_tracks(&self) -> impl Iterator<Item = Track> + '_ {
+    pub(crate) fn audio_tracks(&self, kind: Save) -> impl Iterator<Item = Track> + '_ {
         Source::ALL
             .into_iter()
             .filter(|&s| self.audio(s).is_some())
             .map(Track::Audio)
             .chain(self.mix.then_some(Track::Mix))
+            .chain(self.sound_mix.then_some(Track::SoundMix))
+            .filter(move |&track| kind.includes(track))
+    }
+
+    pub(crate) fn check_save(&self, kind: Save) -> Result<(), Error> {
+        match kind {
+            Save::Audio(source) if self.audio(source).is_none() => Err(Error::Disabled),
+            Save::SoundMix if !self.sound_mix => Err(Error::Disabled),
+            _ => Ok(()),
+        }
     }
 
     /// Required session and format identity.
@@ -272,7 +310,8 @@ impl Format {
             }
             Track::Audio(source) if self.audio(source).is_none() => Err(Error::Disabled),
             Track::Mix if !self.mix => Err(Error::Disabled),
-            Track::Audio(_) | Track::Mix => {
+            Track::SoundMix if !self.sound_mix => Err(Error::Disabled),
+            Track::Audio(_) | Track::Mix | Track::SoundMix => {
                 // Adjacent cumulative sample positions differ by either rounded width.
                 if !matches!(sample.duration, 213_333 | 213_334) {
                     return Err(Error::Clock);

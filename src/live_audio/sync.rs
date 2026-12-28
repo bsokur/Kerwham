@@ -102,7 +102,7 @@ impl Device {
                 &pcm,
                 mixer.as_deref_mut(),
                 |track, pts, duration, bytes| {
-                    self.units += u64::from(track != Track::Mix);
+                    self.units += u64::from(matches!(track, Track::Audio(_)));
                     let t = Time(pts);
                     replay.push(Sample::new(KEY, track, t, t, duration, bytes))?;
                     Ok(())

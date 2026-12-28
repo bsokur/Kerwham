@@ -1,6 +1,6 @@
 //! Time and capacity policy. Coverage is measured from finalized packets.
 
-use crate::{Error, SECOND, Source, Time};
+use crate::{Error, SECOND, Source, Time, Track};
 
 /// The requested history and the recovery window after a confirmed crash.
 #[derive(Clone, Copy, Debug)]
@@ -20,8 +20,9 @@ impl Default for Policy {
 impl Policy {
     /// AAC-LC bitrate of each independent input, in bits per second.
     pub const SOURCE_BPS: u32 = 128_000;
-    /// Higher bitrate for the combined playback track, in bits per second.
+    /// Bitrate of each combined track, in bits per second.
     pub const MIX_BPS: u32 = 160_000;
+    pub(crate) const SOUND_HISTORY: i64 = 15 * SECOND;
 
     /// Choose history and crash grace in whole seconds. Zero grace disables freezing.
     ///
@@ -69,9 +70,38 @@ impl Policy {
         fps: u32,
         limits: crate::Limits,
     ) -> Result<i64, Error> {
+        self.estimate_capacity(mbps, sources, mix, false, fps, limits)
+    }
+
+    /// Estimate replay history with a dedicated 15-second F9 stream. The
+    /// optional F8 playback mix, when enabled, spans the full video history.
+    ///
+    /// # Errors
+    /// As for [Self::estimate_replay], requiring at least two original sources.
+    pub fn estimate_with_sound_mix(
+        self,
+        mbps: u8,
+        sources: u8,
+        mix: bool,
+        fps: u32,
+        limits: crate::Limits,
+    ) -> Result<i64, Error> {
+        self.estimate_capacity(mbps, sources, mix, true, fps, limits)
+    }
+
+    fn estimate_capacity(
+        self,
+        mbps: u8,
+        sources: u8,
+        mix: bool,
+        sound_mix: bool,
+        fps: u32,
+        limits: crate::Limits,
+    ) -> Result<i64, Error> {
         if !(1..=20).contains(&mbps)
             || usize::from(sources) > Source::ALL.len()
             || (mix && sources == 0)
+            || (sound_mix && sources < 2)
             || !matches!(fps, 30 | 60)
         {
             return Err(Error::Settings);
@@ -79,21 +109,55 @@ impl Policy {
         let tracks = sources + u8::from(mix);
         let audio = u32::from(sources) * Self::SOURCE_BPS + u32::from(mix) * Self::MIX_BPS;
         let bps = i64::from(mbps) * 1_000_000 + i64::from(audio);
-        let bytes = limits.bytes() as i64 * 8 * SECOND / bps;
+        // All streams grow together for 15 seconds. Beyond that point F9
+        // replaces old packets and consumes a fixed share of each budget.
+        let capacity = |budget: i64, rate: i64, f9_rate: i64| {
+            let extra = if sound_mix { f9_rate } else { 0 };
+            let initial = budget * SECOND / (rate + extra);
+            if initial <= Self::SOUND_HISTORY {
+                initial
+            } else {
+                (budget * SECOND - Self::SOUND_HISTORY * extra) / rate
+            }
+        };
+        let bytes = capacity(limits.bytes() as i64 * 8, bps, i64::from(Self::MIX_BPS));
         // One video packet per frame, one AAC packet per 1,024 sample frames.
-        let packets = limits.records() as i64 * SECOND * 1024
-            / (i64::from(fps) * 1024 + i64::from(tracks) * 48_000);
+        let packets = capacity(
+            limits.records() as i64 * 1024,
+            i64::from(fps) * 1024 + i64::from(tracks) * 48_000,
+            48_000,
+        );
         Ok(self.history.min(bytes).min(packets))
     }
 }
 
-/// The two operations compete for a single writer.
+/// Video and sound saves compete for a single writer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Save {
-    /// H.264 plus every enabled track.
+    /// H.264 plus enabled originals and the optional playback mix.
     Video,
     /// Up to 15 seconds of one enabled AAC source.
     Audio(Source),
+    /// Up to 15 seconds of the dedicated F9 mix.
+    SoundMix,
+}
+
+impl Save {
+    /// F9 consumes one encoded stream even when several inputs are selected.
+    pub(crate) fn sound_track(self) -> Option<Track> {
+        match self {
+            Self::Video => None,
+            Self::Audio(source) => Some(Track::Audio(source)),
+            Self::SoundMix => Some(Track::SoundMix),
+        }
+    }
+
+    pub(crate) fn includes(self, track: Track) -> bool {
+        match self.sound_track() {
+            Some(chosen) => track == chosen,
+            None => track != Track::SoundMix,
+        }
+    }
 }
 
 /// Why the actual interval falls short of the requested interval.
