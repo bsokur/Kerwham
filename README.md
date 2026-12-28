@@ -108,7 +108,9 @@ $archive = (Resolve-Path -LiteralPath (Read-Host 'Path to the full shared .7z'))
 $package | Format-List Path,Hash
 ```
 
-The builder compiles an allowlisted source snapshot of `HEAD` and writes a new ZIP under `target\portable`. The ZIP includes the recorder, editor, optional-build setup tool, matching sources, instructions, notices and a SHA-256 manifest. Send the original ZIP. The extracted folder after setup also contains third-party binaries. Omit `-Video` for generated audio and editor checks without the GPU encoder.
+The builder compiles the selected source files from `HEAD` and writes a new ZIP under `target\portable`. It includes the recorder, editor, setup tool, matching sources, instructions, notices and a SHA-256 manifest. Send the original ZIP. The extracted folder after setup also contains third-party binaries. Omit `-Video` for generated audio and editor checks without the GPU encoder.
+
+The [portable beta report](evidence/PortableBeta.md) includes the tested ZIP checksum, clean-folder results and remaining release checks.
 
 ## Build
 
