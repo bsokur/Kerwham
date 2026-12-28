@@ -307,9 +307,110 @@ fn sample_position(t: i64, origin: i64) -> Result<i64, Error> {
     .map_err(|_| Error::Clock)
 }
 
+// Three 1,024-frame blocks at 48 kHz span exactly 64 ms (no fractional
+// QPC tick) and 1,024 bytes at the source bitrate. Keep the first cycle
+// produced by this very transform, leaving its real lookahead intact.
+const PERIOD: usize = 3;
+const SPAN: i64 = BLOCK as i64 * PERIOD as i64 * SECOND / RATE;
+const BYTES: usize = (kerwham::Policy::SOURCE_BPS as i64 * SPAN / SECOND / 8) as usize;
+
+#[derive(Default)]
+struct Silence {
+    units: Vec<(i64, i64, Box<[u8]>)>,
+    phase: usize,
+}
+
+struct AppEncoder {
+    codec: aac::Encoder,
+    silence: Option<Silence>,
+    shift: i64,
+}
+
+impl AppEncoder {
+    fn new() -> Result<Self, Error> {
+        Ok(Self {
+            codec: aac::Encoder::new()?,
+            silence: Some(Silence::default()),
+            shift: 0,
+        })
+    }
+
+    fn push(
+        &mut self,
+        track: Track,
+        origin: i64,
+        pcm: Option<&[i16; 2048]>,
+        emit: &mut impl FnMut(Track, i64, i64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if pcm.is_some() {
+            // Once assigned (including app restarts) always encode the real
+            // timeline. Advance a partial cycle of already emitted silence
+            // so the resumed native stream has the same fractional phase.
+            if let Some(cache) = self.silence.take() {
+                for _ in 0..cache.phase {
+                    let mut count = 0;
+                    self.codec.push(&[0; 2048], |_, _| count += 1)?;
+                    if count != 1 {
+                        return Err(Error::NoAudio);
+                    }
+                }
+            }
+        } else if let Some(cache) = &mut self.silence {
+            if cache.units.len() == PERIOD {
+                let (pts, duration, bytes) = &cache.units[cache.phase];
+                let offset = self.shift.checked_add(SPAN).ok_or(Error::Clock)?;
+                emit(
+                    track,
+                    pts.checked_add(offset).ok_or(Error::Clock)?,
+                    *duration,
+                    bytes,
+                )?;
+                cache.phase = (cache.phase + 1) % PERIOD;
+                if cache.phase == 0 {
+                    self.shift = offset;
+                }
+                return Ok(());
+            }
+            // A different transform can buffer or packetize differently.
+            // Fall back to continuous encoding unless, after priming, each
+            // push returns one unit and a cycle has the expected size.
+            let before = cache.units.len();
+            let mut count = 0;
+            encode(
+                &mut self.codec,
+                track,
+                origin,
+                &[0; 2048],
+                &mut |t, p, d, bytes| {
+                    count += 1;
+                    if count == 1 && bytes.len() <= BYTES {
+                        cache.units.push((p, d, bytes.into()));
+                    }
+                    emit(t, p, d, bytes)
+                },
+            )?;
+            if (before != 0 || count != 0) && (count != 1 || cache.units.len() == before)
+                || cache.units.len() == PERIOD
+                    && cache.units.iter().map(|u| u.2.len()).sum::<usize>() != BYTES
+            {
+                self.silence = None;
+            }
+            return Ok(());
+        }
+        let start = origin.checked_add(self.shift).ok_or(Error::Clock)?;
+        encode(
+            &mut self.codec,
+            track,
+            start,
+            pcm.unwrap_or(&[0; 2048]),
+            emit,
+        )
+    }
+}
+
 pub(super) struct Apps {
     shared: Arc<Shared>,
-    encoders: Vec<aac::Encoder>,
+    encoders: Vec<AppEncoder>,
     next: i64,
     reported_full: bool,
     reported_error: bool,
@@ -321,7 +422,7 @@ impl Apps {
     pub(super) fn start(config: Config, mixer: &mut Mixer) -> Result<Self, Error> {
         let encoders = Source::AUTOMATIC
             .into_iter()
-            .map(|_| aac::Encoder::new())
+            .map(|_| AppEncoder::new())
             .collect::<Result<_, _>>()?;
         mixer.reserve_apps();
         let shared = Arc::new(Shared {
@@ -393,21 +494,24 @@ impl Apps {
             }
             for (i, source) in Source::AUTOMATIC.into_iter().enumerate() {
                 let mut pcm = [0; 2048];
-                let name = {
+                let (assigned, name) = {
                     let mut port = self.shared.ports[i].lock().map_err(|_| Error::NoAudio)?;
-                    port.take(&mut pcm);
-                    port.label.take()
+                    if port.assigned {
+                        port.take(&mut pcm);
+                    } else {
+                        port.next += BLOCK as i64;
+                    }
+                    (port.assigned, port.label.take())
                 };
                 if let Some(name) = name {
                     post(send, Message::Assigned(source, name))?;
                     mixer.assign_app(source);
                 }
                 let mut emit = |t, p, d, bytes: &[u8]| enqueue(send, t, p, d, bytes);
-                encode(
-                    &mut self.encoders[i],
+                self.encoders[i].push(
                     Track::Audio(source),
                     self.shared.origin,
-                    &pcm,
+                    assigned.then_some(&pcm),
                     &mut emit,
                 )?;
                 mixer.push(source, self.shared.origin, &pcm, &mut emit)?;
@@ -431,6 +535,134 @@ impl Drop for Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Probe {
+        boundaries: Vec<(Track, i64, i64)>,
+        adts: Vec<u8>,
+    }
+
+    impl Probe {
+        fn add(&mut self, t: Track, p: i64, d: i64, unit: &[u8]) -> Result<(), Error> {
+            self.boundaries.push((t, p, d));
+            // Test-only ADTS framing for raw AAC-LC, stereo, 48 kHz.
+            let len = unit.len() + 7;
+            assert!(!unit.is_empty() && len < (1 << 13));
+            self.adts.extend_from_slice(&[
+                0xff,
+                0xf1,
+                0x4c,
+                0x80 | (len >> 11) as u8,
+                (len >> 3) as u8,
+                ((len << 5) as u8) | 0x1f,
+                0xfc,
+            ]);
+            self.adts.extend_from_slice(unit);
+            Ok(())
+        }
+
+        fn onsets(&self, start: usize) -> Result<[[usize; 2]; 2], Error> {
+            use std::{
+                io::Write,
+                os::windows::process::CommandExt,
+                process::{Command, Stdio},
+            };
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let mut child = Command::new(PathBuf::from(env!("KERWHAM_TOOLS")).join("ffmpeg.exe"))
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .args([
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-err_detect",
+                    "explode",
+                    "-protocol_whitelist",
+                    "pipe",
+                    "-f",
+                    "aac",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut pipe = child.stdin.take().ok_or(Error::NoAudio)?;
+            let decoded = thread::scope(|s| {
+                let writer = s.spawn(move || pipe.write_all(&self.adts));
+                let output = child.wait_with_output()?;
+                writer.join().map_err(|_| Error::NoAudio)??;
+                Ok::<_, Error>(output)
+            })?;
+            assert!(decoded.status.success() && decoded.stderr.is_empty());
+            assert_eq!(decoded.stdout.len(), self.boundaries.len() * BLOCK * 4);
+            let frames = decoded.stdout.as_chunks::<4>().0;
+            assert!(frames[..(start - 2) * BLOCK].iter().all(|f| *f == [0; 4]));
+            let mut hits = [[0; 2]; 2];
+            for (pair, at) in hits.iter_mut().zip([start, start + 20]) {
+                for (onset, channel) in pair.iter_mut().zip([0, 2]) {
+                    *onset = frames[(at - 1) * BLOCK..(at + 1) * BLOCK]
+                        .iter()
+                        .position(|f| {
+                            i16::from_le_bytes([f[channel], f[channel + 1]]).unsigned_abs() > 6000
+                        })
+                        .ok_or(Error::NoAudio)?;
+                }
+            }
+            Ok(hits)
+        }
+    }
+
+    #[test]
+    #[ignore = "uses Windows AAC and FFmpeg with generated PCM only"]
+    fn late_assignment_preserves_native_priming_and_every_packet_boundary() -> Result<(), Error> {
+        let track = Track::Audio(Source::App1);
+        let origin = 123_456_789;
+        // Start before warmup, then after many cycles at each possible
+        // phase. A second pulse after silence models an app restart.
+        for start in [0, 1, 3, 300, 301, 302] {
+            let mut reference = aac::Encoder::new()?;
+            let mut lane = AppEncoder::new()?;
+            let mut expected = Probe::default();
+            let mut actual = Probe::default();
+            for n in 0..start + 35 {
+                let mut pcm = [0; 2048];
+                if (start..start + 8).contains(&n) || (start + 20..start + 25).contains(&n) {
+                    for (j, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        let angle = std::f64::consts::TAU * (j + n * BLOCK) as f64 / 48.;
+                        pair.fill((12_000. * angle.cos()) as i16);
+                    }
+                }
+                encode(
+                    &mut reference,
+                    track,
+                    origin,
+                    &pcm,
+                    &mut |t, p, d, bytes| expected.add(t, p, d, bytes),
+                )?;
+                lane.push(
+                    track,
+                    origin,
+                    (n >= start).then_some(&pcm),
+                    &mut |t, p, d, unit| actual.add(t, p, d, unit),
+                )?;
+                assert_eq!(actual.boundaries.len(), expected.boundaries.len());
+                if n >= start {
+                    assert!(lane.silence.is_none());
+                }
+            }
+            assert_eq!(actual.boundaries, expected.boundaries);
+            assert_eq!(lane.shift > 0, start >= 300);
+            if start >= 300 {
+                assert_eq!(actual.onsets(start)?, expected.onsets(start)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn app_clock_preserves_late_starts_and_clears_pcm_after_wrap() -> Result<(), Error> {
