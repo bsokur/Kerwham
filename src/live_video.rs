@@ -21,17 +21,25 @@ thread_local! {
 }
 
 const QUIET: i64 = SECOND / 10;
-const POLL: Duration = Duration::from_millis(1);
+// A frame or a notification-window message interrupts the wait. Bound the
+// fallback below one nominal WASAPI packet for local audio, MFT output,
+// desktop commands, cancellation and the static-window heartbeat.
+const SERVICE_MS: u32 = 8;
 
 // The compositor can deliver a frame before its scheduled presentation.
 // Keep at most that one owned image for up to two nominal frame periods.
-fn scheduled(pts: i64, now: i64, fps: u32) -> Result<bool, Error> {
-    if pts.saturating_sub(now) > 2 * SECOND / i64::from(fps) {
-        return Err(Error::ReplayTiming(Fault::VideoLead(
-            pts.saturating_sub(now),
-        )));
+fn presentation_delay(pts: i64, now: i64, fps: u32) -> Result<Option<Duration>, Error> {
+    let lead = pts.saturating_sub(now);
+    if lead > 2 * SECOND / i64::from(fps) {
+        return Err(Error::ReplayTiming(Fault::VideoLead(lead)));
     }
-    Ok(pts > now)
+    if lead <= 0 {
+        return Ok(None);
+    }
+    // At most two seconds of positive 100 ns ticks, even at 1 fps.
+    Ok(Some(
+        Duration::from_nanos(lead as u64 * 100).min(Duration::from_millis(u64::from(SERVICE_MS))),
+    ))
 }
 
 // Count eligible raw updates only. Pacing drops and static heartbeats
@@ -265,9 +273,10 @@ pub(crate) fn run(
             let now = crate::qpc()?;
             clock.check_progress(now)?;
             if let Some(pts) = update {
-                if scheduled(pts, now, clock.fps)? {
+                if let Some(delay) = presentation_delay(pts, now, clock.fps)? {
                     deferred = Some(pts);
-                    std::thread::sleep(POLL);
+                    // A new image cannot replace this one until presentation.
+                    std::thread::sleep(delay);
                     continue;
                 }
                 if !clock.update(pts, now)? {
@@ -279,7 +288,7 @@ pub(crate) fn run(
                     continue;
                 }
             } else if !clock.heartbeat(now, heartbeat.get()) {
-                std::thread::sleep(POLL);
+                gate.wait(SERVICE_MS)?;
                 continue;
             } else {
                 // An empty pool alone is insufficient. Revalidate the original
@@ -293,7 +302,7 @@ pub(crate) fn run(
                 if update.is_some() {
                     stats.skips += 1;
                 }
-                std::thread::sleep(POLL);
+                std::thread::sleep(Duration::from_millis(1));
                 continue;
             };
             converter.convert(input.texture(), input.subresource())?;
@@ -349,13 +358,20 @@ mod tests {
     fn early_compositor_delivery_preserves_scheduled_pts() -> Result<(), Error> {
         let mut clock = Cadence::new(SECOND, 60);
         let pts = SECOND + 51_852;
-        assert!(scheduled(pts, SECOND, clock.fps)?);
-        assert!(!scheduled(pts, pts, clock.fps)?);
+        assert_eq!(
+            presentation_delay(pts, SECOND, clock.fps)?,
+            Some(Duration::from_nanos(5_185_200))
+        );
+        assert_eq!(
+            presentation_delay(SECOND + SECOND / 60, SECOND, clock.fps)?,
+            Some(Duration::from_millis(8))
+        );
+        assert_eq!(presentation_delay(pts, pts, clock.fps)?, None);
         assert!(clock.update(pts, pts)?);
         assert_eq!(clock.submit(pts)?, 0);
         assert_eq!(clock.absolute(0)?, pts);
         assert!(matches!(
-            scheduled(i64::MAX, SECOND, clock.fps),
+            presentation_delay(i64::MAX, SECOND, clock.fps),
             Err(Error::ReplayTiming(Fault::VideoLead(_)))
         ));
         assert!(!clock.update(pts, pts)?);

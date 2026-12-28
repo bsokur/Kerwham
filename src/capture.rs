@@ -1,5 +1,5 @@
-//! Poll a three-frame free-threaded pool on the sole MTA media owner.
-//! Only source closure is a callback. It never enters D3D or retains a native frame.
+//! Drain a three-frame free-threaded pool on the sole MTA media owner.
+//! Callbacks only signal the gate. They never enter D3D or retain a frame.
 mod retire;
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     gpu::Converter,
     picker::{self, Source},
     quality::Profile,
-    stop::{self, Gate},
+    stop::{self, Gate, Notice},
     timing::{Clock, Decision},
 };
 use std::{
@@ -339,6 +339,28 @@ pub(crate) fn retired(work: Result<(), Error>, cleanup: Result<(), Error>) -> Re
     cleanup.and(work)
 }
 
+/// Closed is already registered. Revoke both successful registrations and
+/// retire admitted visits even if the second registration or removal fails.
+fn with_notifications(
+    gate: &Gate,
+    arrival: windows::core::Result<Option<i64>>,
+    remove_arrival: impl FnOnce(i64) -> windows::core::Result<()>,
+    remove_closed: impl FnOnce() -> windows::core::Result<()>,
+    run: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (token, result) = match arrival {
+        Ok(token) => (token, run()),
+        Err(e) => (None, Err(e.into())),
+    };
+    gate.stop();
+    let frames = token.map(remove_arrival).transpose();
+    let closed = remove_closed();
+    gate.retire();
+    frames?;
+    closed?;
+    result.and(check(gate))
+}
+
 fn session(
     source: &Source,
     device: &IDirect3DDevice,
@@ -370,18 +392,26 @@ fn session(
         windows::core::Type::from_abi(raw)?
     };
     let result = (|| {
+        let gate = Arc::new(Gate::new()?);
         let session = pool.CreateCaptureSession(source.item())?;
-        let gate = Arc::new(Gate::default());
         let callback = Arc::clone(&gate);
         let token = source.item().Closed(&TypedEventHandler::new(move |_, _| {
-            // Atomic operations only. No user data, panicking arithmetic or borrowed stack.
-            callback.source_closed();
-            Ok(())
+            callback.signal(Notice::Closed)
         }));
         let result = match token {
             Err(e) => Err(e.into()),
             Ok(token) => {
-                let active = (|| {
+                let arrival = match mode {
+                    Mode::VideoOnly => Ok(None),
+                    Mode::Replay => {
+                        let callback = Arc::clone(&gate);
+                        pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+                            callback.signal(Notice::Frame)
+                        }))
+                        .map(Some)
+                    }
+                };
+                let active = || {
                     source.check()?;
                     check(&gate)?;
                     session.SetIsCursorCaptureEnabled(false)?;
@@ -414,11 +444,14 @@ fn session(
                     }
                     session.StartCapture()?;
                     run(&pool, &gate)
-                })();
-                gate.stop();
-                let revoked = source.item().RemoveClosed(token);
-                gate.retire();
-                retired(active, revoked.map_err(Error::from)).and(check(&gate))
+                };
+                with_notifications(
+                    &gate,
+                    arrival,
+                    |id| pool.RemoveFrameArrived(id),
+                    || source.item().RemoveClosed(token),
+                    active,
+                )
             }
         };
         retired(result, retire::close(&session))
@@ -495,4 +528,64 @@ pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(
         })
         .and_then(|()| pipeline.drain());
     retired(result, pipeline.encoder.close().map_err(Error::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn failed_frame_subscription_revokes_closed_without_starting_capture() -> Result<(), Error> {
+        let gate = Gate::new()?;
+        let closed = Cell::new(false);
+        let frames = Cell::new(false);
+        let started = Cell::new(false);
+        let result = with_notifications(
+            &gate,
+            Err(E_FAIL.into()),
+            |_| {
+                frames.set(true);
+                Ok(())
+            },
+            || {
+                closed.set(true);
+                Ok(())
+            },
+            || {
+                started.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Windows(_))));
+        assert!(closed.get());
+        assert!(!frames.get());
+        assert!(!started.get());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_revocation_failure_still_retires_closed_and_prevents_recovery() -> Result<(), Error> {
+        let gate = Gate::new()?;
+        let closed = Cell::new(false);
+        let result = with_notifications(
+            &gate,
+            Ok(Some(42)),
+            |id| {
+                assert_eq!(id, 42);
+                gate.signal(Notice::Closed)?;
+                Err(E_FAIL.into())
+            },
+            || {
+                closed.set(true);
+                Ok(())
+            },
+            || Err(picker::Error::ItemClosed.into()),
+        );
+        assert!(matches!(result, Err(Error::Windows(_))));
+        assert!(closed.get());
+        assert!(!gate.lost());
+        Ok(())
+    }
 }
