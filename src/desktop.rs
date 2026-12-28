@@ -968,7 +968,9 @@ impl App {
             (0, "", false),
             (QUIT, "Quit Kerwham", true),
         ])?;
-        if let Some(id) = choice {
+        if let Some(id) = choice
+            && self.form.command_allowed(id, None)
+        {
             self.command(id)?;
         }
         Ok(())

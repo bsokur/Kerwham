@@ -4,6 +4,8 @@
 pub(super) mod choices;
 mod dropdown;
 mod layout;
+#[cfg(test)]
+mod tests;
 use super::*;
 use choices::{ID as DROPDOWN, repeated_activation};
 pub(super) use layout::{fields, number_box};
@@ -56,7 +58,6 @@ pub(super) fn visible_in_mode(id: u16, system: bool) -> bool {
 pub(super) const CLASS: PCWSTR = w!("Kerwham.Settings.1");
 pub(super) const COMMAND: u32 = WM_APP + 1;
 pub(super) const REOPEN: u32 = WM_APP + 2;
-const RESTORE: u32 = WM_APP + 3;
 const POPUP: u32 = WM_APP + 4;
 const CHECK_TRAY: u32 = WM_APP + 5;
 pub(super) const INSPECT: u32 = WM_APP + 6;
@@ -66,6 +67,8 @@ thread_local! {
     // Never allow a discovery hint to overtake a privacy stop.
     static SUSPENDED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static INSPECTION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static RESTORE_TRAY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static GENERATION:std::cell::Cell<isize>=const{std::cell::Cell::new(0)};
 }
 
 fn layout_dpi(hwnd: HWND) -> i32 {
@@ -197,7 +200,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 if lp.0 != 0 && (code == BN_CLICKED || (code == EN_CHANGE && number_field(id))) {
-                    post(COMMAND, usize::from(id));
+                    let _ = GENERATION.try_with(|generation| {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            COMMAND,
+                            WPARAM(id.into()),
+                            LPARAM(generation.get()),
+                        );
+                    });
                 }
             }
             tray::CALLBACK if (lp.0 as u32 >> 16) == 1 => match lp.0 as u16 as u32 {
@@ -209,7 +219,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 _ => {}
             },
             n if n >= 0xc000 && EXPLORER.try_with(|m| m.get() == n).unwrap_or(false) => {
-                post(RESTORE, 0)
+                // A shell dialog may consume the wakeup. Retain the work
+                // until the main loop can safely borrow the tray again.
+                let _ = RESTORE_TRAY.try_with(|pending| pending.set(true));
+                post(WM_NULL, 0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -284,6 +297,8 @@ impl Form {
             EXPLORER.set(restart);
             INSPECTION.set(false);
             SUSPENDED.set(false);
+            RESTORE_TRAY.set(false);
+            GENERATION.set(0);
             let mut work = RECT::default();
             SystemParametersInfoW(
                 SPI_GETWORKAREA,
@@ -569,14 +584,62 @@ impl Form {
         }
         Ok(())
     }
+    fn privacy_pending(&self) -> bool {
+        // A posted lock can sit behind a click and a benign session change.
+        // Check on admission only. Bound each burst like the recorder MTA.
+        if SUSPENDED.get() {
+            return true;
+        }
+        let mut message = MSG::default();
+        // SAFETY: dispatch only this STA's session and power notifications.
+        // WM_QUIT bypasses filters and must reach the outer loop.
+        unsafe {
+            for id in [WM_WTSSESSION_CHANGE, WM_POWERBROADCAST] {
+                for n in 0..16 {
+                    if !PeekMessageW(&mut message, Some(self.hwnd), id, id, PM_REMOVE).as_bool() {
+                        break;
+                    }
+                    if message.message == WM_QUIT {
+                        PostQuitMessage(message.wParam.0 as i32);
+                        return true;
+                    }
+                    DispatchMessageW(&message);
+                    if n == 15 {
+                        // An unexamined backlog cannot authorize capture.
+                        SUSPENDED.set(true);
+                    }
+                    if SUSPENDED.get() {
+                        return true;
+                    }
+                }
+            }
+        }
+        SUSPENDED.get()
+    }
+
+    // Pause and Resume share a button. A pause queued before a lock must not
+    // turn into a fresh resume when the owner disarms the watcher first.
+    pub(super) fn command_allowed(&self, id: u16, posted: Option<isize>) -> bool {
+        !matches!(id, START | RESUME | VIDEO | AUDIO)
+            || (posted.is_none_or(|generation| generation == GENERATION.get())
+                && !self.privacy_pending())
+    }
+
     pub(super) fn next(&self) -> Result<Action, Error> {
         let mut msg = MSG::default();
         loop {
             if SUSPENDED.replace(false) {
                 INSPECTION.set(false);
+                GENERATION.set(GENERATION.get().wrapping_add(1));
                 return Ok(Action::Suspend);
             }
+            if RESTORE_TRAY.replace(false) {
+                return Ok(Action::Restore);
+            }
             if INSPECTION.replace(false) {
+                if self.privacy_pending() {
+                    continue;
+                }
                 return Ok(Action::Inspect);
             }
             // SAFETY: this thread owns the queue and its stack MSG. Dispatch
@@ -590,17 +653,30 @@ impl Form {
                 if msg.hwnd == self.hwnd {
                     match msg.message {
                         REOPEN => return Ok(Action::Show),
-                        COMMAND => return Ok(Action::Command(msg.wParam.0 as u16)),
-                        RESTORE => return Ok(Action::Restore),
+                        COMMAND => {
+                            let id = msg.wParam.0 as u16;
+                            if self.command_allowed(id, Some(msg.lParam.0)) {
+                                return Ok(Action::Command(id));
+                            }
+                            continue;
+                        }
                         CHECK_TRAY => return Ok(Action::Hide),
                         INSPECT => {
                             INSPECTION.set(true);
                             continue;
                         }
+                        // GetMessage can deliver a sent privacy notification
+                        // before returning a queued menu or timer message.
+                        POPUP | WM_TIMER if SUSPENDED.get() => continue,
                         POPUP => return Ok(Action::Menu),
                         WM_TIMER if msg.wParam.0 == 1 => return Ok(Action::Tick),
                         WM_TIMER if msg.wParam.0 == 2 => return Ok(Action::Measure),
-                        WM_TIMER if msg.wParam.0 == 3 => return Ok(Action::Settled),
+                        WM_TIMER if msg.wParam.0 == 3 => {
+                            if self.privacy_pending() {
+                                continue;
+                            }
+                            return Ok(Action::Settled);
+                        }
                         _ => {}
                     }
                 }
@@ -650,6 +726,9 @@ impl Form {
                         && GetParent(msg.hwnd).ok() == Some(self.hwnd)
                     {
                         let id = GetDlgCtrlID(msg.hwnd) as u16;
+                        if !self.command_allowed(id, None) {
+                            continue;
+                        }
                         return Ok(Action::Command(if number_field(id) { APPLY } else { id }));
                     }
                 }

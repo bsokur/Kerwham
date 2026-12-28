@@ -40,15 +40,14 @@ impl Dropdown {
         let owner = app.form.hwnd;
         self.track(
             owner,
-            || SUSPENDED.get(),
+            || SUSPENDED.get() || RESTORE_TRAY.get(),
             |msg, focused| {
                 // The watcher coalesces discovery until we handle this hint or suspend.
                 if msg.hwnd == owner && msg.message == INSPECT {
                     INSPECTION.set(true);
                     return Ok(Route::Handled);
                 }
-                if msg.hwnd == owner
-                    && matches!(msg.message, COMMAND | REOPEN | RESTORE | POPUP | CHECK_TRAY)
+                if msg.hwnd == owner && matches!(msg.message, COMMAND | REOPEN | POPUP | CHECK_TRAY)
                 {
                     return Ok(Route::Defer);
                 }
