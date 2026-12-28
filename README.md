@@ -129,7 +129,9 @@ After the [Windows build](#windows-diagnostic), launch `target\release\kerwham.e
 Start-Process .\target\release\kerwham.exe
 ```
 
-1. Choose a history length from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track and any playback mix. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
+The status strip shows whether capture is off, recording or frozen. The capture controls, clips folder and **Open gallery** stay visible on all six tabs. Use **Ctrl+Tab** and **Ctrl+Shift+Tab** to change tabs without losing edits. **Tab** moves between controls. Switches show **On** or **Off**, and a down arrow opens a menu. See the [Settings checks and timings](evidence/M3.md#settings-redesign).
+
+1. In **Recording**, set **Replay length** from 15 to 300 seconds. **Advanced** offers Standard (1080p60 at 10 Mb/s), Economy (720p30 at 4 Mb/s) and Custom (720p or 1080p, 30 or 60 fps, 1–20 Mb/s). The estimate includes each enabled audio track and any playback mix. The live status shows playable history. All modes require hardware H.264 on the capture GPU.
 2. Review **Audio tracks**. Game audio includes in-game voices. Choose a microphone or opt into desktop Discord only with consent. Turn off every track for video only. **Save sound from** chooses one track. If it is off, sound saving is disabled.
 3. Select **Choose window** to start the Windows picker. If Windows leaves the picker window in the background, click it within 30 seconds. Select one visible SDR window. Keep it visible at the same size. Canceling leaves capture off.
 4. Use **Save clip** (F8) for MP4 or **Save sound** (F9) for up to 15 seconds of M4A. Change the keys independently from F1 through F11. If a shortcut is taken, use the buttons or right-click the mint **K** in the notification area. **Open folder** shows completed files.
@@ -159,7 +161,7 @@ While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\setti
 
 Saved inputs apply to manual recordings and to approved games when **Record approved games** is on, including after Windows sign-in. Saving an input leaves those startup switches unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
 
-Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. You can also click **Microphone** to forget the missing device. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](evidence/M3.md#saved-voice-settings).
+Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. **Forget mic** turns off the microphone and removes the saved permission. **Turn off mic** ends a selection made for this launch. To switch devices, turn off the current mic, then open **Microphone** again. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](evidence/M3.md#saved-voice-settings).
 
 ### Record application audio
 
