@@ -48,7 +48,7 @@ pub(super) fn disclosure(settings: &Settings, input: &str) -> String {
         format!("\n\nApproved games · {}", games.join(", "))
     };
     format!(
-        "{input}\n\nUse this input for future recordings? This includes manual selections and all approved games when automatic recording is on, even after Windows sign-in.{approvals}\n\nYes remembers it on this PC until you turn it off. No keeps it on for this launch only."
+        "{input}\n\nUse this input for future recordings? This includes manual selections and automatic starts for approved games or all detected games, even after Windows sign-in.{approvals}\n\nYes remembers it on this PC until you turn it off. No keeps it on for this launch only."
     )
 }
 
@@ -154,6 +154,10 @@ impl App {
             }
         }
         self.saved = next;
+        if self.rules_unsaved {
+            self.rules_unsaved = false;
+            self.games_status()?;
+        }
         self.mixer_controls()?;
         self.form.text(NOTE, &self.voice_hint())?;
         if self.page == super::MIXER {
@@ -180,7 +184,7 @@ impl App {
         self.saved.enabled[slot] = false;
         self.draft.remembered.clone_from(&self.saved.remembered);
         if persisted && self.saved.save(&self.file).is_err() {
-            self.watch = None;
+            self.disarm();
             self.preferences()?;
             self.games_status()?;
             return Err(Error::Settings(

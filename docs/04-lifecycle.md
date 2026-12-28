@@ -6,7 +6,7 @@ One coordinator owns the session. The tray stays responsive while a separate wor
 
 | From | Event | Next state and action |
 | --- | --- | --- |
-| Idle | Select or unique approved match | Starting. Validate identity, audio, format, encoder and budget. Issue a new session ID. |
+| Idle | Manual selection or unique match under the active game policy | Starting. Validate identity, audio, format, encoder and budget. Issue a new session ID. |
 | Paused or Faulted | Explicit Resume or Retry | Starting. Revalidate the selected game and create a fresh session. |
 | Starting | Pipeline ready | Buffering. Wait for codec configuration, an independent start and enabled audio. |
 | Buffering | First playable range | Ready. Show retained duration and enable available saves. |

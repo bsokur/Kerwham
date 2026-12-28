@@ -1,5 +1,6 @@
 //! Opt-in tests run on a single interactive thread, with an isolated profile.
 //! No actual game, keyboard input, microphone, Discord or user preferences.
+mod detected;
 mod editor;
 mod layout;
 
@@ -102,7 +103,7 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
     })?;
     assert_eq!(prompts, 2);
     assert!(app.draft.audio.active(Source::App2).is_some());
-    app.permissions(false, Vec::new())?;
+    app.permissions(CaptureMode::Manual, Vec::new())?;
     let contents = fs::read_to_string(&path)?;
     assert!(contents.contains("Chat.exe") && !contents.contains("Other.exe"));
     drop(app);
@@ -167,7 +168,7 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     })?;
     assert_eq!(decisions, 2);
     let game = crate::approvals::Game::decode(r"12|64|72|Game|X:\Games\Fixture.exe")?;
-    app.permissions(false, vec![game.clone()])?;
+    app.permissions(CaptureMode::Manual, vec![game.clone()])?;
     drop(app);
 
     let mut restored = App::open_profile(file.clone(), root.clone(), || {
@@ -183,7 +184,7 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     assert_eq!(decisions, 2);
     restored.command(DISCORD)?;
     // Writing the game list again must not bring Discord back.
-    restored.permissions(true, vec![game])?;
+    restored.permissions(CaptureMode::Approved, vec![game])?;
     drop(restored);
 
     let mut missing = App::open_profile(file.clone(), root.clone(), || {
@@ -195,7 +196,7 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     missing.resolve_microphone(|| Ok(vec![mic.clone()]))?;
     assert_eq!(missing.mic, Some(mic));
     missing.command(MIC)?;
-    missing.permissions(false, Vec::new())?;
+    missing.permissions(CaptureMode::Manual, Vec::new())?;
     drop(missing);
     let mut lookups = 0;
     let last = App::open_profile(file.clone(), root.clone(), || {
@@ -216,7 +217,7 @@ fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error
     let (_sta, root, mut app) = fixture()?;
     app.draft.enabled[2] = true;
     app.save_preferences(|_, _, _| false)?;
-    app.permissions(false, Vec::new())?;
+    app.permissions(CaptureMode::Manual, Vec::new())?;
     assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
     assert!(app.draft.enabled[2]);
     let alias = root.join("alias");
@@ -231,7 +232,7 @@ fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error
     assert!(!app.draft.enabled[2] && !app.saved.remembered.discord);
     assert!(!app.draft.remembered.discord && app.watch.is_none());
     fs::remove_file(alias)?;
-    app.permissions(false, Vec::new())?;
+    app.permissions(CaptureMode::Manual, Vec::new())?;
     assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
     fs::remove_file(&app.file)?;
     drop(app);
@@ -329,6 +330,7 @@ fn pump_until(app: &mut App, condition: impl Fn(&App) -> bool) -> Result<(), Err
             Action::Tick => app.tick()?,
             Action::Measure => app.diagnostics()?,
             Action::Inspect => app.discover()?,
+            Action::Settled => app.settled()?,
             Action::Command(id) => app.command(id)?,
             _ => return Err(Error::Cancelled),
         }
@@ -344,10 +346,10 @@ fn automatic_capture_revalidates_revokes_and_stays_paused() -> Result<(), Error>
     let source = child.source()?;
     app.fixture = Some((source.pid(), source.window_id()));
     let game = crate::approvals::Game::selected(&source)?;
-    app.permissions(false, vec![game.clone()])?;
+    app.permissions(CaptureMode::Manual, vec![game.clone()])?;
     app.arm()?;
     assert!(app.watch.is_none());
-    app.permissions(true, vec![game])?;
+    app.permissions(CaptureMode::Approved, vec![game])?;
     app.arm()?;
     assert!(app.watch.is_some());
     assert!(app.detection().starts_with("Watching"));

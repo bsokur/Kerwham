@@ -1,6 +1,6 @@
 //! Versioned local preferences. Only explicit grants can restore voice capture.
 mod apps;
-use crate::approvals::Game;
+use crate::approvals::{Exclusion, Game};
 use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
 pub(crate) use apps::{AppTrack, AudioSettings, MAX_VOLUME, Permission};
@@ -11,7 +11,16 @@ use std::{
 };
 
 const MAX_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_EXCLUSIONS: usize = 32;
 const INVALID: Error = Error::Settings("Invalid or unsupported settings file.");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaptureMode {
+    #[default]
+    Manual,
+    Approved,
+    Detected,
+}
 
 /// Confirmed choices for future launches. The device name and Discord process
 /// identity are temporary and must be resolved afresh by the desktop.
@@ -45,8 +54,9 @@ pub(crate) struct Settings {
     pub(crate) chime: bool,
     pub(crate) quality: Quality,
     pub(crate) adaptive: bool,
-    pub(crate) automatic: bool,
+    pub(crate) mode: CaptureMode,
     pub(crate) games: Vec<Game>,
+    pub(crate) exclusions: Vec<Exclusion>,
 }
 
 impl Settings {
@@ -65,8 +75,17 @@ impl Settings {
             chime: false,
             quality: Quality::default(),
             adaptive: false,
-            automatic: false,
+            mode: CaptureMode::Manual,
             games: Vec::new(),
+            exclusions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn can_watch(&self) -> bool {
+        match self.mode {
+            CaptureMode::Manual => false,
+            CaptureMode::Approved => !self.games.is_empty(),
+            CaptureMode::Detected => true,
         }
     }
 
@@ -89,6 +108,15 @@ impl Settings {
                 .any(|(i, game)| self.games[..i].contains(game))
         {
             return Err(Error::Settings("Keep up to eight distinct game approvals."));
+        }
+        if self.exclusions.len() > MAX_EXCLUSIONS
+            || self
+                .exclusions
+                .iter()
+                .enumerate()
+                .any(|(i, entry)| self.exclusions[..i].contains(entry))
+        {
+            return Err(Error::Settings("Keep up to 32 distinct game exclusions."));
         }
         if !self.quality.valid() {
             return Err(Error::Settings(
@@ -158,8 +186,12 @@ impl Settings {
             Source::App1 => "app1",
             Source::App2 => "app2",
         };
+        // Preserve the v1 representation where it can express the complete
+        // policy. Older readers must reject broader consent or any exclusions.
+        let extended = self.mode == CaptureMode::Detected || !self.exclusions.is_empty();
+        let version = if extended { 2 } else { 1 };
         let mut text = format!(
-            "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
+            "Kerwham/{version}\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
             self.history,
             self.grace,
             self.video_key,
@@ -175,11 +207,26 @@ impl Settings {
             Quality::Custom { height, fps, mbps } => format!("{height},{fps},{mbps}"),
         };
         text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
-        text.push_str(&format!(
-            "automatic={}\ngames={}\n",
-            self.automatic,
-            self.games.len()
-        ));
+        if extended {
+            let mode = match self.mode {
+                CaptureMode::Manual => "manual",
+                CaptureMode::Approved => "approved",
+                CaptureMode::Detected => "detected",
+            };
+            text.push_str(&format!(
+                "mode={mode}\nexclusions={}\n",
+                self.exclusions.len()
+            ));
+            for entry in &self.exclusions {
+                text.push_str(&format!("exclude={}\n", entry.encode()));
+            }
+        } else {
+            text.push_str(&format!(
+                "automatic={}\n",
+                self.mode == CaptureMode::Approved
+            ));
+        }
+        text.push_str(&format!("games={}\n", self.games.len()));
         for game in &self.games {
             text.push_str(&format!("game={}\n", game.encode()));
         }
@@ -194,6 +241,9 @@ impl Settings {
         }
         if audio_details {
             self.audio.append(&mut text);
+        }
+        if extended {
+            text.push_str("end\n");
         }
         if text.len() > MAX_BYTES {
             return Err(INVALID);
@@ -211,10 +261,16 @@ impl Settings {
             return Err(INVALID);
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
-        let mut lines = text.strip_suffix('\n').ok_or(INVALID)?.split('\n');
-        if lines.next() != Some("Kerwham/1") {
-            return Err(INVALID);
-        }
+        // V1 allowed a file to end at several historical boundaries. A
+        // truncated v2 must never be accepted there as an unrestricted policy.
+        let (header, body) = text.split_once('\n').ok_or(INVALID)?;
+        let extended = header == "Kerwham/2";
+        let body = match header {
+            "Kerwham/1" => body,
+            "Kerwham/2" => body.strip_suffix("end\n").ok_or(INVALID)?,
+            _ => return Err(INVALID),
+        };
+        let mut lines = body.strip_suffix('\n').ok_or(INVALID)?.split('\n');
         let mut field = |prefix: &str| {
             lines
                 .next()
@@ -242,8 +298,9 @@ impl Settings {
             chime: false,
             quality: Quality::default(),
             adaptive: false,
-            automatic: false,
+            mode: CaptureMode::Manual,
             games: Vec::new(),
+            exclusions: Vec::new(),
         };
         // Original v1 files ended at the folder. Never accept a partial group.
         if let Some(limit) = lines.next() {
@@ -291,11 +348,30 @@ impl Settings {
                 .map_err(|_| INVALID)?;
         }
         if let Some(auto) = lines.next() {
-            settings.automatic = auto
-                .strip_prefix("automatic=")
-                .ok_or(INVALID)?
-                .parse()
-                .map_err(|_| INVALID)?;
+            settings.mode = match (extended, auto) {
+                (false, "automatic=false") | (true, "mode=manual") => CaptureMode::Manual,
+                (false, "automatic=true") | (true, "mode=approved") => CaptureMode::Approved,
+                (true, "mode=detected") => CaptureMode::Detected,
+                _ => return Err(INVALID),
+            };
+            if extended {
+                let count: usize = lines
+                    .next()
+                    .and_then(|s| s.strip_prefix("exclusions="))
+                    .ok_or(INVALID)?
+                    .parse()
+                    .map_err(|_| INVALID)?;
+                if count > MAX_EXCLUSIONS {
+                    return Err(INVALID);
+                }
+                for _ in 0..count {
+                    let encoded = lines
+                        .next()
+                        .and_then(|s| s.strip_prefix("exclude="))
+                        .ok_or(INVALID)?;
+                    settings.exclusions.push(Exclusion::decode(encoded)?);
+                }
+            }
             let count: usize = lines
                 .next()
                 .and_then(|s| s.strip_prefix("games="))
@@ -319,6 +395,8 @@ impl Settings {
                 .ok_or(INVALID)?
                 .parse()
                 .map_err(|_| INVALID)?;
+        } else if extended {
+            return Err(INVALID);
         }
         // Files ending at the mix preference or earlier have no voice grants.
         // Never infer one from the F9 source, automatic mode or playback mix.
@@ -351,6 +429,123 @@ impl Settings {
 mod tests {
     use super::*;
     use std::{env, fs};
+
+    #[test]
+    fn broader_detection_requires_an_explicit_mode_even_with_old_approvals() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-modes-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        assert_eq!(s.mode, CaptureMode::Manual);
+        assert!(!s.can_watch());
+        for mode in [
+            CaptureMode::Manual,
+            CaptureMode::Approved,
+            CaptureMode::Detected,
+        ] {
+            s.mode = mode;
+            s.save(&file)?;
+            let empty = Settings::load(&file, dir.clone())?;
+            assert_eq!(empty, s);
+            assert_eq!(empty.can_watch(), mode == CaptureMode::Detected);
+            let text = fs::read_to_string(&file)?;
+            match mode {
+                CaptureMode::Manual => assert!(text.contains("\nautomatic=false\ngames=0\n")),
+                CaptureMode::Approved => assert!(text.contains("\nautomatic=true\ngames=0\n")),
+                CaptureMode::Detected => assert!(text.contains("\nmode=detected\nexclusions=0\n")),
+            }
+            s.games
+                .push(Game::decode(r"12|64|72|Play|X:\Games\Fixture.exe")?);
+            s.save(&file)?;
+            let approved = Settings::load(&file, dir.clone())?;
+            assert_eq!(approved, s);
+            assert_eq!(approved.can_watch(), mode != CaptureMode::Manual);
+            s.games.clear();
+        }
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exclusions_survive_mode_changes_without_modifying_audio_grants() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-exclusions-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.exclusions = (0..MAX_EXCLUSIONS)
+            .map(|i| Exclusion::decode(&format!(r"X:\Games\試合 {i}\Game.exe")))
+            .collect::<Result<_, _>>()?;
+        s.games
+            .push(Game::decode(r"12|64|72|Play|X:\Games\Fixture.exe")?);
+        s.remembered.mic_id = Some("fixture-headset".into());
+        s.enabled = [true, true, false];
+        s.audio.microphone.volume = 73;
+        s.audio.discord.mix = true;
+        let mut app = AppTrack::selected(crate::identity::Application::fixture("Chat.exe")?);
+        app.permission = Permission::Remembered;
+        s.audio.slots[0] = Some(app);
+        for mode in [
+            CaptureMode::Detected,
+            CaptureMode::Manual,
+            CaptureMode::Approved,
+        ] {
+            s.mode = mode;
+            s.save(&file)?;
+            assert_eq!(Settings::load(&file, dir.clone())?, s);
+        }
+        let valid = fs::read_to_string(&file)?;
+        s.exclusions.push(Exclusion::decode(r"X:\Games\Extra.exe")?);
+        assert!(s.save(&file).is_err());
+        s.exclusions.pop();
+        s.exclusions[1] = Exclusion::decode(r"x:\games\試合 0\GAME.EXE")?;
+        assert!(s.save(&file).is_err());
+        assert_eq!(fs::read_to_string(&file)?, valid);
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_invalid_exclusions_cannot_enable_detection() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-mode-invalid-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.mode = CaptureMode::Detected;
+        s.exclusions.push(Exclusion::decode(r"X:\Games\One.exe")?);
+        s.exclusions.push(Exclusion::decode(r"X:\Games\Two.exe")?);
+        s.save(&file)?;
+        let valid = fs::read_to_string(&file)?;
+        for (i, _) in valid.match_indices('\n') {
+            if i + 1 < valid.len() {
+                fs::write(&file, &valid[..=i])?;
+                assert!(Settings::load(&file, dir.clone()).is_err());
+            }
+        }
+        for malformed in [
+            valid.replace("mode=detected", "mode=maybe"),
+            valid.replace("mode=detected", "automatic=true"),
+            valid
+                .replace("Kerwham/2", "Kerwham/1")
+                .replace("\nend\n", "\n"),
+            valid.replace("exclusions=2\n", ""),
+            valid.replace("exclusions=2", "exclusions=1"),
+            valid.replace("exclusions=2", "exclusions=33"),
+            valid.replace("exclusions=2", "exclusions=two"),
+            valid.replace(s.exclusions[1].encode(), r"X:\Games\ONE.EXE"),
+            valid.replace(s.exclusions[1].encode(), r"X:\Games\*.exe"),
+            valid.replace("exclude=", "include="),
+            valid.replace("mix_discord=false\n", ""),
+            format!("{valid}end\n"),
+        ] {
+            fs::write(&file, malformed)?;
+            assert!(Settings::load(&file, dir.clone()).is_err());
+        }
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn mixer_restores_levels_without_grants_and_rejects_partial_updates() -> Result<(), Error> {
@@ -552,7 +747,7 @@ mod tests {
             mbps: 11,
         };
         s.adaptive = true;
-        s.automatic = true;
+        s.mode = CaptureMode::Approved;
         s.games
             .push(Game::decode(r"12|64|72|Play|X:\Games\KerwhamFixture.exe")?);
         s.limit_gib = 42;
@@ -597,7 +792,7 @@ mod tests {
         let mut s = Settings::defaults(dir.clone());
         s.audio.discord.mix = true;
         s.chosen = Source::Discord;
-        s.automatic = true;
+        s.mode = CaptureMode::Approved;
         // Session toggles alone must never persist a grant.
         s.enabled = [true; 3];
         let id = "fixture:🎤=A";

@@ -414,7 +414,7 @@ impl Ink {
         if matches!(
             id,
             GAME | DISCORD | MIX_DISCORD | APP_GAME | APP_DISCORD | MIX_GAME
-                ..=MIX_TWO | SIGN_IN | AUTO | CHIME | ADAPTIVE
+                ..=MIX_TWO | SIGN_IN | CHIME | ADAPTIVE
         ) && (equals(value, "On") || equals(value, "Off"))
         {
             let on = equals(value, "On");
@@ -437,7 +437,17 @@ impl Ink {
         let remove = matches!(id, MIC | APP_MIC) && !equals(name, "Microphone");
         let dropdown = matches!(
             id,
-            VKEY | AKEY | TRACK | HEIGHT_CHOICE | FPS | BITRATE | PRESET | REVIEW | MIC | APP_MIC
+            VKEY | AKEY
+                | TRACK
+                | HEIGHT_CHOICE
+                | FPS
+                | BITRATE
+                | PRESET
+                | REVIEW
+                | EXCLUSIONS
+                | AUTO
+                | MIC
+                | APP_MIC
         );
         if dropdown {
             self.glyph(
@@ -556,7 +566,17 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
                 (ACCENT, ACCENT, MINT)
             } else if matches!(
                 id,
-                VIDEO | AUDIO | OPEN | BROWSE | EXPORT | RESCAN | RESUME | REMEMBER | REVIEW
+                VIDEO
+                    | AUDIO
+                    | OPEN
+                    | BROWSE
+                    | EXPORT
+                    | RESCAN
+                    | RESUME
+                    | REMEMBER
+                    | REVIEW
+                    | EXCLUDE
+                    | EXCLUSIONS
             ) {
                 (CARD, LINE, TEXT)
             } else {

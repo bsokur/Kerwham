@@ -1,5 +1,5 @@
-//! Single-session replay coordinator. Media stays on this MTA, while one
-//! worker consumes sealed packet references without blocking capture.
+//! Single-session replay coordinator. Only this MTA updates replay state.
+//! A separate worker consumes sealed packet references without blocking capture.
 use crate::{
     Error,
     avc::Avc,
@@ -32,6 +32,7 @@ const MIB: usize = 1024 * 1024;
 // codec configuration and transient AAC, in addition to the worker's reserve.
 pub(crate) const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
 pub(crate) mod desktop;
+mod inputs;
 pub(crate) mod metrics;
 
 struct Options {
@@ -592,7 +593,6 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let opts = self.options;
         let game = Process::open(source.pid())?;
-        let enabled = opts.audio.enabled(opts.enabled);
         let peers = AudioPeers::open(opts, &game)?;
         if opts.enabled[1] != mic.is_some() {
             return Err(Error::NoAudio);
@@ -621,33 +621,16 @@ impl<'a> Session<'a> {
             let heartbeat = Cell::new(None);
             let still = Cell::new(false);
             let result = {
-                let mut streams = Vec::with_capacity(Source::ALL.len());
                 peers.check(&game)?;
-                // This encoder and its PCM queues belong to this generation
-                // alone. Drop them with the inputs on stop or a rate change.
-                let mut mixer = opts.contributors().map(Mixer::new).transpose()?;
-                for s in Source::ALL {
-                    if !enabled[s as usize] {
-                        continue;
-                    }
-                    if self.controls.stopped() {
-                        return Err(Error::Cancelled);
-                    }
-                    let input = match s {
-                        Source::Game => Input::process(game.pid())?,
-                        Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
-                        Source::Discord | Source::App1 | Source::App2 => {
-                            Input::process(peers.pid(s)?)?
-                        }
-                    };
-                    streams.push(Stream::open(s, input)?);
+                if self.controls.stopped() {
+                    return Err(Error::Cancelled);
                 }
+                let mut audio = inputs::Inputs::open(self, &game, &peers, mic)?;
                 source.check()?;
                 peers.check(&game)?;
                 let mut started = false;
                 let (session, game, peers, last_live) = (&mut *self, &game, &peers, &mut last_live);
                 let (heartbeat, still) = (&heartbeat, &still);
-                let mut scratch = vec![0i16; 24_000];
                 let mut video = Video {
                     unit: Vec::with_capacity(4 * MIB),
                     ..Default::default()
@@ -676,22 +659,13 @@ impl<'a> Session<'a> {
                             return Ok(false);
                         }
                         if !started {
-                            for stream in &mut streams {
-                                if session.controls.stopped() {
-                                    return Err(Error::Cancelled);
-                                }
-                                stream.start()?;
-                            }
+                            audio.start(&session.controls)?;
                             started = true;
                         }
                         if let Some(packet) = packet {
                             video.push(session, packet)?;
                         }
-                        for input in &mut streams {
-                            input.pump(&mut scratch, mixer.as_mut(), |track, t, d, b| {
-                                admit(session, track, t, d, b)
-                            })?;
-                        }
+                        audio.pump(session)?;
                         drive(session)?;
                         // Don't dequeue a save if a peer exited during an
                         // encoder call. Its loss never qualifies for grace.
@@ -763,6 +737,24 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             println!("No confirmed crash. History discarded.");
+            // A game can destroy its HWND just before the process exits.
+            // Wait briefly on this worker only, after clearing all media.
+            // A hidden window, privacy stop or live process cannot rearm.
+            if let Some(ui) = self.desktop
+                && ui.detected && other_live && !confirmed
+            {
+                let start = Instant::now();
+                while !self.controls.stopped() && !stop::cancelled() {
+                    if let Some(code) = game.exit_code()? {
+                        ui.status().game_exited = code == 0;
+                        break;
+                    }
+                    if start.elapsed() >= Duration::from_millis(750) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
             return Ok(());
         }
         result

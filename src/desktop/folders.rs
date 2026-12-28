@@ -111,6 +111,38 @@ pub(super) fn browse(owner: HWND, initial: &Path) -> Result<Option<PathBuf>, Err
     Ok(Some(selected))
 }
 
+/// An exclusion is a path rule only. The selected file is never launched.
+pub(super) fn game_executable(owner: HWND) -> Result<Option<crate::approvals::Exclusion>, Error> {
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST};
+    // SAFETY: dialog, borrowed owner and static filter strings stay on
+    // the STA. The returned task-allocated string transfers to take_path.
+    let path = unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_FILEMUSTEXIST
+                | FOS_DONTADDTORECENT
+                | FOS_NODEREFERENCELINKS
+                | FOS_NOCHANGEDIR,
+        )?;
+        dialog.SetTitle(w!("Choose the game executable to exclude"))?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("Game executable (*.exe)"),
+            pszSpec: w!("*.exe"),
+        }])?;
+        match dialog.Show(Some(owner)) {
+            Ok(()) => {}
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        take_path(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?)?
+    };
+    crate::approvals::Exclusion::selected(&path).map(Some)
+}
+
 /// Pass a single local directory argument. The editor is an independent
 /// desktop app. Dropping Child closes our process handle without waiting.
 pub(super) fn launch_editor(bin: &Path, clips: &Path) -> Result<Child, Error> {

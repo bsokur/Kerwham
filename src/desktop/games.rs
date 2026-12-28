@@ -1,7 +1,16 @@
 //! Game and sign-in permissions are independent immediate actions. Only
-//! explicitly confirmed identity records can enter the automatic selection.
+//! the selected policy may authorize a candidate. Manual is the default.
 use super::*;
-use crate::approvals::{self, Game, Watch};
+use crate::approvals::{self, Exclusion, Game, Watch};
+use CaptureMode::{Approved, Detected, Manual};
+
+pub(super) const UNSAVED: &str = "Game rules not saved. Manual for now. Check file access and list size, then Save settings before restarting.";
+
+const MODES: [(CaptureMode, &str); 3] = [
+    (Manual, "Manual"),
+    (Approved, "Approved games"),
+    (Detected, "All detected games"),
+];
 
 impl App {
     pub(super) fn confirm(&self, title: &str, text: &str) -> bool {
@@ -18,12 +27,12 @@ impl App {
     }
 
     pub(super) fn detection(&self) -> &'static str {
-        if self.watch.is_some() {
-            "Watching for an approved game"
-        } else if self.draft.automatic && !self.draft.games.is_empty() {
-            "Automatic detection paused"
-        } else {
-            "Manual window selection"
+        match (self.watch.is_some(), self.draft.mode) {
+            (true, Detected) => "Watching for a detected game",
+            (true, Approved) => "Watching for an approved game",
+            (false, Approved) if self.draft.games.is_empty() => "Waiting for your first approval",
+            (false, Approved | Detected) => "Automatic detection paused",
+            _ => "Manual window selection",
         }
     }
 
@@ -53,7 +62,8 @@ impl App {
         let active = self.worker.is_some();
         let armed = self.watch.is_some();
         let count = self.draft.games.len();
-        let automatic = self.draft.automatic;
+        let mode = self.draft.mode;
+        let excluded = self.draft.exclusions.len();
         if !active {
             let mode = self.detection();
             self.form
@@ -66,17 +76,36 @@ impl App {
         let entry = approvals::sign_in().map_or("Check Windows", on);
         self.form
             .text(SIGN_IN, &format!("Start at Windows sign-in    {entry}"))?;
+        let name = MODES
+            .iter()
+            .find(|&&(id, _)| id == mode)
+            .ok_or(Error::Identity)?
+            .1;
+        self.form.text(AUTO, &format!("Recording mode    {name}"))?;
         self.form
-            .text(AUTO, &format!("Record approved games    {}", on(automatic)))?;
+            .text(REVIEW, &format!("Review approved games    ({count})"))?;
+        self.form.text(
+            EXCLUDE,
+            if active {
+                "Stop and exclude this game"
+            } else {
+                "Exclude a game…"
+            },
+        )?;
+        self.form.enable(
+            EXCLUDE,
+            !active || (self.status.game.is_some() && !self.status.frozen),
+        )?;
         self.form
-            .text(REVIEW, &format!("Review or revoke    ({count})"))?;
+            .text(EXCLUSIONS, &format!("Review exclusions    ({excluded})"))?;
+        self.form.enable(EXCLUSIONS, excluded > 0 && !active)?;
         self.form.enable(REVIEW, count > 0)?;
         self.form.enable(
             REMEMBER,
             active && !self.automatic_session && !self.status.frozen && self.status.game.is_some(),
         )?;
         self.form
-            .enable(RESUME, !active && automatic && count > 0)?;
+            .enable(RESUME, !active && self.draft.can_watch())?;
         self.form.text(
             RESUME,
             if armed {
@@ -85,29 +114,23 @@ impl App {
                 "Resume automatic detection"
             },
         )?;
-        self.form.enable(AUTO, !active || automatic)?;
+        self.form.enable(AUTO, !active || mode != Manual)?;
         self.form.text(
             WATCH_STATUS,
-            if !automatic {
-                "Only manual selection can start recording."
-            } else if active {
-                "One selection active. No automatic switching."
-            } else if count == 0 {
-                "Waiting for your first approval."
-            } else if armed {
-                "Watching for one approved game."
-            } else {
-                "Detection paused. Resume when ready."
+            match mode {
+                _ if self.rules_unsaved => "Rules unsaved. Save before restarting.",
+                Manual => "Choose a window to start each recording.",
+                _ if active => "One selection active. No automatic switching.",
+                Approved if count == 0 => "Waiting for your first approval.",
+                _ if !armed => "Detection paused. Resume when ready.",
+                Detected => "Watching for a foreground game.",
+                Approved => "Watching for one approved game.",
             },
         )
     }
 
     pub(super) fn arm(&mut self) -> Result<(), Error> {
-        if self.watch.is_none()
-            && self.worker.is_none()
-            && !self.quitting
-            && self.draft.automatic
-            && !self.draft.games.is_empty()
+        if self.watch.is_none() && self.worker.is_none() && !self.quitting && self.draft.can_watch()
         {
             if let Err(error) = self.check_voice_ready() {
                 // The switch may already be saved. Show that detection
@@ -115,13 +138,31 @@ impl App {
                 self.games_status()?;
                 return Err(error);
             }
-            self.watch = Some(Watch::new(self.form.hwnd, window::INSPECT)?);
+            let hook = if self.draft.mode == Detected {
+                Watch::detected(self.form.hwnd, window::INSPECT)
+            } else {
+                Watch::new(self.form.hwnd, window::INSPECT)
+            };
+            match hook {
+                Ok(watch) => self.watch = Some(watch),
+                Err(error) => {
+                    self.games_status()?;
+                    return Err(error);
+                }
+            }
         }
         self.games_status()
     }
 
-    pub(super) fn suspend(&mut self) -> Result<(), Error> {
+    pub(super) fn disarm(&mut self) {
         self.watch = None;
+        self.settling = None;
+        let _ = self.form.settle_timer(false);
+    }
+
+    pub(super) fn suspend(&mut self) -> Result<(), Error> {
+        self.disarm();
+        self.automatic_session = false;
         if let Some(worker) = &self.worker {
             worker.stop();
         }
@@ -129,14 +170,42 @@ impl App {
     }
 
     pub(super) fn discover(&mut self) -> Result<(), Error> {
+        if self.watch.is_some() && self.draft.mode == Detected {
+            // Keep the hook's hint pending while the foreground settles.
+            // There is no polling when the desktop is idle.
+            self.settling = Some(approvals::foreground());
+            if let Err(e) = self.form.settle_timer(true) {
+                self.suspend()?;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        self.inspect_game()
+    }
+
+    pub(super) fn settled(&mut self) -> Result<(), Error> {
+        self.form.settle_timer(false)?;
+        let Some(id) = self.settling.take() else {
+            return Ok(());
+        };
+        if self.watch.is_none() || self.draft.mode != Detected {
+            return Ok(());
+        }
+        if id != approvals::foreground() {
+            return self.discover();
+        }
+        self.inspect_game()
+    }
+
+    fn inspect_game(&mut self) -> Result<(), Error> {
         let Some(watch) = &self.watch else {
             return Ok(());
         };
         watch.acknowledge();
-        if self.worker.is_some() || self.quitting || !self.draft.automatic {
+        if self.worker.is_some() || self.quitting || !self.draft.can_watch() {
             return Ok(());
         }
-        match approvals::find(&self.draft.games) {
+        match approvals::automatic(&self.draft) {
             Ok(None) => Ok(()),
             Ok(Some(candidate)) => {
                 #[cfg(test)]
@@ -156,15 +225,133 @@ impl App {
 
     // Start from saved permissions. Approving a game must never promote
     // this launch's microphone or Discord selection to a remembered one.
-    pub(super) fn permissions(&mut self, automatic: bool, games: Vec<Game>) -> Result<(), Error> {
+    fn save_rules(
+        &mut self,
+        mode: CaptureMode,
+        games: Vec<Game>,
+        exclusions: Vec<Exclusion>,
+    ) -> Result<(), Error> {
         let mut next = self.saved.clone();
-        next.automatic = automatic;
-        next.games.clone_from(&games);
-        next.save(&self.file)?;
+        next.mode = mode;
+        next.games = games;
+        next.exclusions = exclusions;
+        // On failure retain only restrictions, so no later Save can
+        // restore a revoked approval or drop a requested exclusion.
+        self.rules_unsaved = next.save(&self.file).is_err();
+        if self.rules_unsaved {
+            self.disarm();
+            next.mode = Manual;
+            next.games.retain(|game| self.saved.games.contains(game));
+            if next.exclusions.len() < self.saved.exclusions.len() {
+                next.exclusions.clone_from(&self.saved.exclusions);
+            }
+        }
+        self.draft.mode = next.mode;
+        self.draft.games.clone_from(&next.games);
+        self.draft.exclusions.clone_from(&next.exclusions);
         self.saved = next;
-        self.draft.automatic = automatic;
-        self.draft.games = games;
+        if self.rules_unsaved {
+            self.games_status()?;
+            return Err(Error::Settings(UNSAVED));
+        }
         Ok(())
+    }
+
+    pub(super) fn permissions(&mut self, mode: CaptureMode, games: Vec<Game>) -> Result<(), Error> {
+        self.save_rules(mode, games, self.draft.exclusions.clone())
+    }
+
+    pub(super) fn set_mode(
+        &mut self,
+        mode: CaptureMode,
+        confirm: impl FnOnce(&Self, &str, &str) -> bool,
+    ) -> Result<(), Error> {
+        if mode == self.draft.mode {
+            return Ok(());
+        }
+        if mode != Manual {
+            if self.worker.is_some() {
+                return self.form.text(
+                    NOTICE,
+                    "Stop recording before enabling another automatic mode.",
+                );
+            }
+            let (title, scope) = match mode {
+                Detected => (
+                    "Record all detected games?",
+                    "Kerwham will start buffering a recognized foreground game without asking you to choose a window, even on first launch. Detection uses the window class and executable location. It can miss games or mistake a game-like app for a game. Exclude private apps before enabling this mode.",
+                ),
+                _ => (
+                    "Record approved games automatically?",
+                    "Only one visible window that matches a saved approval can start recording.",
+                ),
+            };
+            if !confirm(
+                self,
+                title,
+                &format!(
+                    "{scope}\n\nThis applies while Kerwham runs, including after Windows sign-in. Exclusions override automatic starts. Game audio may include voices. Your enabled microphone and application inputs can be recorded too.\n\n{}\n\nChoose Manual to disable automatic starts.",
+                    self.approval_audio()
+                ),
+            ) {
+                return Ok(());
+            }
+        }
+        self.disarm();
+        if self.automatic_session {
+            self.suspend()?;
+        }
+        self.permissions(mode, self.draft.games.clone())?;
+        self.arm()?;
+        self.form.text(
+            NOTICE,
+            match mode {
+                Detected => {
+                    "Watching for recognized games. Exclude a game to block automatic starts."
+                }
+                Approved => "Automatic recording enabled for approved games only.",
+                Manual => "Automatic recording disabled.",
+            },
+        )
+    }
+
+    pub(super) fn exclude(&mut self, rule: Exclusion) -> Result<(), Error> {
+        let watching = self.watch.is_some();
+        // Stop before writing. Even a failed write leaves this session off.
+        self.suspend()?;
+        let mut list = self.draft.exclusions.clone();
+        if !list.contains(&rule) {
+            list.push(rule);
+        }
+        if list.len() > crate::settings::MAX_EXCLUSIONS {
+            return Err(Error::Settings(
+                "Detection paused. Remove an exclusion before adding more than 32.",
+            ));
+        }
+        self.save_rules(self.draft.mode, self.draft.games.clone(), list)?;
+        if watching {
+            self.arm()?;
+        } else {
+            self.games_status()?;
+        }
+        self.form.text(
+            NOTICE,
+            "Game excluded from both automatic modes. Manual selection is still available.",
+        )
+    }
+
+    pub(super) fn allow_again(&mut self, index: usize) -> Result<(), Error> {
+        if self.worker.is_some() || index >= self.draft.exclusions.len() {
+            return Err(Error::Identity);
+        }
+        let mut rules = self.draft.exclusions.clone();
+        rules.remove(index);
+        self.save_rules(self.draft.mode, self.draft.games.clone(), rules)?;
+        self.games_status()?;
+        self.form.text(
+            NOTICE,
+            "Exclusion removed. The selected recording mode now applies.",
+        )
     }
 
     pub(super) fn revoke(&mut self, index: usize) -> Result<(), Error> {
@@ -175,8 +362,7 @@ impl App {
             return Err(Error::Identity);
         }
         games.remove(index);
-        self.permissions(self.draft.automatic,games).map_err(|_|Error::Settings(
-            "Detection paused. Revocation was not saved. Check access and revoke again before restarting."))?;
+        self.permissions(self.draft.mode, games)?;
         self.games_status()?;
         self.form.text(
             NOTICE,
@@ -188,43 +374,72 @@ impl App {
         match id {
             SIGN_IN => {
                 let enabled = approvals::sign_in()?;
-                if !enabled && !self.confirm("Start Kerwham at Windows sign-in?",
-                    "Windows will launch this copy in the tray for your account. Automatic recording is a separate choice.") {return Ok(());}
+                if !enabled && !self.confirm(
+                    "Start Kerwham at Windows sign-in?",
+                    "Windows will launch this copy in the tray for your account. Automatic recording is a separate choice.",
+                ) {
+                    return Ok(());
+                }
                 approvals::set_sign_in(!enabled)?;
                 self.games_status()?;
                 self.form
                     .text(NOTICE, "Windows sign-in preference updated.")
             }
             AUTO => {
-                let enable = !self.draft.automatic;
-                if enable
-                    && (self.worker.is_some()
-                        || !self.confirm(
-                            "Record approved games automatically?",
-                            &format!(
-                                "One verified game can start recording while Kerwham is running, including after Windows sign-in. This permission lasts until switched off.\n\n{}\n\nGame audio may include voices. Review each approval on Games.",
-                                self.approval_audio()
-                            ),
-                        ))
-                {
+                let labels = MODES.map(|(_, label)| label.to_owned());
+                if let Some(i) = self.pick(AUTO, &labels)? {
+                    self.set_mode(MODES[i].0, Self::confirm)?;
+                }
+                Ok(())
+            }
+            EXCLUDE => {
+                if self.draft.exclusions.len() >= crate::settings::MAX_EXCLUSIONS {
+                    return self.form.text(
+                        NOTICE,
+                        "32 exclusions in use. Pause and clear, then remove one in Review exclusions.",
+                    );
+                }
+                let rule = if let Some(w) = &self.worker {
+                    let status = w.status();
+                    let game = status.game.ok_or(Error::Identity)?;
+                    Exclusion::selected(std::path::Path::new(game.label()))?
+                } else if let Some(rule) = folders::game_executable(self.form.hwnd)? {
+                    rule
+                } else {
                     return Ok(());
+                };
+                let stop = if self.worker.is_some() {
+                    "Stop recording and clear replay history. A sealed save can finish.\n\n"
+                } else {
+                    ""
+                };
+                let message = format!(
+                    "{stop}Block automatic recording for this executable path, including after updates? Manual selection stays available.\n\n{}",
+                    rule.encode()
+                );
+                if self.confirm("Exclude this game?", &message) {
+                    self.exclude(rule)?;
                 }
-                if !enable {
-                    self.watch = None;
-                    if self.automatic_session {
-                        self.suspend()?;
-                    }
+                Ok(())
+            }
+            EXCLUSIONS => {
+                let labels = self
+                    .draft
+                    .exclusions
+                    .iter()
+                    .map(|r| r.encode().to_owned())
+                    .collect::<Vec<_>>();
+                let Some(i) = self.pick(EXCLUSIONS, &labels)? else {
+                    return Ok(());
+                };
+                let message = format!(
+                    "Allow automatic recording again if the current mode matches this game?\n\n{}",
+                    labels[i]
+                );
+                if self.confirm("Remove this exclusion?", &message) {
+                    self.allow_again(i)?;
                 }
-                self.permissions(enable, self.draft.games.clone())?;
-                self.arm()?;
-                self.form.text(
-                    NOTICE,
-                    if enable {
-                        "Automatic recording enabled for approved games only."
-                    } else {
-                        "Automatic recording disabled."
-                    },
-                )
+                Ok(())
             }
             RESUME if self.watch.is_some() => self.suspend(),
             RESUME => self.arm(),
@@ -237,10 +452,16 @@ impl App {
                 if self.draft.games.contains(&game) {
                     return self.form.text(NOTICE, "This game is already approved.");
                 }
+                if self.draft.games.len() >= 8 {
+                    return self.form.text(
+                        NOTICE,
+                        "Remove an approval before adding more than eight games.",
+                    );
+                }
                 if !self.confirm(
                     "Remember this game?",
                     &format!(
-                        "Allow future matching windows of this executable and window class when automatic recording is on?\n\n{}\n\n{}\n\nOnly approve a dedicated game. A browser or shared launcher can display private content.",
+                        "Allow future matching windows of this executable and window class in Approved games mode?\n\n{}\n\n{}\n\nOnly approve a dedicated game. A browser or shared launcher can display private content.",
                         game.label(),
                         self.approval_audio()
                     ),
@@ -253,7 +474,7 @@ impl App {
                 }
                 let mut games = self.draft.games.clone();
                 games.push((*game).clone());
-                self.permissions(self.draft.automatic, games)?;
+                self.permissions(self.draft.mode, games)?;
                 self.games_status()?;
                 self.form.text(
                     NOTICE,
@@ -274,7 +495,7 @@ impl App {
                 if self.confirm(
                     "Revoke game approval?",
                     &format!(
-                        "Stop recording, clear history and revoke this approval?\n\n{}\n\n{audio}\n\nOther game approvals and saved voice settings stay unchanged.",
+                        "Stop recording, clear history and revoke this approval?\n\n{}\n\n{audio}\n\nAll detected games works independently. Use Exclude a game to block both automatic modes.",
                         self.draft.games[i].description()
                     ),
                 ) {

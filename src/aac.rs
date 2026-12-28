@@ -14,7 +14,7 @@ use windows::{
 };
 
 const MAX_BLOCKS: u32 = 1_500;
-const MAX_UNIT: u32 = 8_192;
+pub(crate) const MAX_UNIT: u32 = 8_192;
 const RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const SAMPLES: u32 = 1_024;

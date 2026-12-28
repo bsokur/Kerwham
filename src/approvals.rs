@@ -1,6 +1,8 @@
-//! Automatic selection grants access to a specific local executable and
-//! top-level window class. A name match only narrows the search. A process
-//! handle and its executable stay pinned across the handoff to the recorder.
+//! Both automatic modes pin the process and executable through the handoff.
+//! The worker rechecks eligibility before creating a window capture item.
+mod detection;
+mod policy;
+pub(crate) use policy::{Exclusion, automatic, foreground};
 mod startup;
 mod watch;
 pub(crate) use startup::{set_sign_in, sign_in};
@@ -25,7 +27,7 @@ use windows::{
 };
 
 const UNCERTAIN: Error =
-    Error::Settings("Cannot identify one approved game. Choose a window manually.");
+    Error::Settings("Cannot verify one game window. Choose a window manually.");
 const INVALID: Error = Error::Settings("Invalid game approval. Review approved games.");
 
 /// A path alone cannot authorize an updated or replaced executable. Game
@@ -266,8 +268,8 @@ impl Candidate {
     }
 
     /// Re-enumerate on the receiving MTA and require the exact same match.
-    pub(crate) fn bind(self, approved: &[Game]) -> Result<picker::Source, Error> {
-        let current = find(approved)?.ok_or(UNCERTAIN)?;
+    pub(crate) fn bind(self, policy: &crate::settings::Settings) -> Result<picker::Source, Error> {
+        let current = automatic(policy)?.ok_or(UNCERTAIN)?;
         if self.window != current.window
             || self.game != current.game
             || !self
@@ -285,6 +287,8 @@ impl Candidate {
             || source.pid() != self.window.pid
             || Game::selected(&source)? != self.game
             || self.process.exited()?
+            || (policy.mode == crate::settings::CaptureMode::Detected
+                && foreground() != self.window.id)
             || !unlocked()
         {
             return Err(UNCERTAIN);
@@ -395,7 +399,7 @@ pub(crate) fn visible_apps() -> Result<Vec<u32>, Error> {
     Ok(owners)
 }
 
-pub(crate) fn find(approved: &[Game]) -> Result<Option<Candidate>, Error> {
+fn find(approved: &[Game], exclusions: &[Exclusion]) -> Result<Option<Candidate>, Error> {
     if approved.is_empty() {
         return Ok(None);
     }
@@ -413,6 +417,9 @@ pub(crate) fn find(approved: &[Game]) -> Result<Option<Candidate>, Error> {
         };
         let process = Process::open(window.pid)?;
         let (game, file) = Game::inspect(window, &process)?;
+        if Exclusion::blocks(exclusions, &game, &file)? {
+            continue;
+        }
         if !approved.contains(&game) || found.is_some() {
             return Err(UNCERTAIN);
         }
@@ -470,8 +477,8 @@ mod tests {
         ] {
             assert_ne!(Game::decode(&altered)?, game);
         }
-        assert!(find(&[])?.is_none());
-        assert!(find(&vec![game; 9]).is_err());
+        assert!(find(&[], &[])?.is_none());
+        assert!(find(&vec![game; 9], &[]).is_err());
         Ok(())
     }
 
@@ -484,25 +491,38 @@ mod tests {
         let mut first = Window::silent_motion()?;
         let source = first.source()?;
         let approved = [Game::selected(&source)?];
-        let candidate = || find(&approved)?.ok_or(UNCERTAIN);
-        let verified = candidate()?.bind(&approved)?;
+        let candidate = || find(&approved, &[])?.ok_or(UNCERTAIN);
+        let mut policy = crate::settings::Settings::defaults(std::env::temp_dir());
+        policy.mode = crate::settings::CaptureMode::Approved;
+        policy.games = approved.to_vec();
+        let verified = candidate()?.bind(&policy)?;
         assert_eq!(verified.pid(), source.pid());
         assert_eq!(verified.window_id(), source.window_id());
         drop(verified);
         let revoked = candidate()?;
-        assert!(revoked.bind(&[]).is_err());
+        policy.games.clear();
+        assert!(revoked.bind(&policy).is_err());
+        policy.games = approved.to_vec();
+        let denied = candidate()?;
+        policy
+            .exclusions
+            .push(Exclusion::decode(approved[0].label())?);
+        assert!(automatic(&policy)?.is_none());
+        assert!(find(&approved, &policy.exclusions)?.is_none());
+        assert!(denied.bind(&policy).is_err());
+        policy.exclusions.clear();
         let mut replaced = approved.clone();
         replaced[0].exe.file ^= 1;
-        assert!(find(&replaced).is_err());
+        assert!(find(&replaced, &[]).is_err());
         let mut reused = candidate()?;
         reused.window.thread ^= 1;
-        assert!(reused.bind(&approved).is_err());
+        assert!(reused.bind(&policy).is_err());
         let stale = candidate()?;
         let second = Window::silent_motion()?;
-        assert!(find(&approved).is_err());
+        assert!(find(&approved, &[]).is_err());
         first.stop()?;
-        assert!(stale.bind(&approved).is_err());
-        assert_eq!(candidate()?.bind(&approved)?.pid(), second.source()?.pid());
+        assert!(stale.bind(&policy).is_err());
+        assert_eq!(candidate()?.bind(&policy)?.pid(), second.source()?.pid());
         Ok(())
     }
 }

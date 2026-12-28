@@ -6,7 +6,7 @@ Keep a short first-run path. The Kerwham tray shows status, available history, S
 
 | Setting | Default | Options and feedback |
 | --- | --- | --- |
-| Startup | Both switches off | Start at Windows sign-in and automatically record approved games independently. Show remembered games and Revoke. |
+| Games | Manual, sign-in off | Choose Manual, Approved games or All detected games independently of sign-in. Review approvals and exclusions. Show detection status and provide pause and resume. |
 | Quality | Standard | Standard uses 1080p60 at 10 Mb/s. Economy uses 720p30 at 4 Mb/s. Both require hardware H.264. |
 | Custom | Inactive | Choose 720p or 1080p, 30 or 60 fps and a target of 1 to 20 Mb/s in whole steps. Validate against the actual encoder. |
 | History | 120 seconds | Accept 15 to 300 whole seconds. Show estimated seconds before applying, plus the measured playable window while recording. |

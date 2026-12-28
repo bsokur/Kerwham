@@ -155,6 +155,7 @@ mod tests {
     #[test]
     #[ignore = "temporary private application hive, no real startup registration"]
     fn private_hive_round_trip_preserves_foreign_registration() -> Result<(), Error> {
+        use crate::settings::{CaptureMode, Settings};
         let dir = env::temp_dir().join(format!("kerwham-private-hive-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let file = HSTRING::from(dir.join("test.hiv").as_os_str());
@@ -178,16 +179,17 @@ mod tests {
         for enabled in [false, true, true, false, false] {
             apply(*key, &ours, enabled)?;
             assert_eq!(registered(*key, &ours)?, enabled);
-            for automatic in [false, true] {
-                let mut config = crate::settings::Settings::defaults(dir.clone());
-                config.automatic = automatic;
+            for mode in [
+                CaptureMode::Manual,
+                CaptureMode::Approved,
+                CaptureMode::Detected,
+            ] {
+                let mut config = Settings::defaults(dir.clone());
+                config.mode = mode;
                 let settings = dir.join("settings.v1");
                 config.save(&settings)?;
-                let loaded = crate::settings::Settings::load(&settings, dir.clone())?;
-                assert_eq!(
-                    (registered(*key, &ours)?, loaded.automatic),
-                    (enabled, automatic)
-                );
+                let loaded = Settings::load(&settings, dir.clone())?;
+                assert_eq!((registered(*key, &ours)?, loaded.mode), (enabled, mode));
                 fs::remove_file(settings)?;
             }
         }

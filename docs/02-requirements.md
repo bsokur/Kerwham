@@ -5,7 +5,7 @@ These ten behaviors protect the player and the source files. Chapter 30 adds the
 | ID | Acceptance condition | Test |
 | --- | --- | --- |
 | R01 | First launch is idle. A second launch opens the existing controls. With no matching approval or manual selection, there is no capture, reserved replay payload or editor. | T01 |
-| R02 | Use one approved game window and only enabled, independently authorized audio sources. Display active sources. Never substitute desktop capture or system audio. | T02 |
+| R02 | Use one window authorized by manual selection or the active game policy and only enabled, independently authorized audio sources. Display active sources. Never substitute desktop capture or system audio. | T02 |
 | R03 | Target the configured 15 to 300 seconds. When history permits, begin at most two seconds early at a verified independent frame. Show the actual shorter duration when limited. | T03 |
 | R04 | Acknowledge either shortcut within 100 ms at p95. A held key triggers once. When the writer is occupied, report Busy. A binding conflict offers rebinding and tray controls. | T04 |
 | R05 | F8 saves H.264 MP4 with one labeled AAC stream per enabled source and a default [playback mix](26-voice-tracks.md) when applicable. Video-only is explicit. Verify before reporting success. Existing files survive every failure. | T05 |

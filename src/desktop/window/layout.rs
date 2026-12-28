@@ -125,28 +125,23 @@ impl Form {
             418,
         )?;
 
-        heading(159, "Startup", left)?;
+        heading(159, "Startup and capture", left)?;
         row(SIGN_IN, "Start at sign-in", left, 267)?;
-        row(AUTO, "Record approved games", left, 315)?;
-        hint(164, "Both switches apply immediately.", left, 370)?;
-        hint(WATCH_STATUS, "", left, 412)?;
-        row(RESUME, "Resume automatic detection", left, 448)?;
-        heading(160, "Approved games", right)?;
-        row(REMEMBER, "Remember this game", right, 267)?;
-        row(REVIEW, "Review or revoke", right, 315)?;
+        row(AUTO, "Recording mode", left, 315)?;
         hint(
-            161,
-            "Choose a game window first to remember it.",
-            right,
+            164,
+            "Mode and sign-in changes apply immediately.",
+            left,
             370,
         )?;
-        hint(162, "Approvals are saved on this PC.", right, 393)?;
-        hint(
-            163,
-            "Revoking stops capture and clears history.",
-            right,
-            416,
-        )?;
+        hint(WATCH_STATUS, "", left, 412)?;
+        row(RESUME, "Resume automatic detection", left, 448)?;
+        heading(160, "Game rules", right)?;
+        row(REMEMBER, "Remember this game", right, 267)?;
+        row(REVIEW, "Review approved games", right, 313)?;
+        row(EXCLUDE, "Exclude a game…", right, 368)?;
+        row(EXCLUSIONS, "Review exclusions", right, 414)?;
+        hint(161, "Exclusions block both automatic modes.", right, 465)?;
 
         heading(166, "Process and GPU", left)?;
         heading(167, "Media", right)?;

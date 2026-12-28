@@ -1,4 +1,4 @@
-//! Notification-only, out-of-context window visibility events on the form STA.
+//! Out-of-context window visibility and optional foreground hints on the form STA.
 use crate::Error;
 use std::cell::Cell;
 use windows::{
@@ -63,7 +63,8 @@ pub(crate) fn unlocked() -> bool {
 
 #[derive(Clone, Copy)]
 struct Target {
-    hook: HWINEVENTHOOK,
+    show: HWINEVENTHOOK,
+    foreground: Option<HWINEVENTHOOK>,
     form: HWND,
     message: u32,
     pending: bool,
@@ -75,9 +76,9 @@ thread_local! {
     static TARGET: Cell<Option<Target>> = const { Cell::new(None) };
 }
 
-unsafe extern "system" fn shown(
+unsafe extern "system" fn hint(
     hook: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     hwnd: HWND,
     object: i32,
     child: i32,
@@ -95,8 +96,9 @@ unsafe extern "system" fn shown(
         }
         let _ = TARGET.try_with(|slot| {
             if let Some(mut target) = slot.get()
-                && target.hook == hook
                 && !target.pending
+                && ((event == EVENT_OBJECT_SHOW && hook == target.show)
+                    || (event == EVENT_SYSTEM_FOREGROUND && target.foreground == Some(hook)))
             {
                 target.pending = true;
                 slot.set(Some(target));
@@ -113,34 +115,58 @@ unsafe extern "system" fn shown(
     });
 }
 
-pub(crate) struct Watch(HWINEVENTHOOK);
+pub(crate) struct Watch {
+    show: HWINEVENTHOOK,
+    foreground: Option<HWINEVENTHOOK>,
+}
+
+fn subscribe(event: u32) -> Result<HWINEVENTHOOK, Error> {
+    // SAFETY: the callback has process lifetime. Each hook subscribes to one
+    // event out of context. The installing STA transfers ownership to Watch.
+    let hook = unsafe {
+        SetWinEventHook(
+            event,
+            event,
+            None,
+            Some(hint),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        return Err(Error::Settings(
+            "Automatic detection unavailable. Choose a window manually.",
+        ));
+    }
+    Ok(hook)
+}
 
 impl Watch {
     pub(crate) fn new(form: HWND, message: u32) -> Result<Self, Error> {
+        Self::install(form, message, false)
+    }
+
+    pub(crate) fn detected(form: HWND, message: u32) -> Result<Self, Error> {
+        Self::install(form, message, true)
+    }
+
+    fn install(form: HWND, message: u32, foreground: bool) -> Result<Self, Error> {
         if TARGET.get().is_some() || form.is_invalid() || message < WM_APP {
             return Err(Error::Identity);
         }
-        // SAFETY: callback has process lifetime. OUTOFCONTEXT installs no
-        // code in another process. This STA exclusively owns the returned hook.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
-                None,
-                Some(shown),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
+        // Guard the first hook before attempting the second. Publish a
+        // single coalescing target only when every required hook is live.
+        let mut watcher = Self {
+            show: subscribe(EVENT_OBJECT_SHOW)?,
+            foreground: None,
         };
-        if hook.is_invalid() {
-            return Err(Error::Settings(
-                "Automatic detection unavailable. Choose a window manually.",
-            ));
+        if foreground {
+            watcher.foreground = Some(subscribe(EVENT_SYSTEM_FOREGROUND)?);
         }
-        let watcher = Self(hook);
         TARGET.set(Some(Target {
-            hook,
+            show: watcher.show,
+            foreground: watcher.foreground,
             form,
             message,
             pending: true,
@@ -154,7 +180,7 @@ impl Watch {
 
     pub(crate) fn acknowledge(&self) {
         if let Some(mut target) = TARGET.get()
-            && target.hook == self.0
+            && target.show == self.show
         {
             target.pending = false;
             TARGET.set(Some(target));
@@ -167,7 +193,12 @@ impl Drop for Watch {
         TARGET.set(None);
         // SAFETY: called once by the owner on the installing thread. Delayed
         // events no longer have a target, even if native removal fails.
-        let _ = unsafe { UnhookWinEvent(self.0) };
+        unsafe {
+            if let Some(foreground) = self.foreground {
+                let _ = UnhookWinEvent(foreground);
+            }
+            let _ = UnhookWinEvent(self.show);
+        }
     }
 }
 
@@ -184,10 +215,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn visibility_notifications_coalesce_and_late_events_have_no_target() -> Result<(), Error> {
+    fn host() -> Result<Host, Error> {
         // SAFETY: predefined window class, static name, no user data.
-        let host = Host(unsafe {
+        Ok(Host(unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("STATIC"),
@@ -202,37 +232,76 @@ mod tests {
                 None,
                 None,
             )?
-        });
-        let message = WM_APP + 90;
-        let watch = Watch::new(host.0, message)?;
-        let hook = watch.0;
-        let pop = || {
-            // SAFETY: retrieve only our scalar test notification. No dispatch.
-            unsafe {
-                PeekMessageW(
-                    &mut MSG::default(),
-                    Some(host.0),
-                    message,
-                    message,
-                    PM_REMOVE,
-                )
-                .as_bool()
-            }
-        };
+        }))
+    }
+
+    const MESSAGE: u32 = WM_APP + 90;
+
+    fn pop(host: &Host) -> bool {
+        // SAFETY: retrieve only our scalar test notification. No dispatch.
+        unsafe {
+            PeekMessageW(
+                &mut MSG::default(),
+                Some(host.0),
+                MESSAGE,
+                MESSAGE,
+                PM_REMOVE,
+            )
+            .as_bool()
+        }
+    }
+
+    #[test]
+    fn visibility_notifications_coalesce_and_late_events_have_no_target() -> Result<(), Error> {
+        let host = host()?;
+        let watch = Watch::new(host.0, MESSAGE)?;
+        assert!(watch.foreground.is_none());
+        let hook = watch.show;
         // SAFETY: native callback uses only handle comparisons. After drop
         // the stale hook token no longer has a corresponding message target.
-        let notify = || unsafe { shown(hook, EVENT_OBJECT_SHOW, host.0, 0, 0, 0, 0) };
-        assert!(pop());
+        let notify = || unsafe { hint(hook, EVENT_OBJECT_SHOW, host.0, 0, 0, 0, 0) };
+        assert!(pop(&host));
         notify();
-        assert!(!pop());
+        assert!(!pop(&host));
         watch.acknowledge();
         notify();
         notify();
-        assert!(pop());
-        assert!(!pop());
+        assert!(pop(&host));
+        assert!(!pop(&host));
         drop(watch);
         notify();
-        assert!(!pop());
+        assert!(!pop(&host));
+        Ok(())
+    }
+
+    #[test]
+    fn detected_games_share_one_wakeup_across_show_and_focus_events() -> Result<(), Error> {
+        let host = host()?;
+        let watch = Watch::detected(host.0, MESSAGE)?;
+        let foreground = watch.foreground.ok_or(Error::Identity)?;
+        let show = watch.show;
+        assert!(Watch::new(host.0, MESSAGE).is_err());
+        // SAFETY: only the test host and copied hook tokens are passed back
+        // to our own callback. The test never changes the foreground window.
+        let notify = |hook, event| unsafe { hint(hook, event, host.0, 0, 0, 0, 0) };
+        notify(foreground, EVENT_SYSTEM_FOREGROUND);
+        assert!(pop(&host));
+        assert!(!pop(&host));
+        watch.acknowledge();
+        notify(show, EVENT_SYSTEM_FOREGROUND);
+        assert!(!TARGET.get().ok_or(Error::Identity)?.pending);
+        notify(foreground, EVENT_SYSTEM_FOREGROUND);
+        assert!(TARGET.get().ok_or(Error::Identity)?.pending);
+        notify(show, EVENT_OBJECT_SHOW);
+        assert!(pop(&host));
+        assert!(!pop(&host));
+        watch.acknowledge();
+        notify(show, EVENT_OBJECT_SHOW);
+        assert!(pop(&host));
+        drop(watch);
+        notify(show, EVENT_OBJECT_SHOW);
+        notify(foreground, EVENT_SYSTEM_FOREGROUND);
+        assert!(!pop(&host));
         Ok(())
     }
 }

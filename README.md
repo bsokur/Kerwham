@@ -26,7 +26,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 **M4 includes a local [gallery and clip editor](#gallery-and-clip-editor).** In the Side mixer, scrub through your clip, zoom in, preview trim edges and remove multiple sections across all tracks. Adjust individual tracks while listening. The editor reads the original without rendering a temporary movie. See the [multi-cut checks](evidence/M4.md#multiple-section-removal) and [timeline measurements](evidence/M4.md#timeline-measurements).
 
-Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
+Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. [Automatic game recording](#automatic-game-recording), Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
@@ -139,10 +139,6 @@ The status strip shows whether capture is off, recording or frozen. The capture 
 
 Closing settings or pressing Escape hides the window. **Recording continues in the tray.** Click the tray icon to reopen settings. Use **Quit Kerwham** from its menu or press Ctrl+Q inside the window to exit.
 
-On **Games**, **Start at Windows sign-in** launches this copy in the tray for your Windows account. **Record approved games** independently enables automatic selection. Both switches default to off and apply immediately. To approve a game, select it manually and choose **Remember this game** while recording. The local list holds up to eight executable identities and window classes. Only approve dedicated games. A browser or shared launcher can show private content.
-
-Automatic recording needs one verified, visible match. If there are multiple matches or the game has changed, select a window manually. Use **Review or revoke** to inspect approvals. Revoking stops recording and clears history. The tray shows whether detection is watching or paused. Use **Resume automatic detection** after pausing, locking or ending a session. Kerwham never switches a live capture to another game.
-
 **Auto 60 → 30 fps** is off by default. When enabled, capacity skips above 5% in each of two consecutive five-second intervals restart recording at 30 fps. This clears live replay history and preserves the source, audio choices, size and bitrate. A sealed save keeps its original settings. Start a new selection to return to 60 fps.
 
 On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
@@ -153,13 +149,29 @@ On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero 
 
 While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
+### Automatic game recording
+
+To skip the window picker, open **Settings → Games → Recording mode**, choose **All detected games** and confirm. Bring the game to the foreground. When the tray or Settings shows **Recording** with available history, press **F8** to save a clip. Kerwham keeps recent gameplay in memory until you request a save. **Start at Windows sign-in** independently launches Kerwham in the tray. Mode, sign-in and game rule changes apply immediately.
+
+| Recording mode | When capture starts |
+| --- | --- |
+| **Manual** (default) | You select one window with **Choose window**. |
+| **Approved games** | One visible window matches a saved executable identity and window class. To approve a game, select it manually and click **Remember this game** while recording. Use **Review approved games** to revoke an approval. Game updates may require fresh approval. |
+| **All detected games** | A recognized game is in front, even on its first launch. After a clean game exit, Kerwham clears history and watches for the next game. |
+
+**Exclude a game** lets you choose its actual game `.exe` before launch. A launcher and the game it starts can be different executables. During capture, **Stop and exclude this game** stops recording, clears live history and pauses detection. Use **Review exclusions** while idle to remove a rule. Exclusions block both automatic modes, including after an update at the same path. Add a new rule if the executable moves or changes name. Manual selection and separately enabled audio inputs remain available.
+
+Detection uses [window classes and installation paths](src/approvals/detection.rs) for supported game engines and libraries. Fullscreen alone is insufficient. A game can be missed, and a game-like app can match. Use **Approved games** for tighter control. Kerwham stays with one window during play. If detection pauses after **Pause and clear**, lock, an abnormal exit or an ambiguous match, choose **Resume automatic detection** or select a window manually.
+
+An existing **Record approved games** preference stays in **Approved games**. Kerwham stores up to eight approvals and 32 exclusions within the 16 KiB settings limit. The first exclusion or selection of **All detected games** uses a newer settings format in the same file. Older builds cannot read it. If saving game rules fails, Kerwham switches to Manual for this launch. Resolve the warning and use **Save settings** before restarting.
+
 ### Remember your microphone and Discord
 
 1. In **Recording**, select your microphone and enable **Discord** if you want its audio.
 2. While idle, click **Save settings**. Kerwham asks once for each new voice input. Choose **Yes** to restore it on future launches. **No** keeps that input on for this launch only. You can still save your other preferences.
 3. Check the **Remembered** line under **Audio tracks**. Turning an input off forgets it immediately. If Kerwham warns that it couldn't update the file, retry **Save settings** before restarting. Selecting a different microphone requires a new confirmation to remember it.
 
-Saved inputs apply to manual recordings and to approved games when **Record approved games** is on, including after Windows sign-in. Saving an input leaves those startup switches unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
+Saved inputs apply to manual recordings and both automatic modes, including after Windows sign-in. Saving an input leaves the recording mode unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
 
 Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. **Forget mic** turns off the microphone and removes the saved permission. **Turn off mic** ends a selection made for this launch. To switch devices, turn off the current mic, then open **Microphone** again. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](evidence/M3.md#saved-voice-settings).
 
@@ -169,7 +181,7 @@ F8 clips can have **five separate audio tracks**. In addition to Game and Microp
 
 1. While idle, open **Audio mixer**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
 2. Turn on **In mix** for apps you want to hear in the [default F8 mix](#f8-playback-mix). Apps start with **In mix** off.
-3. Click **Save settings**. Confirm each app you want restored for manual and approved game recordings, including after sign-in. Declining keeps that selection for this launch. Kerwham stores confirmed paths, file identities and preferences locally. Clips show the executable basename, such as `App 1 - Chat.exe`.
+3. Click **Save settings**. Confirm each app you want restored for manual and automatic recordings, including after sign-in. Declining keeps that selection for this launch. Kerwham stores confirmed paths, file identities and preferences locally. Clips show the executable basename, such as `App 1 - Chat.exe`.
 4. For F9, select the app under **Recording → Save sound from**. F9 follows that slot and is unavailable while the source is off.
 
 Click a saved app to turn recording off and keep its mix settings or choose **Remove application** to forget it. If a settings write fails, retry **Save settings** before restarting.

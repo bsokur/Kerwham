@@ -146,17 +146,23 @@ impl Process {
         Ok(process)
     }
 
-    /// Require a signaled process and a matching Application Error report.
-    /// Unavailable, late, ambiguous and ordinary exits never authorize retention.
-    pub(crate) fn crash_confirmed(&self) -> bool {
-        if !matches!(self.exited(), Ok(true)) {
-            return false;
+    pub(crate) fn exit_code(&self) -> Result<Option<u32>, Error> {
+        if !self.exited()? {
+            return Ok(None);
         }
         let mut code = 0;
         // SAFETY: The signaled process handle remains live during the query.
-        if unsafe { GetExitCodeProcess(self.handle(), &mut code) }.is_err()
-            || code & 0x8000_0000 == 0
-        {
+        unsafe { GetExitCodeProcess(self.handle(), &mut code)? };
+        Ok(Some(code))
+    }
+
+    /// Require a signaled process and a matching Application Error report.
+    /// Unavailable, late, ambiguous and ordinary exits never authorize retention.
+    pub(crate) fn crash_confirmed(&self) -> bool {
+        let Ok(Some(code)) = self.exit_code() else {
+            return false;
+        };
+        if code & 0x8000_0000 == 0 {
             return false;
         }
         corroborated(|| reported(self.pid, self.created, code))
@@ -593,6 +599,7 @@ mod tests {
         let this = Process::open(std::process::id())?;
         assert_eq!(this.pid(), std::process::id());
         assert!(!this.exited()?);
+        assert_eq!(this.exit_code()?, None);
         assert!(!this.crash_confirmed());
         Ok(())
     }

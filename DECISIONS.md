@@ -6,7 +6,7 @@ The owner approved all seven product decisions and related recommendations. The 
 
 | Request | Implementation decision | Stage and proof |
 | --- | --- | --- |
-| 1. Automatically capture games | Optional sign-in startup and separate automatic capture of explicitly approved games. Manual selection remains available. | M3 · T11 |
+| 1. Automatically capture games | Choose Manual, Approved games or All detected games independently of sign-in startup. Exclusions block both automatic modes. | M3 · T11 |
 | 2. Independent microphone, game and Discord | Three optional AAC sources, each with its own clock mapping, consent boundary and label. Original MP4 keeps sources separate. | M0b and M2 · T02, T05, T12 |
 | 3. Audio-only shortcut | F9 saves up to the last 15 s of the selected enabled source to M4A. No video required. F8 and F9 share the writer. | M2 · T04, T13 |
 | 4. Minimal gallery | Same process as editor. Sort local media, generate visible thumbnails on demand and confirm any removal. | M4 · T16 |
@@ -49,6 +49,7 @@ The owner approved all seven product decisions and related recommendations. The 
 | D29 | Extend D27 and D28 with two application slots alongside the verified Discord preset. Confirm each app separately and pin its process tree. Preserve original levels. Apply per-app volume and inclusion only to playback. Keep disabled presets until removal. | Bound recording and editing to five originals and one optional mix. Check identity, performance, player selection and isolation on additional systems before raising that limit. |
 | D30 | The desktop Audio mixer extends D27 and D29 with saved 0–200% levels and separate playback inclusion for all five sources. Limit boosted stereo peaks together before encoding. Keep consent, F9 and editing independent of playback gain. | Verify generated and live signals separately. The sample ceiling applies before AAC encoding. |
 | D31 | Play directly from the pinned source in the [Side mixer](src/editor/ui/session.rs). Decode bounded video and per-source PCM ahead of the playhead. Route the live mix to WASAPI. Use the same levels, solo, mute, peak setting and intervals for export. | Preview trades resolution and limiter look-ahead for responsiveness. Measure seeks, joins and audio latency on other systems before setting a latency target. |
+| D32 | Extend D22 with a separately confirmed **All detected games** mode. Require a recognized foreground game, revalidate at handoff and resume watching after a clean game exit. Exclude by executable path in both automatic modes. Keep existing approvals and audio permissions unchanged. | Detection can miss games or match other apps using game engines. Keep Manual as the default and offer [per-game controls](README.md#automatic-game-recording). |
 
 ## Verification still needed
 

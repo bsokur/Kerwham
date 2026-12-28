@@ -4,7 +4,7 @@ Game audio starts enabled. Microphone and Discord each require a separate opt-in
 
 ## Remembering a voice input
 
-Voice inputs start off. In the desktop app, **Save settings** asks separately whether each newly enabled voice input should return on future launches. Declining keeps the selection for the current launch only. Show current and remembered sources when approving games. Explain that future recordings include automatic starts for approved games when enabled, even after Windows sign-in.
+Voice inputs start off. In the desktop app, **Save settings** asks separately whether each newly enabled voice input should return on future launches. Declining keeps the selection for the current launch only. Show current and remembered sources when approving games or enabling automatic recording. Explain that future recordings include both automatic modes, even after Windows sign-in.
 
 Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave recording and automatic detection paused. Resolve desktop Discord again at recording time. Never restore a process ID or infer permission from a playback preference or an F9 source. Turning off an input removes its grant immediately. If the write fails, keep it off for this launch, pause detection and warn that the user must retry saving before restart.
 

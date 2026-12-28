@@ -1,6 +1,6 @@
 # Start, pause and recover a session
 
-At M3, the Kerwham tray provides settings, game selection and both save commands. Start idle on first launch. Running at login and recording approved games are independent switches, both off by default.
+At M3, the Kerwham tray provides settings, game selection and both save commands. Start idle on first launch. Windows sign-in startup defaults to off. The recording mode defaults to Manual.
 
 ## Pick a game once
 
@@ -9,8 +9,10 @@ Offer eligible windows with recognizable application names. A manual choice auth
 | Event | Expected behavior | Acceptance check |
 | --- | --- | --- |
 | Login startup enabled | Launch one tray instance. Apply capture permissions separately. | A second launch activates existing controls. |
-| One approved match | Auto-start only when enabled and idle. | Disabling automatic capture leaves manual selection available. |
-| Uncertain or multiple candidates | Ask which game to capture. | Cancel leaves capture off. Another game never replaces an active source. |
+| One approved match | Start when idle in Approved games mode. | The executable identity and window class still match. |
+| Recognized foreground game | In All detected games mode, recheck a single eligible window and its owner after focus settles. | A clean process exit clears history and resumes watching. A deliberate stop keeps detection paused. |
+| Excluded executable | Block automatic starts in both modes. | Replacing the executable at the same path keeps it excluded. Manual selection remains available. |
+| Uncertain or multiple candidates | Stay idle and offer manual selection. | Another game never replaces an active source. |
 | F8 or F9 | F8 saves MP4. F9 saves up to 15 seconds of one track as M4A, defaulting to game audio. | Holding a key triggers once. A second request returns Busy. An unavailable chosen source disables F9. |
 | Save completed | Show the file, actual duration and Open folder. | Optional success sound defaults off. Play it only after publication. |
 

@@ -18,7 +18,7 @@ extern "system" fn control(event: u32) -> BOOL {
 }
 
 thread_local! {
-    // Only the recording MTA observes this selection's cancellation.
+    // Media owners observe this selection's cancellation on their own MTAs.
     // A sealed writer keeps its own permits and can finish independently.
     static SESSION: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const {std::cell::RefCell::new(None)};
 }

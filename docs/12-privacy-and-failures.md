@@ -4,7 +4,7 @@ Use standard user privileges. The tray shows which game and audio sources are ac
 
 ## Data boundaries
 
-- **Consent.** Login startup and automatic game capture require separate opt-ins. Only previously approved games qualify. Ask if identity is uncertain. Record game audio by default and explain that it can include voices. Microphone and selected Discord process capture each require explicit consent.
+- **Consent.** Login startup and automatic game capture require separate opt-ins. Confirm each automatic mode and explain the chance of false matches before enabling All detected games. Honor exclusions in both modes. Stay idle if identity is uncertain. Record game audio by default and explain that it can include voices. Microphone, Discord and other application inputs each require explicit consent.
 - **Controls.** Register only configured shortcuts. Never monitor global input, hook games or request elevation. Pause clears live and frozen history. Already sealed user requests may finish.
 - **Storage.** Keep unsaved media in memory. Windows paging and crash dumps remain possible. Keep settings local. Explain that a separately synced destination could upload files. Neither process contacts a cloud service.
 - **Diagnostics.** Bound counters and recent errors. Include stage, class, elapsed time, queued bytes, drops, retained duration and encoder. Exclude titles, names, paths, recordings and input. Export only on request.

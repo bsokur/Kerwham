@@ -16,7 +16,7 @@ use crate::{
     Error,
     live::desktop::{Recorder, Status},
     quality::Quality,
-    settings::Settings,
+    settings::{CaptureMode, Settings},
 };
 use kerwham::Source;
 use std::{
@@ -93,6 +93,8 @@ const AUTO: u16 = 154;
 const REMEMBER: u16 = 155;
 const REVIEW: u16 = 156;
 const RESUME: u16 = 157;
+const EXCLUDE: u16 = 168;
+const EXCLUSIONS: u16 = 169;
 const WATCH_STATUS: u16 = 158;
 const PRESET: u16 = 141;
 const HEIGHT_CHOICE: u16 = 142;
@@ -143,13 +145,13 @@ const PAGES: &[(u16, &[u16])] = &[
             AUTO,
             REMEMBER,
             REVIEW,
+            EXCLUDE,
+            EXCLUSIONS,
             RESUME,
             WATCH_STATUS,
             159,
             160,
             161,
-            162,
-            163,
             164,
         ],
     ),
@@ -334,8 +336,10 @@ struct App {
     #[cfg(test)]
     fixture: Option<(u32, usize)>,
     watch: Option<crate::approvals::Watch>,
+    settling: Option<usize>,
     saved: Settings,
     automatic_session: bool,
+    rules_unsaved: bool,
     page: u16,
     scan: Option<std::thread::JoinHandle<(PathBuf, Result<u64, Error>)>>,
     worker: Option<Recorder>,
@@ -399,8 +403,10 @@ impl App {
             #[cfg(test)]
             fixture: None,
             watch: None,
+            settling: None,
             saved: draft.clone(),
             automatic_session: false,
+            rules_unsaved: false,
             page: RECORDING,
             scan: None,
             form,
@@ -436,6 +442,11 @@ impl App {
         if let Err(error) = restored.and_then(|()| app.arm()) {
             app.games_status()?;
             app.form.text(NOTICE, &error.to_string())?;
+        } else if app.watch.is_some() {
+            app.form.text(
+                NOTICE,
+                "Automatic detection is on. Review recording mode and exclusions in Games.",
+            )?;
         }
         Ok(app)
     }
@@ -617,6 +628,8 @@ impl App {
             self.record_controls(live)?;
         }
         if current.game != self.status.game || current.frozen != self.status.frozen {
+            self.form
+                .enable(EXCLUDE, current.game.is_some() && !current.frozen)?;
             self.form.enable(
                 REMEMBER,
                 !self.automatic_session && !current.frozen && current.game.is_some(),
@@ -624,7 +637,12 @@ impl App {
         }
         if current.fps > 0 && self.status.fps == 0 && self.automatic_session {
             self.tray.notice(&format!(
-                "Recording approved game · {}",
+                "Recording {} · {}",
+                if self.draft.mode == CaptureMode::Detected {
+                    "detected game"
+                } else {
+                    "approved game"
+                },
                 enabled_names(&self.draft)
             ));
         }
@@ -654,12 +672,25 @@ impl App {
         }
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
+            let resume = self.automatic_session
+                && self.draft.mode == CaptureMode::Detected
+                && current.game_exited;
             self.automatic_session = false;
             self.form.timer(self.scan.is_some())?;
             self.sync()?;
             self.games_status()?;
             let edit = self.after_stop.take();
             result?;
+            if self.rules_unsaved {
+                return self.form.text(NOTICE, games::UNSAVED);
+            }
+            if resume && !self.quitting && edit.is_none() {
+                self.arm()?;
+                return self.form.text(
+                    NOTICE,
+                    "Game closed. History cleared. Watching for the next game.",
+                );
+            }
             if let Some(id) = edit
                 && !self.quitting
             {
@@ -725,8 +756,9 @@ impl App {
         &mut self,
         candidate: Option<crate::approvals::Candidate>,
     ) -> Result<(), Error> {
-        self.watch = None;
+        self.disarm();
         if let Some(worker) = &self.worker {
+            self.automatic_session = false;
             worker.stop();
             self.form.text(
                 NOTICE,
@@ -741,7 +773,7 @@ impl App {
             self.form.timer(true)?;
             self.automatic_session = candidate.is_some();
             let started = match candidate {
-                Some(game) => Recorder::approved(self.draft.clone(), mic, game),
+                Some(game) => Recorder::automatic(self.draft.clone(), mic, game),
                 None => Recorder::start(self.draft.clone(), mic),
             };
             match started {
@@ -754,7 +786,7 @@ impl App {
             self.form.text(
                 NOTICE,
                 if self.automatic_session {
-                    "Checking the approved window and audio sources…"
+                    "Checking the game window and audio sources…"
                 } else {
                     "Choose one SDR window. If prompted, click the picker window first."
                 },
@@ -808,7 +840,7 @@ impl App {
                 } else {
                     "Resume automatic detection"
                 },
-                !active && self.draft.automatic && !self.draft.games.is_empty(),
+                !active && self.draft.can_watch(),
             ),
             (0, "", false),
             (GALLERY, "Open gallery", true),
@@ -832,7 +864,9 @@ impl App {
         };
         match id {
             START => self.start_or_stop(None),
-            SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME => self.game_control(id),
+            SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME | EXCLUDE | EXCLUSIONS => {
+                self.game_control(id)
+            }
             HISTORY => self.estimate(),
             APPLY if self.worker.is_some() => {
                 self.read_numbers()?;
@@ -990,9 +1024,9 @@ impl App {
                 if !self.confirm(
                     "Record desktop Discord?",
                     if self.draft.audio.discord.mix {
-                        "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts can be recorded on a separate track and included in the default mix."
+                        "Allow desktop Discord audio until Kerwham exits, including automatic recordings? Calls, voices and alerts can be recorded on a separate track and included in the default mix."
                     } else {
-                        "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts will have a separate track."
+                        "Allow desktop Discord audio until Kerwham exits, including automatic recordings? Calls, voices and alerts will have a separate track."
                     },
                 ) {
                     return Ok(());
@@ -1003,7 +1037,10 @@ impl App {
             MIC => {
                 let list = voice::microphones()?;
                 let mut labels = vec!["Off".to_owned()];
-                labels.extend(list.iter().map(|(_, name)| format!("Record · {name}")));
+                labels.extend(
+                    list.iter()
+                        .map(|(_, name)| format!("Record including automatic starts · {name}")),
+                );
                 let anchor = if self.page == MIXER { APP_MIC } else { MIC };
                 let Some(n) = self.pick(anchor, &labels)? else {
                     return Ok(());
@@ -1101,6 +1138,7 @@ impl App {
                 }
                 _ if self.quitting => Ok(()),
                 Action::Inspect => self.discover(),
+                Action::Settled => self.settled(),
                 Action::Suspend => {
                     self.after_stop = None;
                     self.suspend()

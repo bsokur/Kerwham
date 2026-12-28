@@ -152,6 +152,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub(super) enum Action {
     Measure,
     Inspect,
+    Settled,
     Suspend,
     Command(u16),
     Menu,
@@ -467,6 +468,20 @@ impl Form {
         }
         Ok(())
     }
+    pub(super) fn settle_timer(&self, active: bool) -> Result<(), Error> {
+        // SAFETY: owner-thread timer with no callback. Disarmed on the
+        // first tick or any stop. A queued stale tick conveys no authority.
+        unsafe {
+            if active {
+                if SetTimer(Some(self.hwnd), 3, 750, None) == 0 {
+                    return Err(Native::from_thread().into());
+                }
+            } else {
+                let _ = KillTimer(Some(self.hwnd), 3);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn next(&self) -> Result<Action, Error> {
         let mut msg = MSG::default();
         loop {
@@ -498,6 +513,7 @@ impl Form {
                         POPUP => return Ok(Action::Menu),
                         WM_TIMER if msg.wParam.0 == 1 => return Ok(Action::Tick),
                         WM_TIMER if msg.wParam.0 == 2 => return Ok(Action::Measure),
+                        WM_TIMER if msg.wParam.0 == 3 => return Ok(Action::Settled),
                         _ => {}
                     }
                 }

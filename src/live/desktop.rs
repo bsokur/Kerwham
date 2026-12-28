@@ -1,4 +1,4 @@
-//! One UI handle per selection. The media MTA owns all native resources.
+//! One UI handle per selection. Media workers own their native resources.
 //! The UI sees a small snapshot and can queue at most one save.
 use super::*;
 use crate::settings::Settings;
@@ -20,11 +20,13 @@ pub(crate) struct Status {
     pub(crate) history: u16,
     pub(crate) metrics: Option<metrics::Sample>,
     pub(crate) game: Option<Arc<crate::approvals::Game>>,
+    pub(crate) game_exited: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Bridge {
-    stop: Arc<AtomicBool>,
+    pub(super) detected: bool,
+    pub(super) stop: Arc<AtomicBool>,
     snapshot: Mutex<Status>,
     queued: AtomicU8,
     history: AtomicU16,
@@ -207,18 +209,21 @@ fn pick(ui: &Bridge, controls: &Controls) -> Result<(picker::Source, ()), Error>
 }
 
 impl Recorder {
-    pub(crate) fn approved(
+    pub(crate) fn automatic(
         settings: Settings,
         mic: Option<String>,
         candidate: crate::approvals::Candidate,
     ) -> Result<Self, Error> {
-        let games = settings.games.clone();
-        Self::launch(settings, mic, !cfg!(test), move |_, _| {
-            Ok((candidate.bind(&games)?, ()))
+        let policy = settings.clone();
+        Self::launch(settings, mic, !cfg!(test), move |ui, _| {
+            ui.status().line = "Checking game window…".into();
+            Ok((candidate.bind(&policy)?, ()))
         })
     }
 
-    pub(crate) fn start(settings: Settings, mic: Option<String>) -> Result<Self, Error> {
+    pub(crate) fn start(mut settings: Settings, mic: Option<String>) -> Result<Self, Error> {
+        // A picker session never waits for process exit to rearm detection.
+        settings.mode = crate::settings::CaptureMode::Manual;
         Self::launch(settings, mic, true, pick)
     }
 
@@ -232,7 +237,10 @@ impl Recorder {
         if options.enabled[1] != mic.is_some() {
             return Err(Error::NoAudio);
         }
-        let ui = Arc::new(Bridge::default());
+        let ui = Arc::new(Bridge {
+            detected: settings.mode == crate::settings::CaptureMode::Detected,
+            ..Default::default()
+        });
         ui.status().line = "Picking a window…".into();
         let bridge = Arc::clone(&ui);
         let worker = thread::Builder::new()

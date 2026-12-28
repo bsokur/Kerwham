@@ -5,7 +5,7 @@ M0 builds only kerwham.exe. Add the portable replay library at M1. At M4 the sam
 <!-- visual:architecture -->
 ```mermaid
 flowchart TD
-    A["Approved game"] --> B["D3D11 and H.264"]
+    A["Authorized game window"] --> B["D3D11 and H.264"]
     C["Enabled sources"] --> D["AAC per source"]
     B --> E["Bounded replay"]
     D --> E

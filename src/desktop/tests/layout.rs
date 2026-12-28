@@ -40,6 +40,7 @@ fn check_page(form: &Form, page: u16) -> Result<(), Error> {
                         | LIMIT..=RESCAN
                         | PRESET..=ADAPTIVE
                         | SIGN_IN..=RESUME
+                        | EXCLUDE | EXCLUSIONS
                         | EXPORT
                         | APP_GAME..=LEVEL_TWO
                 );

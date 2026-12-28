@@ -171,7 +171,7 @@ impl App {
 
     fn authorize_app(&self, app: &Application) -> Result<bool, Error> {
         let prompt = format!(
-            "{}\n\nCapture all sound from this app and its child processes, including calls, alerts and other windows? This includes approved games during this launch. Only choose a dedicated app with permission. Clips show its executable name.\n\nUse Save settings to remember it.",
+            "{}\n\nCapture all sound from this app and its child processes, including calls, alerts and other windows? This includes automatic starts for approved games or all detected games during this launch. Only choose a dedicated app with permission. Clips show its executable name.\n\nUse Save settings to remember it.",
             app.path()
         );
         if !self.confirm("Record this application?", &prompt) {
@@ -198,7 +198,7 @@ impl App {
         // Never write unsaved changes to other apps during revocation.
         let failed = persisted && self.saved.save(&self.file).is_err();
         if failed {
-            self.watch = None;
+            self.disarm();
         }
         if remove || !persisted {
             self.form.text(LEVEL_ONE + i as u16, "")?;
