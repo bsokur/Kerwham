@@ -1,5 +1,10 @@
 use super::*;
-use std::time::{Duration, SystemTime};
+use std::{
+    fs::FileTimes,
+    io::Write,
+    os::windows::fs::FileTimesExt,
+    time::{Duration, Instant, SystemTime},
+};
 
 pub(super) fn scratch(name: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("Kerwham-gallery-{name}-{}", std::process::id()));
@@ -112,14 +117,105 @@ fn reads_pin_the_path_and_confirmation_cannot_follow_a_replacement() -> Result<(
     drop(guard);
     let backup = dir.join("old.mp4");
     fs::rename(&file, &backup)?;
+    // Match size and timestamps exactly. Only the by-handle ID distinguishes
+    // the file confirmed before the rename from the replacement.
+    let meta = fs::metadata(&backup)?;
     fs::write(&file, b"replaced")?;
+    File::options().write(true).open(&file)?.set_times(
+        FileTimes::new()
+            .set_created(meta.created()?)
+            .set_modified(meta.modified()?),
+    )?;
+    let current = Entry::load(&file)?;
+    assert_ne!(row.stamp.id, current.stamp.id);
+    assert_eq!(row.stamp.size, current.stamp.size);
+    assert_eq!(row.stamp.created, current.stamp.created);
+    assert_eq!(row.stamp.modified, current.stamp.modified);
     assert!(row.open().is_err());
     assert!(row.delete().is_err());
     assert_eq!(fs::read(&file)?, b"replaced");
-    Entry::load(&file)?.delete()?;
+    current.delete()?;
     assert!(!file.try_exists()?);
     assert_eq!(fs::read(&backup)?, b"original");
     fs::remove_file(backup)?;
     fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "creates 16,385 disposable one-byte files on a local Windows drive"]
+fn full_gallery_keeps_the_last_match_and_rejects_overflow() -> Result<()> {
+    struct Fixture {
+        dir: PathBuf,
+        count: usize,
+    }
+    impl Fixture {
+        fn path(&self, i: usize) -> PathBuf {
+            self.dir
+                .join(format!("Élan-{i:05}.{}", FORMATS[i % FORMATS.len()]))
+        }
+
+        fn add(&mut self) -> Result<()> {
+            let mut file = File::create_new(self.path(self.count))?;
+            self.count += 1;
+            file.write_all(&[1])?;
+            Ok(())
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for i in 0..self.count {
+                let _ = fs::remove_file(self.path(i));
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+    let mut fixture = Fixture {
+        dir: scratch("capacity")?,
+        count: 0,
+    };
+    for _ in 0..MAX_ROWS {
+        fixture.add()?;
+    }
+    let job = Job::default();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let mut rows = scan(&fixture.dir, &job)?;
+        let scanned = start.elapsed();
+        assert_eq!(rows.len(), MAX_ROWS);
+        let start = Instant::now();
+        assert_eq!(usage(&fixture.dir)?, MAX_ROWS as u64);
+        let charged = start.elapsed();
+        let start = Instant::now();
+        sort(&mut rows, Sort::Name, false);
+        let sorted = start.elapsed();
+        let mut matches = Matches::default();
+        let start = Instant::now();
+        matches.rebuild(&rows, Filter::All, "ÉLAN");
+        let filtered = start.elapsed();
+        eprintln!(
+            "Gallery {MAX_ROWS} rows: scan {scanned:?}, usage {charged:?}, sort {sorted:?}, filter {filtered:?}"
+        );
+        assert_eq!(matches.len(&rows), MAX_ROWS);
+        let last = matches.get(&rows, MAX_ROWS - 1).ok_or(Error::Worker)?;
+        assert_eq!(last.path, fixture.path(MAX_ROWS - 1));
+        assert!(matches.get(&rows, MAX_ROWS).is_none());
+        let buffer = matches.indices.as_ptr();
+        matches.rebuild(&rows, Filter::Audio, &last.name);
+        assert_eq!(matches.indices.as_ptr(), buffer);
+        assert_eq!(matches.len(&rows), 1);
+        assert!(std::ptr::eq(
+            matches.get(&rows, 0).ok_or(Error::Worker)?,
+            last
+        ));
+        drop(last.open()?);
+    }
+    fixture.add()?;
+    let error = scan(&fixture.dir, &job).err().ok_or(Error::Worker)?;
+    assert_eq!(error.to_string(), TOO_LARGE.to_string());
+    assert_eq!(usage(&fixture.dir)?, MAX_ROWS as u64 + 1);
+    let dir = fixture.dir.clone();
+    drop(fixture);
+    assert!(!dir.try_exists()?);
     Ok(())
 }
