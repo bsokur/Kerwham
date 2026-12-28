@@ -159,6 +159,8 @@ To hear Discord in the mix, enable **Discord** and **Include Discord in default 
 
 The recorder adds a 160 kb/s stereo mix when at least two sources contribute. That costs about 2.4 MB per two minutes of replay. Otherwise the first recorded source is the default. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
 
+Windows selected the mix automatically in [all six generated playback tests](evidence/M4.md#f8-playback-mix). Other players can choose a different track.
+
 > [!IMPORTANT]
 > Anyone with the original MP4 can switch to any recorded track, including Discord when it was left out of the mix. To share fewer sources, mute them in the editor and share the exported copy.
 
