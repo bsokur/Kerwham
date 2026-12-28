@@ -31,7 +31,9 @@ Kerwham runs in the Windows notification area and opens native settings. A fresh
 
 [Recording quality](#recording-quality) defaults to **1080p60 with Auto bitrate**. Choose Native to keep the game's resolution up to 4K, or cap the output to save GPU work and replay memory.
 
-The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
+**Replay performance.** In [three paired 1080p60 tests](evidence/M3.md#replay-resource-use), Kerwham used less CPU in every pair. Median recorder CPU fell from 1.39% to 1.09% of the machine. Both builds delivered about 60 frames per second with zero capacity skips. Median peak private memory rose by 3.9 MB, and F8 still took about 3.4 seconds to save and verify a 16-second clip. These measurements used generated motion and Automatic tracks with no additional apps playing. In-game frame times remain unmeasured.
+
+The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate 320 × 180 replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 283 ms at that size. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
 **M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
 

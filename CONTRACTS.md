@@ -27,8 +27,8 @@ PTS is presentation time. DTS is decode time. An IDR is an independently decodab
 | Boundary | Behavior | Failure or saturation |
 | --- | --- | --- |
 | UI to coordinator | Select, resume, pause, save, update settings, stop. Return immediately after dispatch. | Give a visible refusal if a command cannot enter. Stop and privacy invalidation must use a priority path independent of a full inbox. |
-| Frame callback to video path | Timestamp and transfer a valid rectangle into an owned surface. Release the Windows frame. | Drop pre-encode work if no slot. Never queue unbounded references or hold frames for disk I/O. |
-| Audio callback to encoder | Copy a bounded PCM span with source timestamps into a reusable pool. | Release the original packet on its owning thread. Stop and reset if continuity cannot be restored. |
+| Frame callback to video path | Signal the session event. The media owner reads the timestamp, copies the valid rectangle to an owned surface and releases the Windows frame. | Coalesce notifications and drain the pool. Drop pre-encode work if no slot. Never hold frames for disk I/O. |
+| Audio input to encoder | Dedicated process readers wait on a packet event with a bounded timeout. Copy a bounded PCM span with source timestamps into reusable storage. | Release the original packet on its owning thread. Stop and reset if continuity cannot be restored. |
 | Encoders to index | Serialize immutable packets via bounded handoffs. Preserve per-track order. Confirm the format ID before admitting a sample. | Reject a late generation. A dropped encoded packet invalidates dependent history, unlike a pre-encode skip. |
 | Coordinator to writer | Transfer one sealed ordered snapshot. Pass metadata and shared handles, then release each as written. | A terminal writer error releases outstanding handles, leaving the current generation free to continue. |
 | Writer to UI | Return a typed terminal result using the request ID. | An old completion can report its original path. It must never reactivate a previous session or mislabel a pending request. |
