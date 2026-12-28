@@ -15,6 +15,9 @@ const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 pub(super) const NAV: i32 = 48;
 const HEIGHT: i32 = 580 + NAV;
+fn number_field(id: u16) -> bool {
+    matches!(id, HISTORY | GRACE | LIMIT | LEVEL_GAME..=LEVEL_TWO)
+}
 pub(super) const CLASS: PCWSTR = w!("Kerwham.Settings.1");
 pub(super) const COMMAND: u32 = WM_APP + 1;
 pub(super) const REOPEN: u32 = WM_APP + 2;
@@ -70,10 +73,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_COMMAND => {
                 let id = wp.0 as u16;
                 let code = (wp.0 >> 16) as u32;
-                if lp.0 != 0
-                    && (code == BN_CLICKED
-                        || (code == EN_CHANGE && matches!(id, HISTORY | GRACE | LIMIT)))
-                {
+                if lp.0 != 0 && (code == BN_CLICKED || (code == EN_CHANGE && number_field(id))) {
                     post(COMMAND, usize::from(id));
                 }
             }
@@ -233,16 +233,16 @@ impl Form {
         label(SOURCE, "", 353, 99, 410, 23, 0)?;
         label(INPUTS, "", 44, 125, 716, 20, 1)?;
         button(RECORDING, "Recording", 24, 164, 120, 36)?;
-        button(APPS, "App audio", 152, 164, 120, 36)?;
+        button(MIXER, "Audio mixer", 152, 164, 120, 36)?;
         button(STORAGE, "Storage", 280, 164, 120, 36)?;
         button(ADVANCED, "Advanced", 408, 164, 120, 36)?;
         button(GAMES, "Games", 536, 164, 120, 36)?;
         button(DIAGNOSTICS, "Diagnostics", 664, 164, 120, 36)?;
-        label(200, "Record application audio", 44, 185, 334, 26, 2)?;
-        label(201, "Default playback mix", 432, 185, 334, 26, 2)?;
+        label(210, "Record audio", 44, 185, 334, 26, 2)?;
+        label(211, "Default playback mix", 432, 185, 334, 26, 2)?;
         label(
-            202,
-            "Each app gets its own editable track.",
+            212,
+            "Each input keeps its original track and level.",
             44,
             214,
             334,
@@ -250,19 +250,21 @@ impl Form {
             1,
         )?;
         label(
-            203,
-            "Levels leave the original tracks unchanged.",
+            213,
+            "Volume 0–200%   ·   Peak protection on",
             432,
             214,
             334,
             22,
             1,
         )?;
-        for i in 0..3u16 {
-            let y = 247 + i32::from(i) * 54;
-            button(APP_DISCORD + i, "", 44, y, 332, 38)?;
-            button(MIX_PRESET + i, "", 432, y, 154, 38)?;
-            button(LEVEL_PRESET + i, "", 596, y, 168, 38)?;
+        for source in Source::ALL {
+            let i = source as u16;
+            let y = 237 + i32::from(i) * 35;
+            button(APP_GAME + i, "", 44, y, 332, 30)?;
+            button(MIX_GAME + i, "", 432, y, 154, 30)?;
+            label(214 + i, "Volume %", 604, y + 4, 80, 24, 0)?;
+            self.child(LEVEL_GAME + i, "", [688, y + 1, 76, 28], 0, Kind::Number)?;
         }
         label(166, "Process and GPU", 44, 185, 330, 26, 2)?;
         label(167, "Media", 432, 185, 330, 26, 2)?;
@@ -551,7 +553,13 @@ impl Form {
         let len = unsafe { GetWindowTextW(edit, &mut buf) };
         String::from_utf16_lossy(&buf[..len as usize])
             .parse()
-            .map_err(|_| Error::Settings("Enter whole numbers for history, recovery and storage."))
+            .map_err(|_| {
+                Error::Settings(if matches!(id, LEVEL_GAME..=LEVEL_TWO) {
+                    "In Audio mixer, enter whole percentages from 0 to 200."
+                } else {
+                    "Enter whole numbers for history, recovery and storage."
+                })
+            })
     }
     pub(super) fn show(&self) {
         // SAFETY: Only ever restore and foreground our own form.
@@ -639,11 +647,7 @@ impl Form {
                         && GetParent(msg.hwnd).ok() == Some(self.hwnd)
                     {
                         let id = GetDlgCtrlID(msg.hwnd) as u16;
-                        return Ok(Action::Command(if matches!(id, HISTORY | GRACE | LIMIT) {
-                            APPLY
-                        } else {
-                            id
-                        }));
+                        return Ok(Action::Command(if number_field(id) { APPLY } else { id }));
                     }
                 }
                 if !IsDialogMessageW(self.hwnd, &msg).as_bool() {

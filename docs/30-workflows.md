@@ -5,7 +5,7 @@ R11 to R20 extend the core contract. The referenced tests are in chapter 32. New
 | ID | Acceptance condition | Test |
 | --- | --- | --- |
 | R11 | Sign-in startup and automatic recording are independent. Automatically attach only to a unique revalidated game on the player's allowlist. Provide manual selection and revocation. | T11 |
-| R12 | Independently enable game, microphone, desktop Discord and up to two selected application trees. Save confirmed app choices and per-app playback levels. Preserve one labeled AAC track per enabled source and exactly one default when any exist. Never record an unapproved source. | T12 |
+| R12 | Independently enable game, microphone, desktop Discord and up to two selected application trees. Save confirmed app choices and separate default mix switches and 0–200% levels for every source. Protect boosted mixes against clipping. Preserve one labeled AAC track per enabled source and exactly one default when any exist. Never record an unapproved source. | T12 |
 | R13 | F9 saves up to 15 seconds from a chosen enabled audio source as M4A without any video requirement. It has an independent binding and uses the same single writer as F8. | T13 |
 | R14 | Confirmed unexpected game termination stops every input immediately. Keep eligible history frozen for the configured interval. Pause, lock, sleep, dismissal, source change or expiry clears it. | T14 |
 | R15 | Standard, Economy and Custom expose resolution, frame rate, bitrate and duration. Estimate playable time for the current track count. Display real retained seconds and any limit. | T15 |

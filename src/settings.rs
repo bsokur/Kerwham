@@ -3,7 +3,7 @@ mod apps;
 use crate::approvals::Game;
 use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
-pub(crate) use apps::{AppTrack, Applications, Permission};
+pub(crate) use apps::{AppTrack, AudioSettings, MAX_VOLUME, Permission};
 use kerwham::{Limits, Policy, SECOND, Source};
 use std::{
     io::Read,
@@ -38,9 +38,7 @@ pub(crate) struct Settings {
     pub(crate) audio_key: u8,
     pub(crate) enabled: [bool; 3],
     pub(crate) remembered: Remembered,
-    // Playback preference only. This cannot enable Discord capture.
-    pub(crate) mix_discord: bool,
-    pub(crate) apps: Applications,
+    pub(crate) audio: AudioSettings,
     pub(crate) chosen: Source,
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
@@ -60,8 +58,7 @@ impl Settings {
             audio_key: 9,
             enabled: [true, false, false],
             remembered: Remembered::default(),
-            mix_discord: false,
-            apps: Applications::default(),
+            audio: AudioSettings::default(),
             chosen: Source::Game,
             folder,
             limit_gib: 0,
@@ -74,7 +71,7 @@ impl Settings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        self.apps.validate()?;
+        self.audio.validate()?;
         // Match the WASAPI endpoint buffer, including its terminating NUL.
         // Reject line breaks on write as well as untrusted IDs on read.
         if let Some(id) = &self.remembered.mic_id
@@ -132,13 +129,12 @@ impl Settings {
 
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
         let sources = self
-            .apps
+            .audio
             .enabled(self.enabled)
             .into_iter()
             .map(u8::from)
             .sum::<u8>();
-        let mixed =
-            crate::live_audio::mix_sources(self.enabled, self.mix_discord, &self.apps).is_some();
+        let mixed = crate::live_audio::mix_sources(self.enabled, &self.audio).is_some();
         let ticks = Policy::new(self.history, self.grace)?.estimate_replay(
             u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
             sources,
@@ -187,17 +183,17 @@ impl Settings {
         for game in &self.games {
             text.push_str(&format!("game={}\n", game.encode()));
         }
-        text.push_str(&format!("mix_discord={}\n", self.mix_discord));
-        let app_settings = self.apps != Applications::default();
-        if self.remembered.mic_id.is_some() || self.remembered.discord || app_settings {
+        text.push_str(&format!("mix_discord={}\n", self.audio.discord.mix));
+        let audio_details = self.audio != AudioSettings::default();
+        if self.remembered.mic_id.is_some() || self.remembered.discord || audio_details {
             match &self.remembered.mic_id {
                 Some(id) => text.push_str(&format!("remember_mic=endpoint:{id}\n")),
                 None => text.push_str("remember_mic=off\n"),
             }
             text.push_str(&format!("remember_discord={}\n", self.remembered.discord));
         }
-        if app_settings {
-            self.apps.append(&mut text);
+        if audio_details {
+            self.audio.append(&mut text);
         }
         if text.len() > MAX_BYTES {
             return Err(INVALID);
@@ -232,8 +228,7 @@ impl Settings {
             audio_key: field("audio=")?.parse().map_err(|_| INVALID)?,
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
             remembered: Remembered::default(),
-            mix_discord: false,
-            apps: Applications::default(),
+            audio: AudioSettings::default(),
             chosen: match field("choice=")? {
                 "game" => Source::Game,
                 "mic" => Source::Microphone,
@@ -319,7 +314,7 @@ impl Settings {
             }
         }
         if let Some(mix) = lines.next() {
-            settings.mix_discord = mix
+            settings.audio.discord.mix = mix
                 .strip_prefix("mix_discord=")
                 .ok_or(INVALID)?
                 .parse()
@@ -342,7 +337,7 @@ impl Settings {
             settings.enabled[2] = settings.remembered.discord;
         }
         if let Some(volume) = lines.next() {
-            settings.apps = Applications::parse(volume, &mut lines)?;
+            settings.audio.read_details(volume, &mut lines)?;
         }
         if lines.next().is_some() {
             return Err(INVALID);
@@ -358,6 +353,52 @@ mod tests {
     use std::{env, fs};
 
     #[test]
+    fn mixer_restores_levels_without_grants_and_rejects_partial_updates() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-mixer-profile-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.audio.game.mix = false;
+        s.audio.game.volume = 0;
+        s.audio.microphone.volume = 200;
+        s.audio.discord.mix = true;
+        s.audio.discord.volume = 125;
+        s.save(&file)?;
+        let valid = fs::read_to_string(&file)?;
+        let loaded = Settings::load(&file, dir.clone())?;
+        assert_eq!(loaded, s);
+        assert_eq!(loaded.enabled, [true, false, false]);
+        s.audio.game.volume = 201;
+        assert!(s.save(&file).is_err());
+        assert_eq!(fs::read_to_string(&file)?, valid);
+        for bad in [
+            valid.replace("mic_mix=true|200", "mic_mix=true|201"),
+            valid.replace("game_mix=false|0", "game_mix=no|0"),
+            valid.replace("mic_mix=true|200\n", ""),
+            valid.replace("game_mix=false|0\n", ""),
+            format!("{valid}game_mix=false|0\n"),
+        ] {
+            fs::write(&file, bad)?;
+            assert!(Settings::load(&file, dir.clone()).is_err());
+        }
+        // A pre-mixer application profile has no final game/mic group.
+        let legacy = valid.split_once("game_mix=").ok_or(INVALID)?.0;
+        fs::write(
+            &file,
+            legacy.replace("discord_volume=125", "discord_volume=50"),
+        )?;
+        let old = Settings::load(&file, dir.clone())?;
+        let defaults = AudioSettings::default();
+        assert_eq!(old.audio.game, defaults.game);
+        assert_eq!(old.audio.microphone, defaults.microphone);
+        assert!(old.audio.discord.mix && !old.enabled[2]);
+        assert_eq!(old.audio.discord.volume, 50);
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn application_profile_rejects_partial_or_duplicate_approvals_and_keeps_gains()
     -> Result<(), Error> {
         use crate::identity::Application;
@@ -365,32 +406,32 @@ mod tests {
         fs::create_dir(&dir)?;
         let file = dir.join("settings.v1");
         let mut s = Settings::defaults(dir.clone());
-        s.mix_discord = true;
-        s.apps.discord_volume = 25;
+        s.audio.discord.mix = true;
+        s.audio.discord.volume = 25;
         s.chosen = Source::App2;
         let mut one = AppTrack::selected(Application::fixture("Chat.exe")?);
         one.volume = 45;
         one.mix = true;
-        s.apps.slots[0] = Some(one.clone());
+        s.audio.slots[0] = Some(one.clone());
         s.save(&file)?;
         assert!(!fs::read_to_string(&file)?.contains("Chat.exe"));
         let loaded = Settings::load(&file, dir.clone())?;
-        assert_eq!(loaded.apps.discord_volume, 25);
-        assert!(loaded.mix_discord && !loaded.enabled[2]);
-        assert!(loaded.apps.slots.iter().all(Option::is_none));
+        assert_eq!(loaded.audio.discord.volume, 25);
+        assert!(loaded.audio.discord.mix && !loaded.enabled[2]);
+        assert!(loaded.audio.slots.iter().all(Option::is_none));
         one.permission = Permission::Off;
         let mut two = AppTrack::selected(Application::fixture("Chat二.exe")?);
         two.permission = Permission::Remembered;
         two.volume = 0;
-        s.apps.slots = [Some(one.clone()), Some(two)];
+        s.audio.slots = [Some(one.clone()), Some(two)];
         s.save(&file)?;
         assert_eq!(Settings::load(&file, dir.clone())?, s);
         let valid = fs::read_to_string(&file)?;
-        s.apps.slots[1] = Some(one);
+        s.audio.slots[1] = Some(one);
         assert!(s.save(&file).is_err());
         assert_eq!(fs::read_to_string(&file)?, valid);
         for bad in [
-            valid.replace("discord_volume=25", "discord_volume=101"),
+            valid.replace("discord_volume=25", "discord_volume=201"),
             valid.replace("false|45|true", "false|255|true"),
             valid.replace("app2=", "app1="),
             valid.replace("Chat二.exe", "chat.EXE"),
@@ -465,11 +506,14 @@ mod tests {
     fn estimate_charges_only_derived_playback_tracks() -> Result<(), Error> {
         let mut s = Settings::defaults(env::temp_dir());
         s.history = 300;
+        s.audio.game.volume = 200;
+        assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_288_000) as u16);
+        s.audio.game.volume = 100;
         s.enabled = [true, false, true];
         assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_256_000) as u16);
-        s.mix_discord = true;
+        s.audio.discord.mix = true;
         assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_416_000) as u16);
-        s.mix_discord = false;
+        s.audio.discord.mix = false;
         s.enabled = [true, true, false];
         assert_eq!(s.estimate_seconds()?, (PAYLOAD * 8 / 10_416_000) as u16);
         s.enabled = [true; 3];
@@ -499,8 +543,8 @@ mod tests {
         assert_eq!(Settings::load(&path, dir.clone())?, s);
         let before_mix = saved.split_once("mix_discord=").ok_or(INVALID)?.0;
         fs::write(&path, before_mix)?;
-        assert!(!Settings::load(&path, dir.clone())?.mix_discord);
-        s.mix_discord = true;
+        assert!(!Settings::load(&path, dir.clone())?.audio.discord.mix);
+        s.audio.discord.mix = true;
         s.chime = true;
         s.quality = Quality::Custom {
             height: 1080,
@@ -551,7 +595,7 @@ mod tests {
         fs::create_dir(&dir)?;
         let path = dir.join("settings.v1");
         let mut s = Settings::defaults(dir.clone());
-        s.mix_discord = true;
+        s.audio.discord.mix = true;
         s.chosen = Source::Discord;
         s.automatic = true;
         // Session toggles alone must never persist a grant.

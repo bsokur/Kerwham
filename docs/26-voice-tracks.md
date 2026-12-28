@@ -10,7 +10,9 @@ Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave rec
 
 ## Default F8 playback
 
-Mix Game and Microphone when enabled. Discord and two app slots each have a separate inclusion switch and volume from 0% to 100%. Exclude apps by default. Scale each contributor by its level and divide by the number of non-muted contributors. Preserve original levels for editing and F9.
+Save a separate inclusion switch and whole-percent volume from 0% through 200% for each source. Default to 100% throughout. Include Game and Microphone when recorded and exclude Discord and both app slots by default. Only recorded, included sources above 0% contribute. Scale and average those contributors, preserving original levels for editing and F9.
+
+Accumulate in 32 bits. A mix with a boost above 100% uses a stereo-linked peak limiter before narrowing to PCM16 and encoding AAC. Inspect the existing 1,024-frame block, leave about 1 dB of sample headroom and recover gradually. Reset limiter state with the recording generation. An unboosted average already fits PCM16.
 
 Keep originals in Game, Microphone, Discord, App 1, App 2 order, skipping disabled sources. If only the first original contributes at 100%, use it as the default. Otherwise write **Playback Mix** first as the sole default. When all recorded sources are excluded, the desktop uses the first recorded clock for silent playback. Video-only clips have no audio. The console diagnostics retain their original source choices.
 

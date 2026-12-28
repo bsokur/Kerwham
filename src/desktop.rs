@@ -71,16 +71,23 @@ const ADVANCED: u16 = 122;
 const GAMES: u16 = 123;
 const DIAGNOSTICS: u16 = 124;
 const EXPORT: u16 = 165;
-const APPS: u16 = 125;
+const MIXER: u16 = 125;
+// Each column follows Source::ALL, including the two optional app slots.
+const APP_GAME: u16 = 188;
+const APP_MIC: u16 = 189;
 const APP_DISCORD: u16 = 190;
 const APP_ONE: u16 = 191;
 const APP_TWO: u16 = 192;
-const MIX_PRESET: u16 = 193;
-const MIX_ONE: u16 = 194;
-const MIX_TWO: u16 = 195;
-const LEVEL_PRESET: u16 = 196;
-const LEVEL_ONE: u16 = 197;
-const LEVEL_TWO: u16 = 198;
+const MIX_GAME: u16 = 193;
+const MIX_MIC: u16 = 194;
+const MIX_PRESET: u16 = 195;
+const MIX_ONE: u16 = 196;
+const MIX_TWO: u16 = 197;
+const LEVEL_GAME: u16 = 198;
+const LEVEL_MIC: u16 = 199;
+const LEVEL_PRESET: u16 = 200;
+const LEVEL_ONE: u16 = 201;
+const LEVEL_TWO: u16 = 202;
 const ROWS: [u16; 16] = [
     171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186,
 ];
@@ -102,18 +109,29 @@ const RESCAN: u16 = 132;
 const USAGE: u16 = 133;
 const PAGES: &[(u16, &[u16])] = &[
     (
-        APPS,
+        MIXER,
         &[
-            200,
-            201,
-            202,
-            203,
+            210,
+            211,
+            212,
+            213,
+            214,
+            215,
+            216,
+            217,
+            218,
+            APP_GAME,
+            APP_MIC,
             APP_DISCORD,
             APP_ONE,
             APP_TWO,
+            MIX_GAME,
+            MIX_MIC,
             MIX_PRESET,
             MIX_ONE,
             MIX_TWO,
+            LEVEL_GAME,
+            LEVEL_MIC,
             LEVEL_PRESET,
             LEVEL_ONE,
             LEVEL_TWO,
@@ -212,8 +230,6 @@ const LIVE_EDITS: &[u16] = &[
     GAME,
     DISCORD,
     MIC,
-    APP_ONE,
-    APP_TWO,
     HISTORY,
     APPLY,
 ];
@@ -303,7 +319,7 @@ pub(super) fn launch(sign_in: bool) -> ExitCode {
 fn enabled_names(settings: &Settings) -> String {
     let names = Source::ALL
         .into_iter()
-        .zip(settings.apps.enabled(settings.enabled))
+        .zip(settings.audio.enabled(settings.enabled))
         .filter_map(|(source, on)| on.then_some(apps::name(settings, source)))
         .collect::<Vec<_>>();
     if names.is_empty() {
@@ -415,6 +431,7 @@ impl App {
         app.form.text(HISTORY, &app.draft.history.to_string())?;
         app.form.text(GRACE, &app.draft.grace.to_string())?;
         app.form.text(LIMIT, &app.draft.limit_gib.to_string())?;
+        app.load_levels()?;
         app.form.page(RECORDING)?;
         let restored = app.resolve_microphone(devices);
         app.form.text(NOTICE, &notice)?;
@@ -435,7 +452,7 @@ impl App {
             .number(GRACE)?
             .try_into()
             .map_err(|_| Error::Settings("Choose 0 to 60 seconds of recovery."))?;
-        Ok(())
+        self.read_levels()
     }
     fn estimate(&mut self) -> Result<(), Error> {
         let label = match self
@@ -446,7 +463,7 @@ impl App {
                 format!("Memory limit   ·   about {n} s of {} s", self.draft.history)
             }
             Ok(n) => format!("Estimated replay   ·   {n} seconds"),
-            Err(_) => "Check history, recovery and storage.".into(),
+            Err(_) => "Check replay, storage and mixer values.".into(),
         };
         self.form.text(PREVIEW, &label)?;
         self.form.text(ESTIMATE, &label)
@@ -455,15 +472,10 @@ impl App {
     fn preferences(&mut self) -> Result<(), Error> {
         let s = &self.draft;
         let track = apps::name(s, s.chosen);
-        let sound = if s.apps.enabled(s.enabled)[s.chosen as usize] {
+        let sound = if s.audio.enabled(s.enabled)[s.chosen as usize] {
             format!("Save sound   F{}", s.audio_key)
         } else {
             "Sound off".into()
-        };
-        let mic = match &self.mic {
-            Some((_, name)) => name.as_str(),
-            None if s.enabled[1] => "Missing · click to forget",
-            None => "Off",
         };
         let q = s.quality;
         let preset = match q {
@@ -491,19 +503,20 @@ impl App {
             (AUDIO, sound),
             (VKEY, format!("Clip key    F{}", s.video_key)),
             (AKEY, format!("Sound key    F{}", s.audio_key)),
-            (GAME, format!("Game audio   {}", on(s.enabled[0]))),
             (DISCORD, format!("Discord   {}", on(s.enabled[2]))),
-            (MIC, format!("Microphone   {mic}")),
             (NOTE, self.voice_scope().to_owned()),
             (
                 MIX_DISCORD,
-                format!("Include Discord in default mix   {}", on(s.mix_discord)),
+                format!(
+                    "Include Discord in default mix   {}",
+                    on(s.audio.discord.mix)
+                ),
             ),
             (
                 TRACK,
                 format!(
                     "Save sound from   {track}{}",
-                    if s.apps.enabled(s.enabled)[s.chosen as usize] {
+                    if s.audio.enabled(s.enabled)[s.chosen as usize] {
                         ""
                     } else {
                         " (off)"
@@ -518,7 +531,7 @@ impl App {
         ] {
             self.form.text(id, &value)?;
         }
-        self.app_controls()?;
+        self.mixer_controls()?;
         self.estimate()
     }
     fn sync(&mut self) -> Result<(), Error> {
@@ -526,7 +539,7 @@ impl App {
         for &id in EDITABLE {
             self.form.enable(id, !active)?
         }
-        self.app_controls()?;
+        self.mixer_controls()?;
         self.form.text(
             APPLY,
             if active {
@@ -605,6 +618,7 @@ impl App {
             for &id in LIVE_EDITS {
                 self.form.enable(id, live)?;
             }
+            self.record_controls(live)?;
         }
         if current.game != self.status.game || current.frozen != self.status.frozen {
             self.form.enable(
@@ -814,6 +828,8 @@ impl App {
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
         let id = match id {
+            APP_GAME => GAME,
+            APP_MIC => MIC,
             APP_DISCORD => DISCORD,
             MIX_PRESET => MIX_DISCORD,
             _ => id,
@@ -833,7 +849,9 @@ impl App {
                     "History update requested. Save settings while idle to keep it.",
                 )
             }
-            edit if self.worker.is_some() && LIVE_EDITS.contains(&edit) => {
+            edit if self.worker.is_some()
+                && (LIVE_EDITS.contains(&edit) || matches!(edit, APP_ONE | APP_TWO)) =>
+            {
                 let revoke = (edit == MIC && self.draft.remembered.mic_id.is_some())
                     || (edit == DISCORD && self.draft.remembered.discord)
                     || matches!(edit, APP_ONE | APP_TWO);
@@ -899,14 +917,16 @@ impl App {
                 Ok(())
             }
             _ if self.worker.is_some() => Ok(()),
-            GRACE | LIMIT => self.estimate(),
+            GRACE | LIMIT | LEVEL_GAME..=LEVEL_TWO => self.estimate(),
             APPLY => self.save_preferences(Self::confirm),
             _ => self.change(id),
         }
     }
     fn change(&mut self, id: u16) -> Result<(), Error> {
         match id {
-            APP_ONE | APP_TWO | MIX_ONE..=LEVEL_TWO => return self.app_change(id),
+            APP_ONE | APP_TWO | MIX_GAME | MIX_MIC | MIX_ONE | MIX_TWO => {
+                return self.app_change(id);
+            }
             PRESET => {
                 let Some(choice) = self.pick(
                     id,
@@ -968,12 +988,12 @@ impl App {
             }
             GAME => self.draft.enabled[0] = !self.draft.enabled[0],
             CHIME => self.draft.chime = !self.draft.chime,
-            MIX_DISCORD => self.draft.mix_discord = !self.draft.mix_discord,
+            MIX_DISCORD => self.draft.audio.discord.mix = !self.draft.audio.discord.mix,
             DISCORD if self.draft.enabled[2] => return self.forget_voice(voice::Input::Discord),
             DISCORD => {
                 if !self.confirm(
                     "Record desktop Discord?",
-                    if self.draft.mix_discord {
+                    if self.draft.audio.discord.mix {
                         "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts can be recorded on a separate track and included in the default mix."
                     } else {
                         "Allow desktop Discord audio until Kerwham exits? Calls, voices and alerts will have a separate track."
@@ -988,7 +1008,8 @@ impl App {
                 let list = voice::microphones()?;
                 let mut labels = vec!["Off".to_owned()];
                 labels.extend(list.iter().map(|(_, name)| format!("Record · {name}")));
-                let Some(n) = self.pick(MIC, &labels)? else {
+                let anchor = if self.page == MIXER { APP_MIC } else { MIC };
+                let Some(n) = self.pick(anchor, &labels)? else {
                     return Ok(());
                 };
                 let Some(index) = n.checked_sub(1) else {
@@ -1021,7 +1042,7 @@ impl App {
                 "Choose different clip and sound keys."
             } else if matches!(id, MIC | DISCORD) {
                 "This input is on for this launch. Choose Save settings to remember it."
-            } else if id == MIX_DISCORD && self.draft.mix_discord && !self.draft.enabled[2] {
+            } else if id == MIX_DISCORD && self.draft.audio.discord.mix && !self.draft.enabled[2] {
                 "Turn on Discord separately to record it. Save settings to keep your mix choice."
             } else {
                 "Changes apply to your next recording. Save settings to keep them."

@@ -7,7 +7,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 const HZ: [f64; 5] = [600., 1200., 2400., 3000., 3600.];
 type Levels = [[f64; 5]; 2];
 
-fn measure(clip: &Path, stream: usize) -> Result<Levels, Error> {
+fn measure(clip: &Path, stream: usize, silent_mix: bool) -> Result<Levels, Error> {
     // The build selects this absolute SDK directory. Decode only a local MOV
     // stream and limit output to 1.25 seconds of stereo PCM16 (240,000 bytes).
     let output = Command::new(Path::new(env!("KERWHAM_TOOLS")).join("ffmpeg.exe"))
@@ -57,6 +57,17 @@ fn measure(clip: &Path, stream: usize) -> Result<Levels, Error> {
     for (channel, bins) in levels.iter_mut().enumerate() {
         let at = 2 * channel;
         let sample = |frame: &[u8; 4]| f64::from(i16::from_le_bytes([frame[at], frame[at + 1]]));
+        if stream == 0 {
+            let peak = frames.iter().map(|f| sample(f).abs()).fold(0., f64::max);
+            println!("Decoded mix channel {channel} absolute sample peak {peak}");
+            if silent_mix {
+                assert_eq!(peak, 0.);
+                continue;
+            }
+            if peak >= f64::from(i16::MAX) {
+                return Err(Error::Writer);
+            }
+        }
         let onset = frames
             .iter()
             .position(|f| sample(f).abs() > 1500.)
@@ -78,7 +89,7 @@ fn measure(clip: &Path, stream: usize) -> Result<Levels, Error> {
     Ok(levels)
 }
 
-fn check(tracks: &[Levels]) {
+fn check(tracks: &[Levels], microphone: [f64; 2], expected: Levels) {
     let (mix, originals) = (&tracks[0], &tracks[1..]);
     let mut leakage = 0.0_f64;
     for (source, stereo) in originals.iter().enumerate() {
@@ -86,9 +97,14 @@ fn check(tracks: &[Levels]) {
             "{} Hz original peaks {:.1} {:.1}",
             HZ[source], stereo[0][source], stereo[1][source]
         );
-        for bins in stereo {
+        for (channel, bins) in stereo.iter().enumerate() {
+            let input = if source == Source::Microphone as usize {
+                microphone[channel]
+            } else {
+                12_000.
+            };
             let own = bins[source];
-            assert!((9_600.0..14_400.0).contains(&own), "{source}: {bins:?}");
+            assert!((own - input).abs() < input * 0.06, "{source}: {bins:?}");
             for (i, &other) in bins.iter().enumerate() {
                 if i != source {
                     leakage = leakage.max(other / own);
@@ -98,16 +114,15 @@ fn check(tracks: &[Levels]) {
         }
     }
     println!("Maximum foreign / own amplitude {leakage:.6}");
-    for &[game, mic, discord, first, second] in mix {
-        println!(
-            "Mix peaks {game:.1} {mic:.1} {discord:.1} {first:.1} {second:.1}, app ratio {:.3}",
-            first / second
-        );
-        assert!(second > 2000.);
-        assert!((0.85..1.15).contains(&(game / second)));
-        assert!((0.85..1.15).contains(&(mic / second)));
-        assert!(discord < 0.01 * second);
-        assert!((0.42..0.58).contains(&(first / second)));
+    for (bins, targets) in mix.iter().zip(expected) {
+        println!("Mix peaks {bins:.1?}");
+        for (&actual, target) in bins.iter().zip(targets) {
+            let tolerance = if target == 0. { 30. } else { target * 0.06 };
+            assert!(
+                (actual - target).abs() < tolerance,
+                "{bins:?} vs {targets:?}"
+            );
+        }
     }
 }
 
@@ -116,17 +131,54 @@ fn check(tracks: &[Levels]) {
 fn application_tracks_and_playback_levels() -> Result<(), Error> {
     let _mta = crate::initialize()?;
     let video = pattern()?;
+    record(
+        &video,
+        [Some(100), Some(100), None, Some(50), Some(100)],
+        [12_000.; 2],
+        [[3000., 3000., 0., 1500., 3000.]; 2],
+    )?;
+    // Four contributors, with both attenuation and boosts below the ceiling.
+    record(
+        &video,
+        [Some(50), Some(200), Some(150), Some(175), None],
+        [12_000.; 2],
+        [[1500., 6000., 4500., 5250., 0.]; 2],
+    )?;
+    // Only the left channel would overflow at 200%. Both must be reduced
+    // together, retaining the original 2:1 balance and a clean sinusoid.
+    record(
+        &video,
+        [None, Some(200), None, None, None],
+        [24_000., 12_000.],
+        [[0., 29_200., 0., 0., 0.], [0., 14_600., 0., 0., 0.]],
+    )?;
+    // A silent default must still carry all five audible originals.
+    record(
+        &video,
+        [Some(0), None, None, None, None],
+        [12_000.; 2],
+        [[0.; 5]; 2],
+    )
+}
+
+fn record(
+    video: &Pattern,
+    gains: [Option<u8>; 5],
+    microphone: [f64; 2],
+    expected: Levels,
+) -> Result<(), Error> {
     let mut replay = Replay::new(Limits::new(100 * 1024 * 1024, 65_536)?);
     let format = Format::new(KEY, [1920, 1080], &video.avcc, [Some([0x11, 0x90]); 3])?
         .with_application(Source::App1, "Chat.exe")?
         .with_application(Source::App2, "Talk.exe")?
         .with_mix()?;
     replay.start(format, Policy::new(15, 0)?)?;
-    let mut mixer = Mixer::new([Some(100), Some(100), None, Some(50), Some(100)])?;
+    let mut mixer = Mixer::new(gains)?;
     let mut devices = Source::ALL
         .into_iter()
         .map(Device::new)
         .collect::<Result<Vec<_>, _>>()?;
+    devices[Source::Microphone as usize].amplitude = microphone;
     let origin = qpc()?;
     for (index, bytes) in video.frames.iter().enumerate() {
         let start = index as i64 * SECOND / 60;
@@ -156,11 +208,11 @@ fn application_tracks_and_playback_levels() -> Result<(), Error> {
         let clip = dir.join(replay_writer::save(&dir, &mut job)?);
         job.finish();
         let tracks = (0..=HZ.len())
-            .map(|i| measure(&clip, i))
+            .map(|i| measure(&clip, i, expected == [[0.; 5]; 2]))
             .collect::<Result<Vec<_>, _>>();
         fs::remove_file(clip)?;
         fs::remove_dir(dir)?;
-        check(&tracks?);
+        check(&tracks?, microphone, expected);
         Ok(())
     })?;
     finished(&mut replay, writer)?;

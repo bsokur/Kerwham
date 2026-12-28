@@ -1,7 +1,33 @@
-//! Separate the saved executable identity from authorization to record it.
+//! Playback choices are independent of capture permissions and app identities.
 use super::{Error, INVALID};
 use crate::identity::Application;
 use kerwham::Source;
+
+pub(crate) const MAX_VOLUME: u8 = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Playback {
+    pub(crate) mix: bool,
+    pub(crate) volume: u8,
+}
+
+impl Playback {
+    const INCLUDED: Self = Self {
+        mix: true,
+        volume: 100,
+    };
+
+    fn parse(line: &str, prefix: &str) -> Result<Self, Error> {
+        let (mix, volume) = line
+            .strip_prefix(prefix)
+            .and_then(|v| v.split_once('|'))
+            .ok_or(INVALID)?;
+        Ok(Self {
+            mix: mix.parse().map_err(|_| INVALID)?,
+            volume: volume.parse().map_err(|_| INVALID)?,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Permission {
@@ -63,21 +89,28 @@ impl AppTrack {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Applications {
+pub(crate) struct AudioSettings {
+    pub(crate) game: Playback,
+    pub(crate) microphone: Playback,
+    pub(crate) discord: Playback,
     pub(crate) slots: [Option<AppTrack>; 2],
-    pub(crate) discord_volume: u8,
 }
 
-impl Default for Applications {
+impl Default for AudioSettings {
     fn default() -> Self {
         Self {
+            game: Playback::INCLUDED,
+            microphone: Playback::INCLUDED,
+            discord: Playback {
+                mix: false,
+                volume: 100,
+            },
             slots: [None, None],
-            discord_volume: 100,
         }
     }
 }
 
-impl Applications {
+impl AudioSettings {
     pub(crate) fn active(&self, source: Source) -> Option<&AppTrack> {
         let slot = Source::APPS.iter().position(|&s| s == source)?;
         self.slots[slot].as_ref().filter(|app| app.enabled())
@@ -89,7 +122,15 @@ impl Applications {
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
-        if self.discord_volume > 100 || self.slots.iter().flatten().any(|app| app.volume > 100) {
+        if [self.game, self.microphone, self.discord]
+            .iter()
+            .any(|p| p.volume > MAX_VOLUME)
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|app| app.volume > MAX_VOLUME)
+        {
             return Err(INVALID);
         }
         if let [Some(a), Some(b)] = &self.slots
@@ -102,7 +143,7 @@ impl Applications {
 
     // Do not serialize launch-only identities, even through an unrelated game save.
     pub(super) fn append(&self, text: &mut String) {
-        text.push_str(&format!("discord_volume={}\n", self.discord_volume));
+        text.push_str(&format!("discord_volume={}\n", self.discord.volume));
         for (i, app) in self.slots.iter().enumerate() {
             let entry = app
                 .as_ref()
@@ -110,21 +151,26 @@ impl Applications {
                 .map_or_else(|| "empty".to_owned(), AppTrack::encode);
             text.push_str(&format!("app{}={entry}\n", i + 1));
         }
+        if self.game != Playback::INCLUDED || self.microphone != Playback::INCLUDED {
+            text.push_str(&format!(
+                "game_mix={}|{}\nmic_mix={}|{}\n",
+                self.game.mix, self.game.volume, self.microphone.mix, self.microphone.volume
+            ));
+        }
     }
 
-    pub(super) fn parse(
+    // Older profiles already supplied mix_discord and can end after app2.
+    pub(super) fn read_details(
+        &mut self,
         volume: &str,
         lines: &mut std::str::Split<'_, char>,
-    ) -> Result<Self, Error> {
-        let mut audio = Self {
-            discord_volume: volume
-                .strip_prefix("discord_volume=")
-                .ok_or(INVALID)?
-                .parse()
-                .map_err(|_| INVALID)?,
-            ..Self::default()
-        };
-        for (i, slot) in audio.slots.iter_mut().enumerate() {
+    ) -> Result<(), Error> {
+        self.discord.volume = volume
+            .strip_prefix("discord_volume=")
+            .ok_or(INVALID)?
+            .parse()
+            .map_err(|_| INVALID)?;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             let key = format!("app{}=", i + 1);
             let entry = lines
                 .next()
@@ -134,7 +180,10 @@ impl Applications {
                 *slot = Some(AppTrack::decode(entry)?);
             }
         }
-        audio.validate()?;
-        Ok(audio)
+        if let Some(game) = lines.next() {
+            self.game = Playback::parse(game, "game_mix=")?;
+            self.microphone = Playback::parse(lines.next().ok_or(INVALID)?, "mic_mix=")?;
+        }
+        Ok(())
     }
 }

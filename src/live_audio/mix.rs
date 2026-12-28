@@ -3,28 +3,25 @@
 use super::{Error, RATE, SECOND, Source, Track, aac, encode};
 use std::collections::VecDeque;
 
-use crate::settings::Applications;
+use crate::settings::{AudioSettings, MAX_VOLUME};
 
 /// Percent of each equal-weight contribution. None excludes that source.
 pub(crate) type Levels = [Option<u8>; Source::ALL.len()];
 
 /// A full-level original can play directly only if it is first in the file.
-/// Excluding every app must not make one of them audible by default.
-pub(crate) fn mix_sources(
-    base: [bool; 3],
-    include_discord: bool,
-    apps: &Applications,
-) -> Option<Levels> {
-    let enabled = apps.enabled(base);
+/// Excluding every recorded source still needs a silent default track.
+pub(crate) fn mix_sources(base: [bool; 3], audio: &AudioSettings) -> Option<Levels> {
+    let enabled = audio.enabled(base);
     let first = enabled.iter().position(|&on| on)?;
     let mut levels = Source::ALL.map(|s| {
         if !enabled[s as usize] {
             return None;
         }
         match s {
-            Source::Game | Source::Microphone => Some(100),
-            Source::Discord => include_discord.then_some(apps.discord_volume),
-            Source::App1 | Source::App2 => apps.active(s).filter(|a| a.mix).map(|a| a.volume),
+            Source::Game => audio.game.mix.then_some(audio.game.volume),
+            Source::Microphone => audio.microphone.mix.then_some(audio.microphone.volume),
+            Source::Discord => audio.discord.mix.then_some(audio.discord.volume),
+            Source::App1 | Source::App2 => audio.active(s).filter(|a| a.mix).map(|a| a.volume),
         }
         .filter(|&level| level != 0)
     });
@@ -41,6 +38,44 @@ pub(crate) fn mix_sources(
 const FRAMES: usize = 1024;
 const CAPACITY: usize = 10 * FRAMES;
 
+// Leave about 1 dB of sample headroom before AAC on boosted mixes. Inspect
+// only the block we already need for encoding. Both channels share one gain.
+const CEILING: i32 = 29_200;
+const RELEASE_STEP: f64 = 1.0 / (RATE / 5) as f64;
+
+struct Limiter {
+    gain: f64,
+}
+
+impl Limiter {
+    fn apply(&mut self, frames: &[[i32; 2]; FRAMES], output: &mut [i16; 2048]) {
+        let peak = frames.iter().flatten().fold(CEILING, |p, v| p.max(v.abs()));
+        let target = f64::from(CEILING) / f64::from(peak);
+        // Ramp down before the first overload if there is room. Release
+        // gradually across blocks, never exceeding this block's safe gain.
+        let attack = if target < self.gain {
+            frames
+                .iter()
+                .take_while(|pair| {
+                    pair.iter()
+                        .all(|v| f64::from(v.abs()) * self.gain <= f64::from(CEILING))
+                })
+                .count()
+        } else {
+            0
+        };
+        let initial = self.gain;
+        for (i, (pair, out)) in frames.iter().zip(output.as_chunks_mut::<2>().0).enumerate() {
+            self.gain = if i < attack {
+                initial + (target - initial) * (i + 1) as f64 / attack as f64
+            } else {
+                (self.gain + RELEASE_STEP).min(target)
+            };
+            *out = pair.map(|v| (f64::from(v) * self.gain).round() as i16);
+        }
+    }
+}
+
 struct Input {
     source: Source,
     level: i32,
@@ -51,11 +86,12 @@ struct Input {
 struct Alignment {
     inputs: Vec<Input>,
     origin: Option<i64>,
+    limiter: Option<Limiter>,
 }
 
 impl Alignment {
     fn new(levels: Levels) -> Result<Self, Error> {
-        if levels.iter().flatten().any(|&level| level > 100) {
+        if levels.iter().flatten().any(|&level| level > MAX_VOLUME) {
             return Err(Error::NoAudio);
         }
         let inputs: Vec<_> = Source::ALL
@@ -75,6 +111,11 @@ impl Alignment {
         Ok(Self {
             inputs,
             origin: None,
+            limiter: levels
+                .iter()
+                .flatten()
+                .any(|&level| level > 100)
+                .then_some(Limiter { gain: 1.0 }),
         })
     }
 
@@ -135,17 +176,26 @@ impl Alignment {
             return Ok(None);
         }
         // Only one input gained one block. At most one block can be ready.
-        // Equal weights bound even five coincident full-scale peaks. A silent
-        // contributor keeps its weight so that the gain never pumps.
+        // Five full-scale inputs at 200% sum to at most 32,768,000 in
+        // magnitude. Stay wide through averaging and limiting.
         let count = i32::try_from(self.inputs.len()).map_err(|_| Error::Size)?;
-        for pair in output.as_chunks_mut::<2>().0 {
+        let mut frames = [[0i32; 2]; FRAMES];
+        for pair in &mut frames {
             let mut sum = [0i32; 2];
             for input in &mut self.inputs {
                 let frame = input.frames.pop_front().ok_or(Error::MixSkew)?;
                 sum[0] += i32::from(frame[0]) * input.level;
                 sum[1] += i32::from(frame[1]) * input.level;
             }
-            *pair = sum.map(|value| (value / (count * 100)) as i16);
+            *pair = sum.map(|value| value / (count * 100));
+        }
+        if let Some(limiter) = &mut self.limiter {
+            limiter.apply(&frames, output);
+        } else {
+            // At or below unity the weighted average fits PCM16 exactly.
+            for (dst, &sample) in output.iter_mut().zip(frames.iter().flatten()) {
+                *dst = sample as i16;
+            }
         }
         Ok(self.origin)
     }
@@ -191,18 +241,23 @@ mod tests {
             identity::Application,
             settings::{AppTrack, Permission},
         };
-        let mut apps = Applications::default();
+        let mut apps = AudioSettings::default();
         let mut app = AppTrack::selected(Application::fixture("Radio.exe")?);
         app.volume = 25;
         apps.slots[1] = Some(app.clone());
-        assert_eq!(mix_sources([true, false, false], false, &apps), None);
+        assert_eq!(mix_sources([true, false, false], &apps), None);
         let mut output = [100; 2048];
         let samples = [-12000; 2048];
-        for (include, level, expected) in [(false, 25, 0), (true, 25, -3000), (true, 0, 0)] {
+        for (include, level, expected) in [
+            (false, 25, 0),
+            (true, 25, -3000),
+            (true, 0, 0),
+            (true, 200, -24000),
+        ] {
             app.mix = include;
             app.volume = level;
             apps.slots[1] = Some(app.clone());
-            let mix = mix_sources([false; 3], false, &apps).ok_or(Error::NoAudio)?;
+            let mix = mix_sources([false; 3], &apps).ok_or(Error::NoAudio)?;
             let mut align = Alignment::new(mix)?;
             assert_eq!(
                 align.push(Source::App2, SECOND, &samples, &mut output)?,
@@ -213,15 +268,15 @@ mod tests {
         }
         app.volume = 100;
         apps.slots[1] = Some(app.clone());
-        assert_eq!(mix_sources([false; 3], false, &apps), None);
+        assert_eq!(mix_sources([false; 3], &apps), None);
         assert_eq!(
-            mix_sources([false, false, true], false, &apps),
+            mix_sources([false, false, true], &apps),
             Some([None, None, None, None, Some(100)])
         );
         app.permission = Permission::Off;
         apps.slots[1] = Some(app);
-        assert_eq!(mix_sources([false; 3], false, &apps), None);
-        assert!(Alignment::new([Some(101); 5]).is_err());
+        assert_eq!(mix_sources([false; 3], &apps), None);
+        assert!(Alignment::new([Some(201); 5]).is_err());
         Ok(())
     }
 
@@ -229,21 +284,62 @@ mod tests {
     fn mix_membership_never_enables_a_device_or_duplicates_one_track() {
         for mask in 0..8 {
             let enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
+            let mut audio = AudioSettings::default();
             assert_eq!(
-                mix_sources(enabled, false, &Applications::default()),
+                mix_sources(enabled, &audio),
                 match mask {
                     3 | 7 => Some([Some(100), Some(100), None, None, None]),
                     4 => Some([None, None, Some(0), None, None]),
                     _ => None,
                 }
             );
+            audio.discord.mix = true;
             assert_eq!(
-                mix_sources(enabled, true, &Applications::default()),
+                mix_sources(enabled, &audio),
                 matches!(mask, 3 | 5 | 6 | 7).then_some(std::array::from_fn(|i| (mask & (1 << i)
                     != 0)
                     .then_some(100)))
             );
         }
+    }
+
+    #[test]
+    fn limiter_links_stereo_and_recovers_without_flattening_quiet_audio() -> Result<(), Error> {
+        let mut align = Alignment::new([None, Some(200), None, None, None])?;
+        let mut output = [0; 2048];
+        let quiet = [8000; 2048];
+        let mut send = |pcm: &[i16; 2048], out: &mut [i16; 2048]| {
+            align.push(Source::Microphone, SECOND, pcm, out)
+        };
+        send(&quiet, &mut output)?;
+        assert_eq!(output, [16000; 2048]);
+        let mut pulse = quiet;
+        pulse[2046] = 16384;
+        pulse[2047] = i16::MIN;
+        send(&pulse, &mut output)?;
+        assert!(output[0] > output[2044]);
+        assert_eq!(&output[2046..], &[14600, -29200]);
+        for _ in 0..6 {
+            send(&quiet, &mut output)?;
+            assert!(output.windows(2).all(|s| (0..=2).contains(&(s[1] - s[0]))));
+        }
+        assert_eq!(output[2047], 16000);
+        Ok(())
+    }
+
+    #[test]
+    fn boosted_full_scale_inputs_never_wrap_or_clip() -> Result<(), Error> {
+        let mut align = Alignment::new([Some(MAX_VOLUME); 5])?;
+        let pcm = std::array::from_fn(|i| if i % 2 == 0 { i16::MAX } else { i16::MIN });
+        let mut output = [0; 2048];
+        for source in Source::ALL {
+            let time = align.push(source, SECOND, &pcm, &mut output)?;
+            assert_eq!(time, (source == Source::App2).then_some(SECOND));
+        }
+        for pair in output.as_chunks::<2>().0 {
+            assert_eq!(*pair, [29199, -29200]);
+        }
+        Ok(())
     }
 
     #[test]

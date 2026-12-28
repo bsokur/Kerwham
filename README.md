@@ -20,7 +20,7 @@
   <a href="evidence/M4.md">M4 report</a>
 </p>
 
-Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with game audio and your selected microphone mixed for playback. Each source stays available separately for editing. **F9** saves one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
+Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to save a video clip with your [playback mix](#f8-playback-mix). The Audio mixer lets you balance game audio, your microphone and apps while keeping separate tracks for editing. **F9** saves one audio source. You choose the window and decide which inputs to record. Everything stays on your PC.
 
 ## Status
 
@@ -165,8 +165,8 @@ Kerwham keeps the selected microphone's device ID locally. If that microphone is
 
 F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps. See the [application audio checks](evidence/M4.md#configurable-application-audio) for measured levels and coverage.
 
-1. While idle, open **App audio**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
-2. Set **In mix** and **Volume** for each app. Apps start with **In mix** off. Volume ranges from 0% to 100% in 5% steps and changes only F8 playback. Each original track and F9 retain the source level.
+1. While idle, open **Audio mixer**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
+2. Turn on **In mix** for apps you want to hear in the [default F8 mix](#f8-playback-mix). Apps start with **In mix** off.
 3. Click **Save settings**. Confirm each app you want restored for manual and approved game recordings, including after sign-in. Declining keeps that selection for this launch. Kerwham stores confirmed paths, file identities and preferences locally. Clips show the executable basename, such as `App 1 - Chat.exe`.
 4. For F9, select the app under **Recording → Save sound from**. F9 follows that slot and is unavailable while the source is off.
 
@@ -176,11 +176,17 @@ Choose dedicated desktop apps on a local drive. Kerwham filters common browsers 
 
 ### F8 playback mix
 
-Before recording, open **Recording**, leave **Game audio** on and select a **Microphone**. New F8 clips play both together in players that honor the default track. If you hear only one source, select the first audio track, **Playback Mix**. Existing clips stay unchanged.
+While capture is off, open **Settings → Audio mixer**. Each row controls one source.
 
-**Discord preset** and its **In mix** switch mirror **Discord** and **Include Discord in default mix** on Recording. Mix settings never grant recording permission.
+1. Under **Record audio**, choose which sources to record. Game audio starts on. Selecting a microphone, Discord or another app requires your permission.
+2. Under **Default playback mix**, turn **In mix** on for the sources you want to hear together. Game and Microphone start included. Discord and the two app slots start excluded.
+3. Enter a whole number from **0 to 200** in each **Volume %** field, then click **Save settings**. Try **Game 70%** and **Microphone 130%** to bring your voice forward. Changes apply to new recordings.
 
-The recorder adds a 160 kb/s stereo mix when several sources contribute, when a level changes or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
+At **100%** a source has its normal weight. **0%** mutes it in playback. Kerwham averages the included, nonzero contributions. When a boost makes the mix too loud, a peak limiter turns both stereo channels down together and gradually restores the level. It cannot repair audio already distorted at the source.
+
+The recording switches on **Recording** and **Audio mixer** stay in sync. Changing a mix preference never enables capture. **F9** and the editor use the original levels. If your player selects another stream, choose the first audio track, **Playback Mix**, when present.
+
+The recorder adds a 160 kb/s stereo mix when several sources contribute, when a contributor needs a gain adjustment or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
 
 Windows selected the mix automatically in [all six generated playback tests](evidence/M4.md#f8-playback-mix). Other players can choose a different track.
 

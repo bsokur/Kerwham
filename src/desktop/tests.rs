@@ -29,6 +29,47 @@ fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
 }
 
 #[test]
+#[ignore = "native mixer controls with a disposable profile, no input devices"]
+fn audio_mixer_saves_exact_levels_without_granting_capture() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    click(&mut app, MIXER)?;
+    for id in [LEVEL_GAME, LEVEL_MIC, LEVEL_PRESET] {
+        assert_eq!(app.form.number(id)?, 100);
+    }
+    for invalid in ["", "201", "999"] {
+        app.form.text(LEVEL_MIC, invalid)?;
+        assert!(app.command(APPLY).is_err());
+        assert!(!path.exists());
+    }
+    app.form.text(LEVEL_MIC, "200")?;
+    app.form.text(LEVEL_GAME, "0")?;
+    app.form.text(LEVEL_PRESET, "137")?;
+    click(&mut app, MIX_GAME)?;
+    click(&mut app, MIX_MIC)?;
+    click(&mut app, MIX_PRESET)?;
+    assert_eq!(app.draft.enabled, [true, false, false]);
+    click(&mut app, APP_GAME)?;
+    assert_eq!(app.draft.enabled, [false; 3]);
+    click(&mut app, RECORDING)?;
+    click(&mut app, GAME)?;
+    click(&mut app, APPLY)?;
+    drop(app);
+
+    let reopened = App::create(path.clone(), root.clone())?;
+    assert_eq!(reopened.draft.enabled, [true, false, false]);
+    let audio = &reopened.draft.audio;
+    assert!(!audio.game.mix && !audio.microphone.mix && audio.discord.mix);
+    assert_eq!(reopened.form.number(LEVEL_GAME)?, 0);
+    assert_eq!(reopened.form.number(LEVEL_MIC)?, 200);
+    assert_eq!(reopened.form.number(LEVEL_PRESET)?, 137);
+    drop(reopened);
+    fs::remove_file(path)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native application audio controls, disposable profile and simulated app confirmations"]
 fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<(), Error> {
     use crate::{
@@ -37,17 +78,17 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
     };
     let (_sta, root, mut app) = fixture()?;
     let path = app.file.clone();
-    click(&mut app, APPS)?;
+    click(&mut app, MIXER)?;
     assert!(!enabled(&app.form, LEVEL_ONE)?);
     assert!(enabled(&app.form, LEVEL_PRESET)?);
-    app.draft.apps.discord_volume = 35;
+    app.form.text(LEVEL_PRESET, "35")?;
     click(&mut app, MIX_PRESET)?;
-    assert!(!app.draft.enabled[2] && app.draft.mix_discord);
-    let mut first = AppTrack::selected(Application::fixture("Chat.exe")?);
-    first.volume = 55;
-    let mut second = AppTrack::selected(Application::fixture("Other.exe")?);
-    second.volume = 20;
-    app.draft.apps.slots = [Some(first), Some(second)];
+    assert!(!app.draft.enabled[2] && app.draft.audio.discord.mix);
+    let first = AppTrack::selected(Application::fixture("Chat.exe")?);
+    let second = AppTrack::selected(Application::fixture("Other.exe")?);
+    app.draft.audio.slots = [Some(first), Some(second)];
+    app.form.text(LEVEL_ONE, "155")?;
+    app.form.text(LEVEL_TWO, "20")?;
     app.preferences()?;
     assert!(enabled(&app.form, LEVEL_ONE)? && enabled(&app.form, LEVEL_TWO)?);
     click(&mut app, MIX_ONE)?;
@@ -59,7 +100,7 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
         text.contains("Chat.exe")
     })?;
     assert_eq!(prompts, 2);
-    assert!(app.draft.apps.active(Source::App2).is_some());
+    assert!(app.draft.audio.active(Source::App2).is_some());
     app.permissions(false, Vec::new())?;
     let contents = fs::read_to_string(&path)?;
     assert!(contents.contains("Chat.exe") && !contents.contains("Other.exe"));
@@ -67,16 +108,17 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
     let mut reopened = App::create(path.clone(), root.clone())?;
     let selected = reopened
         .draft
-        .apps
+        .audio
         .active(Source::App1)
         .ok_or(Error::NoAudio)?;
     assert_eq!(
         (selected.volume, selected.mix, selected.permission),
-        (55, true, Permission::Remembered)
+        (155, true, Permission::Remembered)
     );
-    assert!(reopened.draft.apps.slots[1].is_none());
-    assert_eq!(reopened.draft.apps.discord_volume, 35);
-    assert!(reopened.draft.mix_discord && !reopened.draft.enabled[2]);
+    assert_eq!(reopened.form.number(LEVEL_ONE)?, 155);
+    assert!(reopened.draft.audio.slots[1].is_none());
+    assert_eq!(reopened.draft.audio.discord.volume, 35);
+    assert!(reopened.draft.audio.discord.mix && !reopened.draft.enabled[2]);
     reopened.save_preferences(|_, _, _| {
         prompts += 1;
         false
@@ -85,17 +127,22 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
     let alias = root.join("blocked-write");
     fs::hard_link(&path, &alias)?;
     assert!(reopened.disable_app(0, false).is_err());
-    assert!(reopened.draft.apps.active(Source::App1).is_none());
-    assert!(reopened.saved.apps.active(Source::App1).is_none() && reopened.watch.is_none());
-    fs::remove_file(alias)?;
+    assert!(reopened.draft.audio.active(Source::App1).is_none());
+    assert!(reopened.saved.audio.active(Source::App1).is_none() && reopened.watch.is_none());
+    fs::remove_file(&alias)?;
     reopened.command(APPLY)?;
     let saved = Settings::load(&path, root.clone())?;
-    let off = saved.apps.slots[0].as_ref().ok_or(Error::NoAudio)?;
+    let off = saved.audio.slots[0].as_ref().ok_or(Error::NoAudio)?;
     assert_eq!(
         (off.volume, off.mix, off.permission),
-        (55, true, Permission::Off)
+        (155, true, Permission::Off)
     );
-    reopened.disable_app(0, true)?;
+    fs::hard_link(&path, &alias)?;
+    assert!(reopened.disable_app(0, true).is_err());
+    assert!(!enabled(&reopened.form, LEVEL_ONE)?);
+    assert!(reopened.form.number(LEVEL_ONE).is_err());
+    fs::remove_file(alias)?;
+    reopened.command(APPLY)?;
     assert!(!fs::read_to_string(&path)?.contains("Chat.exe"));
     drop(reopened);
     fs::remove_file(path)?;
@@ -111,7 +158,7 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     let mic = ("fixture-id".to_owned(), "Fixture headset".to_owned());
     app.mic = Some(mic.clone());
     app.draft.enabled = [true; 3];
-    app.draft.mix_discord = true;
+    app.draft.audio.discord.mix = true;
     let mut decisions = 0;
     app.save_preferences(|_, _, _| {
         decisions += 1;
@@ -143,7 +190,7 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     })?;
     assert!(missing.worker.is_none() && missing.watch.is_none());
     assert!(missing.mic.is_none() && missing.draft.enabled[1]);
-    assert!(!missing.draft.enabled[2] && missing.draft.mix_discord);
+    assert!(!missing.draft.enabled[2] && missing.draft.audio.discord.mix);
     missing.resolve_microphone(|| Ok(vec![mic.clone()]))?;
     assert_eq!(missing.mic, Some(mic));
     missing.command(MIC)?;
@@ -231,9 +278,9 @@ fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
     click(&mut app, ADAPTIVE)?;
     assert!(app.draft.adaptive);
     click(&mut app, RECORDING)?;
-    assert!(!app.draft.mix_discord);
+    assert!(!app.draft.audio.discord.mix);
     click(&mut app, MIX_DISCORD)?;
-    assert!(app.draft.mix_discord);
+    assert!(app.draft.audio.discord.mix);
     assert_eq!(app.draft.enabled, [true, false, false]);
     click(&mut app, GAME)?;
     assert_eq!(app.draft.enabled, [false; 3]);
@@ -344,8 +391,21 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     assert!(!app.status.source.is_empty());
     assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
     assert!(!enabled(&app.form, MIX_DISCORD)?);
+    assert!(enabled(&app.form, APP_GAME)? && !enabled(&app.form, APP_ONE)?);
+    for id in [
+        MIX_GAME,
+        MIX_MIC,
+        MIX_PRESET,
+        LEVEL_GAME,
+        LEVEL_MIC,
+        LEVEL_PRESET,
+    ] {
+        assert!(!enabled(&app.form, id)?);
+    }
+    app.command(MIX_GAME)?;
+    assert!(app.draft.audio.game.mix);
     app.command(MIX_DISCORD)?;
-    assert!(!app.draft.mix_discord);
+    assert!(!app.draft.audio.discord.mix);
     app.form.text(HISTORY, "15")?;
     click(&mut app, APPLY)?;
     pump_until(&mut app, |a| a.status.history == 15)?;
@@ -379,6 +439,7 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     assert!(!enabled(&app.form, VIDEO)? && !enabled(&app.form, AUDIO)?);
     assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
     assert!(enabled(&app.form, MIX_DISCORD)?);
+    assert!(enabled(&app.form, MIX_GAME)? && enabled(&app.form, LEVEL_GAME)?);
     let mut buffer = [0_u16; 256];
     let notice = app.form.control(NOTICE)?;
     // SAFETY: read a test-only child into a bounded stack buffer.

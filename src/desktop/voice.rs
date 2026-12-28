@@ -138,7 +138,7 @@ impl App {
         // Update both views only after successful atomic publication.
         next.save(&self.file)?;
         self.draft.remembered.clone_from(&next.remembered);
-        for (draft, saved) in self.draft.apps.slots.iter_mut().zip(&next.apps.slots) {
+        for (draft, saved) in self.draft.audio.slots.iter_mut().zip(&next.audio.slots) {
             if let (Some(d), Some(s)) = (draft, saved)
                 && s.enabled()
                 && d.target == s.target
@@ -147,12 +147,12 @@ impl App {
             }
         }
         self.saved = next;
-        self.app_controls()?;
+        self.mixer_controls()?;
         self.form.text(NOTE, self.voice_scope())?;
-        if self.page == super::APPS {
+        if self.page == super::MIXER {
             return self.form.text(
                 NOTICE,
-                "Settings saved. Apps marked Saved will record on future launches.",
+                "Settings saved. Mix levels apply to new clips. Record controls choose the inputs.",
             );
         }
         self.form

@@ -53,6 +53,7 @@ fn pattern() -> Result<Pattern, Error> {
 
 struct Device {
     path: Pipeline,
+    amplitude: [f64; 2],
     period: i64,
     time: i64,
     units: u64,
@@ -63,6 +64,7 @@ impl Device {
         let n = source as usize;
         Ok(Self {
             path: Pipeline::new(source)?,
+            amplitude: [12_000.; 2],
             time: [0, 30_000, 60_000, 90_000, 120_000][n],
             period: PACKET + [-20, 0, 20, -10, 10][n], // -200, 0 and +200 ppm
             units: 0,
@@ -89,7 +91,8 @@ impl Device {
                     let t = phase + n as i64 * self.period / 480 - SECOND;
                     if (0..SECOND / 10).contains(&t) {
                         let angle = std::f64::consts::TAU * frequency * t as f64 / SECOND as f64;
-                        *value = [(angle.sin() * 12000.) as i16; 2];
+                        let wave = angle.sin();
+                        *value = self.amplitude.map(|level| (wave * level) as i16);
                     }
                 }
             }
@@ -159,8 +162,9 @@ fn run(
     let asc = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some([0x11, 0x90]));
     // Preserve the original three-input diagnostic matrix, including its
     // Discord-only file without a derived playback stream.
-    let contributors = mix_sources(asc.map(|a| a.is_some()), mix_discord, &Default::default())
-        .filter(|_| mask != 4);
+    let mut audio = crate::settings::AudioSettings::default();
+    audio.discord.mix = mix_discord || mask == 4;
+    let contributors = mix_sources(asc.map(|a| a.is_some()), &audio);
     let mut mixer = contributors.map(Mixer::new).transpose()?;
     let format = Format::new(KEY, [1920, 1080], &video.avcc, asc)?;
     replay.start(

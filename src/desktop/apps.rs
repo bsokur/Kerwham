@@ -3,34 +3,105 @@
 use super::*;
 use crate::{
     identity::Application,
-    settings::{AppTrack, Permission},
+    settings::{AppTrack, MAX_VOLUME, Permission},
 };
 
 pub(super) fn name(settings: &Settings, source: Source) -> &str {
     Source::APPS
         .iter()
         .position(|&s| source == s)
-        .and_then(|i| settings.apps.slots[i].as_ref())
+        .and_then(|i| settings.audio.slots[i].as_ref())
         .map_or(TRACKS[source as usize], |app| app.target.name())
 }
 
 impl App {
-    pub(super) fn app_controls(&self) -> Result<(), Error> {
+    // Populate the native fields once. Refreshing buttons or switching tabs
+    // must leave in-progress edits alone, even an empty field.
+    pub(super) fn load_levels(&self) -> Result<(), Error> {
+        let audio = &self.draft.audio;
+        for (id, volume) in [
+            (LEVEL_GAME, audio.game.volume),
+            (LEVEL_MIC, audio.microphone.volume),
+            (LEVEL_PRESET, audio.discord.volume),
+        ] {
+            self.form.text(id, &volume.to_string())?;
+        }
+        for (i, slot) in audio.slots.iter().enumerate() {
+            if let Some(app) = slot {
+                self.form
+                    .text(LEVEL_ONE + i as u16, &app.volume.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_levels(&mut self) -> Result<(), Error> {
+        let level = |id| {
+            let value = self.form.number(id)?;
+            u8::try_from(value)
+                .ok()
+                .filter(|&v| v <= MAX_VOLUME)
+                .ok_or(Error::Settings(
+                    "In Audio mixer, enter a volume from 0 to 200%.",
+                ))
+        };
+        let audio = &mut self.draft.audio;
+        audio.game.volume = level(LEVEL_GAME)?;
+        audio.microphone.volume = level(LEVEL_MIC)?;
+        audio.discord.volume = level(LEVEL_PRESET)?;
+        for (i, slot) in audio.slots.iter_mut().enumerate() {
+            if let Some(app) = slot {
+                app.volume = level(LEVEL_ONE + i as u16)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_controls(&self, live: bool) -> Result<(), Error> {
+        let idle = self.worker.is_none();
+        for id in [APP_GAME, APP_MIC, APP_DISCORD] {
+            self.form.enable(id, idle || live)?;
+        }
+        for (i, slot) in self.draft.audio.slots.iter().enumerate() {
+            self.form.enable(
+                APP_ONE + i as u16,
+                idle || (live && slot.as_ref().is_some_and(AppTrack::enabled)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mixer_controls(&self) -> Result<(), Error> {
         let idle = self.worker.is_none();
         let s = &self.draft;
+        self.record_controls(self.status.fps != 0 && !self.status.frozen)?;
+        let mic = match &self.mic {
+            Some((_, name)) => name.as_str(),
+            None if s.enabled[1] => "Missing · click to forget",
+            None => "Off",
+        };
+        for id in [GAME, APP_GAME] {
+            self.form
+                .text(id, &format!("Game audio   {}", on(s.enabled[0])))?;
+        }
+        for id in [MIC, APP_MIC] {
+            self.form.text(id, &format!("Microphone   {mic}"))?;
+        }
         self.form.text(
             APP_DISCORD,
-            &format!("Discord preset    {}", on(s.enabled[2])),
+            &format!("Discord preset   {}", on(s.enabled[2])),
         )?;
-        self.form
-            .text(MIX_PRESET, &format!("In mix    {}", on(s.mix_discord)))?;
-        self.form.text(
-            LEVEL_PRESET,
-            &format!("Volume    {}%", s.apps.discord_volume),
-        )?;
-        self.form.enable(MIX_PRESET, idle)?;
-        self.form.enable(LEVEL_PRESET, idle)?;
-        for (i, app) in s.apps.slots.iter().enumerate() {
+        for (mix, level, included) in [
+            (MIX_GAME, LEVEL_GAME, s.audio.game.mix),
+            (MIX_MIC, LEVEL_MIC, s.audio.microphone.mix),
+            (MIX_PRESET, LEVEL_PRESET, s.audio.discord.mix),
+        ] {
+            self.form
+                .text(mix, &format!("In mix    {}", on(included)))?;
+            self.form.enable(mix, idle)?;
+            self.form.enable(level, idle)?;
+        }
+        for (i, app) in s.audio.slots.iter().enumerate() {
             let n = i as u16;
             let title = match app {
                 Some(app) => {
@@ -44,22 +115,11 @@ impl App {
                 None => format!("+ Add application   {}", i + 1),
             };
             self.form.text(APP_ONE + n, &title)?;
-            self.form.enable(
-                APP_ONE + n,
-                idle || app.as_ref().is_some_and(AppTrack::enabled),
-            )?;
             self.form.text(
                 MIX_ONE + n,
                 &app.as_ref().map_or_else(
                     || "In mix    —".to_owned(),
                     |a| format!("In mix    {}", on(a.mix)),
-                ),
-            )?;
-            self.form.text(
-                LEVEL_ONE + n,
-                &app.as_ref().map_or_else(
-                    || "Volume    —".to_owned(),
-                    |a| format!("Volume    {}%", a.volume),
                 ),
             )?;
             for id in [MIX_ONE + n, LEVEL_ONE + n] {
@@ -74,7 +134,7 @@ impl App {
         next: &mut Settings,
         mut confirm: impl FnMut(&Self, &str, &str) -> bool,
     ) {
-        for (i, slot) in next.apps.slots.iter_mut().enumerate() {
+        for (i, slot) in next.audio.slots.iter_mut().enumerate() {
             let Some(app) = slot else {
                 continue;
             };
@@ -93,7 +153,7 @@ impl App {
             } else {
                 // A declined selection stays in the draft only. Preserve any
                 // previously saved, disabled preset for the same slot.
-                *slot = self.saved.apps.slots[i].clone().filter(|a| !a.enabled());
+                *slot = self.saved.audio.slots[i].clone().filter(|a| !a.enabled());
             }
         }
     }
@@ -111,26 +171,34 @@ impl App {
     }
 
     pub(super) fn disable_app(&mut self, i: usize, remove: bool) -> Result<(), Error> {
-        let saved = &mut self.saved.apps.slots[i];
+        let saved = &mut self.saved.audio.slots[i];
         let persisted = saved.is_some();
         if remove || !persisted {
             *saved = None;
-            self.draft.apps.slots[i] = None;
+            self.draft.audio.slots[i] = None;
         } else {
-            for entry in [saved, &mut self.draft.apps.slots[i]].into_iter().flatten() {
+            for entry in [saved, &mut self.draft.audio.slots[i]]
+                .into_iter()
+                .flatten()
+            {
                 entry.permission = Permission::Off;
             }
         }
         // Never write unsaved changes to other apps during revocation.
-        if persisted && self.saved.save(&self.file).is_err() {
+        let failed = persisted && self.saved.save(&self.file).is_err();
+        if failed {
             self.watch = None;
-            self.preferences()?;
+        }
+        if remove || !persisted {
+            self.form.text(LEVEL_ONE + i as u16, "")?;
+        }
+        self.preferences()?;
+        if failed {
             self.games_status()?;
             return Err(Error::Settings(
                 "App off. Could not update disk. Retry Save settings before restarting or it may return.",
             ));
         }
-        self.preferences()?;
         self.form.text(
             NOTICE,
             if remove || !persisted {
@@ -143,7 +211,7 @@ impl App {
 
     fn choose_app(&mut self, id: u16) -> Result<(), Error> {
         let i = usize::from(id - APP_ONE);
-        if let Some(app) = &self.draft.apps.slots[i] {
+        if let Some(app) = &self.draft.audio.slots[i] {
             let action = if app.enabled() {
                 "Turn recording off"
             } else {
@@ -162,7 +230,7 @@ impl App {
                     if !self.authorize_app(&app.target)? {
                         return Ok(());
                     }
-                    if let Some(entry) = &mut self.draft.apps.slots[i] {
+                    if let Some(entry) = &mut self.draft.audio.slots[i] {
                         entry.permission = Permission::Session;
                     }
                 }
@@ -175,7 +243,7 @@ impl App {
             choices.retain(|candidate| {
                 !self
                     .draft
-                    .apps
+                    .audio
                     .slots
                     .iter()
                     .flatten()
@@ -198,7 +266,10 @@ impl App {
             if !self.authorize_app(&app)? {
                 return Ok(());
             }
-            self.draft.apps.slots[i] = Some(AppTrack::selected(app));
+            let app = AppTrack::selected(app);
+            self.form
+                .text(LEVEL_ONE + i as u16, &app.volume.to_string())?;
+            self.draft.audio.slots[i] = Some(app);
         }
         self.preferences()?;
         self.form.text(
@@ -208,32 +279,16 @@ impl App {
     }
 
     pub(super) fn app_change(&mut self, id: u16) -> Result<(), Error> {
+        let audio = &mut self.draft.audio;
         match id {
             APP_ONE | APP_TWO => return self.choose_app(id),
+            MIX_GAME => audio.game.mix = !audio.game.mix,
+            MIX_MIC => audio.microphone.mix = !audio.microphone.mix,
             MIX_ONE | MIX_TWO => {
-                let app = self.draft.apps.slots[usize::from(id - MIX_ONE)]
+                let app = audio.slots[usize::from(id - MIX_ONE)]
                     .as_mut()
                     .ok_or(Error::NoAudio)?;
                 app.mix = !app.mix;
-            }
-            LEVEL_PRESET..=LEVEL_TWO => {
-                let levels = (0..=100u8).step_by(5).rev().collect::<Vec<_>>();
-                let labels = levels
-                    .iter()
-                    .map(|level| format!("{level}%"))
-                    .collect::<Vec<_>>();
-                let Some(index) = self.pick(id, &labels)? else {
-                    return Ok(());
-                };
-                let level = levels[index];
-                if id == LEVEL_PRESET {
-                    self.draft.apps.discord_volume = level;
-                } else {
-                    self.draft.apps.slots[usize::from(id - LEVEL_ONE)]
-                        .as_mut()
-                        .ok_or(Error::NoAudio)?
-                        .volume = level;
-                }
             }
             _ => return Ok(()),
         }

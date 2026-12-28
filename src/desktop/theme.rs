@@ -46,7 +46,7 @@ pub(super) fn colors(dc: HDC, child: HWND, edit: bool) -> LRESULT {
         let bg = match id {
             NAME | TAG | NOTICE => BASE,
             STATUS | INPUTS | SOURCE => STRIP,
-            HISTORY | GRACE | LIMIT if edit => FIELD,
+            _ if edit => FIELD,
             _ => CARD,
         };
         let fg = match id {

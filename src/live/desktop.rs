@@ -182,8 +182,7 @@ fn recording_options(settings: &Settings) -> Result<Options, Error> {
         video_key: settings.video_key,
         audio_key: settings.audio_key,
         enabled: settings.enabled,
-        mix_discord: settings.mix_discord,
-        apps: settings.apps.clone(),
+        audio: settings.audio.clone(),
         chosen: settings.chosen,
     })
 }
@@ -384,6 +383,41 @@ mod tests {
     };
 
     #[test]
+    fn mixer_affects_only_default_playback_even_if_every_source_is_muted() -> Result<(), Error> {
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        settings.enabled = [true, true, false];
+        settings.chosen = Source::Microphone;
+        settings.audio.game.volume = 65;
+        settings.audio.microphone.volume = 175;
+        for (game, microphone, expected) in [
+            (true, true, [Some(65), Some(175)]),
+            (true, false, [Some(65), None]),
+            (false, true, [None, Some(175)]),
+            (false, false, [Some(0), None]),
+        ] {
+            settings.audio.game.mix = game;
+            settings.audio.microphone.mix = microphone;
+            let options = recording_options(&settings)?;
+            let format = options.format(KEY, options.quality)?;
+            assert_eq!(
+                options.contributors(),
+                Some([expected[0], expected[1], None, None, None])
+            );
+            assert!(format.has_mix());
+            assert!(format.audio(Source::Game).is_some());
+            assert!(format.audio(Source::Microphone).is_some());
+            assert_eq!(options.chosen, Source::Microphone);
+            assert_eq!(options.audio_key(), Some(9));
+        }
+        settings.audio.game.mix = true;
+        settings.audio.game.volume = 100;
+        settings.audio.microphone.mix = true;
+        settings.audio.microphone.volume = 0;
+        assert_eq!(recording_options(&settings)?.contributors(), None);
+        Ok(())
+    }
+
+    #[test]
     fn application_choice_follows_the_slot_without_enabling_it() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
         settings.chosen = Source::App2;
@@ -391,16 +425,16 @@ mod tests {
         second.volume = 40;
         second.mix = true;
         second.permission = Permission::Off;
-        settings.apps.slots[1] = Some(second.clone());
+        settings.audio.slots[1] = Some(second.clone());
         let disabled = recording_options(&settings)?;
         assert_eq!(disabled.audio_key(), None);
         assert_eq!(disabled.contributors(), None);
         second.permission = Permission::Remembered;
-        settings.apps.slots[1] = Some(second);
-        settings.apps.slots[0] = Some(AppTrack::selected(Application::fixture("One.exe")?));
+        settings.audio.slots[1] = Some(second);
+        settings.audio.slots[0] = Some(AppTrack::selected(Application::fixture("One.exe")?));
         settings.enabled = [true; 3];
-        settings.mix_discord = true;
-        settings.apps.discord_volume = 65;
+        settings.audio.discord.mix = true;
+        settings.audio.discord.volume = 65;
         let options = recording_options(&settings)?;
         assert_eq!(options.audio_key(), Some(9));
         assert_eq!(
@@ -441,7 +475,7 @@ mod tests {
         track.mix = true;
         track.volume = 50;
         track.permission = Permission::Remembered;
-        settings.apps.slots[1] = Some(track);
+        settings.audio.slots[1] = Some(track);
         let profile = folder.join("settings.v1");
         settings.save(&profile)?;
         let restored = Settings::load(&profile, folder.clone())?;
@@ -486,7 +520,7 @@ mod tests {
     fn playback_choice_never_grants_discord_or_changes_the_sound_key() -> Result<(), Error> {
         let mut settings = Settings::defaults(std::env::temp_dir());
         settings.chosen = Source::Discord;
-        settings.mix_discord = true;
+        settings.audio.discord.mix = true;
         let game_only = recording_options(&settings)?;
         assert_eq!(game_only.enabled, [true, false, false]);
         assert_eq!(game_only.contributors(), None);
@@ -494,7 +528,7 @@ mod tests {
 
         settings.enabled = [true; 3];
         for include in [false, true] {
-            settings.mix_discord = include;
+            settings.audio.discord.mix = include;
             let options = recording_options(&settings)?;
             assert_eq!(options.enabled, [true; 3]);
             assert_eq!(

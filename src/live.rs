@@ -10,7 +10,7 @@ use crate::{
     live_video, picker, qpc,
     quality::Quality,
     replay_writer,
-    settings::Applications,
+    settings::AudioSettings,
     stop,
     wasapi::{self, Input},
 };
@@ -38,8 +38,7 @@ struct Options {
     quality: Quality,
     adaptive: bool,
     enabled: [bool; 3],
-    mix_discord: bool,
-    apps: Applications,
+    audio: AudioSettings,
     chosen: Source,
     video_key: u8,
     audio_key: u8,
@@ -55,7 +54,7 @@ fn key(s: &str) -> Result<u8, Error> {
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
         let mut enabled = [true, false, false];
-        let mut mix_discord = false;
+        let mut audio = AudioSettings::default();
         let mut chosen = Source::Game;
         let (mut video_key, mut audio_key, mut history, mut grace) = (8, 9, 120, 30);
         while let Some(arg) = args.next() {
@@ -67,7 +66,7 @@ impl Options {
             match arg.to_str().ok_or(Error::Usage)? {
                 "--mic" => enabled[1] = true,
                 "--discord" => enabled[2] = true,
-                "--mix-discord" => mix_discord = true,
+                "--mix-discord" => audio.discord.mix = true,
                 "--no-game" => enabled[0] = false,
                 "--history" => history = next()?.parse().map_err(|_| Error::Usage)?,
                 "--grace" => grace = next()?.parse().map_err(|_| Error::Usage)?,
@@ -90,14 +89,13 @@ impl Options {
         // The console probe has no per-app mixer. Its Discord-only case has
         // always played the sole original directly, with no derived stream.
         if enabled == [false, false, true] {
-            mix_discord = true;
+            audio.discord.mix = true;
         }
         Ok(Self {
             quality: Quality::Standard,
             adaptive: false,
             enabled,
-            mix_discord,
-            apps: Applications::default(),
+            audio,
             chosen,
             video_key,
             audio_key,
@@ -106,14 +104,14 @@ impl Options {
     }
 
     fn contributors(&self) -> Option<Levels> {
-        mix_sources(self.enabled, self.mix_discord, &self.apps)
+        mix_sources(self.enabled, &self.audio)
     }
 
     fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
         let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
         let mut format = Format::awaiting_video(key, quality.size(), audio)?;
         for source in Source::APPS {
-            if let Some(app) = self.apps.active(source) {
+            if let Some(app) = self.audio.active(source) {
                 format = format.with_application(source, app.target.name())?;
             }
         }
@@ -126,7 +124,7 @@ impl Options {
     fn limited_history(&self) -> Result<Option<i64>, Error> {
         let estimate = self.policy.estimate_replay(
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
-            self.apps
+            self.audio
                 .enabled(self.enabled)
                 .into_iter()
                 .map(u8::from)
@@ -139,7 +137,7 @@ impl Options {
     }
 
     fn audio_key(&self) -> Option<u8> {
-        self.apps.enabled(self.enabled)[self.chosen as usize].then_some(self.audio_key)
+        self.audio.enabled(self.enabled)[self.chosen as usize].then_some(self.audio_key)
     }
 }
 
@@ -154,7 +152,7 @@ impl AudioPeers {
             peers.push((Source::Discord, Process::discord(game.pid())?));
         }
         for s in Source::APPS {
-            if let Some(app) = options.apps.active(s) {
+            if let Some(app) = options.audio.active(s) {
                 peers.push((s, app.target.resolve()?));
             }
         }
@@ -408,7 +406,7 @@ impl<'a> Session<'a> {
                             Save::Audio(Source::Discord) => "Discord audio",
                             Save::Audio(source @ (Source::App1 | Source::App2)) => self
                                 .options
-                                .apps
+                                .audio
                                 .active(source)
                                 .map_or("application audio", |a| a.target.name()),
                         };
@@ -594,7 +592,7 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let opts = self.options;
         let game = Process::open(source.pid())?;
-        let enabled = opts.apps.enabled(opts.enabled);
+        let enabled = opts.audio.enabled(opts.enabled);
         let peers = AudioPeers::open(opts, &game)?;
         if opts.enabled[1] != mic.is_some() {
             return Err(Error::NoAudio);

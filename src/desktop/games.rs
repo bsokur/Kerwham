@@ -30,7 +30,7 @@ impl App {
     fn approval_audio(&self) -> String {
         let remembered = self
             .saved
-            .apps
+            .audio
             .slots
             .iter()
             .flatten()
