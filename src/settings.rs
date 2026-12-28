@@ -1,7 +1,9 @@
 //! Versioned local preferences. Only explicit grants can restore voice capture.
+mod apps;
 use crate::approvals::Game;
 use crate::quality::Quality;
 use crate::{Error, live::PAYLOAD, output};
+pub(crate) use apps::{AppTrack, Applications, Permission};
 use kerwham::{Limits, Policy, SECOND, Source};
 use std::{
     io::Read,
@@ -38,6 +40,7 @@ pub(crate) struct Settings {
     pub(crate) remembered: Remembered,
     // Playback preference only. This cannot enable Discord capture.
     pub(crate) mix_discord: bool,
+    pub(crate) apps: Applications,
     pub(crate) chosen: Source,
     pub(crate) folder: PathBuf,
     pub(crate) limit_gib: u16,
@@ -58,6 +61,7 @@ impl Settings {
             enabled: [true, false, false],
             remembered: Remembered::default(),
             mix_discord: false,
+            apps: Applications::default(),
             chosen: Source::Game,
             folder,
             limit_gib: 0,
@@ -70,6 +74,7 @@ impl Settings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.apps.validate()?;
         // Match the WASAPI endpoint buffer, including its terminating NUL.
         // Reject line breaks on write as well as untrusted IDs on read.
         if let Some(id) = &self.remembered.mic_id
@@ -126,8 +131,14 @@ impl Settings {
     }
 
     pub(crate) fn estimate_seconds(&self) -> Result<u16, Error> {
-        let sources = self.enabled.into_iter().map(u8::from).sum::<u8>();
-        let mixed = crate::live_audio::mix_sources(self.enabled, self.mix_discord).is_some();
+        let sources = self
+            .apps
+            .enabled(self.enabled)
+            .into_iter()
+            .map(u8::from)
+            .sum::<u8>();
+        let mixed =
+            crate::live_audio::mix_sources(self.enabled, self.mix_discord, &self.apps).is_some();
         let ticks = Policy::new(self.history, self.grace)?.estimate_replay(
             u8::try_from(self.quality.mbps()).map_err(|_| INVALID)?,
             sources,
@@ -148,7 +159,8 @@ impl Settings {
             Source::Game => "game",
             Source::Microphone => "mic",
             Source::Discord => "discord",
-            Source::App1 | Source::App2 => return Err(INVALID),
+            Source::App1 => "app1",
+            Source::App2 => "app2",
         };
         let mut text = format!(
             "Kerwham/1\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nchoice={choice}\nfolder={}\nlimit={}\nchime={}\n",
@@ -176,12 +188,16 @@ impl Settings {
             text.push_str(&format!("game={}\n", game.encode()));
         }
         text.push_str(&format!("mix_discord={}\n", self.mix_discord));
-        if self.remembered.mic_id.is_some() || self.remembered.discord {
+        let app_settings = self.apps != Applications::default();
+        if self.remembered.mic_id.is_some() || self.remembered.discord || app_settings {
             match &self.remembered.mic_id {
                 Some(id) => text.push_str(&format!("remember_mic=endpoint:{id}\n")),
                 None => text.push_str("remember_mic=off\n"),
             }
             text.push_str(&format!("remember_discord={}\n", self.remembered.discord));
+        }
+        if app_settings {
+            self.apps.append(&mut text);
         }
         if text.len() > MAX_BYTES {
             return Err(INVALID);
@@ -217,10 +233,13 @@ impl Settings {
             enabled: [field("game=")?.parse().map_err(|_| INVALID)?, false, false],
             remembered: Remembered::default(),
             mix_discord: false,
+            apps: Applications::default(),
             chosen: match field("choice=")? {
                 "game" => Source::Game,
                 "mic" => Source::Microphone,
                 "discord" => Source::Discord,
+                "app1" => Source::App1,
+                "app2" => Source::App2,
                 _ => return Err(INVALID),
             },
             folder: field("folder=")?.into(),
@@ -322,6 +341,9 @@ impl Settings {
             settings.enabled[1] = settings.remembered.mic_id.is_some();
             settings.enabled[2] = settings.remembered.discord;
         }
+        if let Some(volume) = lines.next() {
+            settings.apps = Applications::parse(volume, &mut lines)?;
+        }
         if lines.next().is_some() {
             return Err(INVALID);
         }
@@ -334,6 +356,61 @@ impl Settings {
 mod tests {
     use super::*;
     use std::{env, fs};
+
+    #[test]
+    fn application_profile_rejects_partial_or_duplicate_approvals_and_keeps_gains()
+    -> Result<(), Error> {
+        use crate::identity::Application;
+        let dir = env::temp_dir().join(format!("kerwham-app-profile-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        s.mix_discord = true;
+        s.apps.discord_volume = 25;
+        s.chosen = Source::App2;
+        let mut one = AppTrack::selected(Application::fixture("Chat.exe")?);
+        one.volume = 45;
+        one.mix = true;
+        s.apps.slots[0] = Some(one.clone());
+        s.save(&file)?;
+        assert!(!fs::read_to_string(&file)?.contains("Chat.exe"));
+        let loaded = Settings::load(&file, dir.clone())?;
+        assert_eq!(loaded.apps.discord_volume, 25);
+        assert!(loaded.mix_discord && !loaded.enabled[2]);
+        assert!(loaded.apps.slots.iter().all(Option::is_none));
+        one.permission = Permission::Off;
+        let mut two = AppTrack::selected(Application::fixture("Chat二.exe")?);
+        two.permission = Permission::Remembered;
+        two.volume = 0;
+        s.apps.slots = [Some(one.clone()), Some(two)];
+        s.save(&file)?;
+        assert_eq!(Settings::load(&file, dir.clone())?, s);
+        let valid = fs::read_to_string(&file)?;
+        s.apps.slots[1] = Some(one);
+        assert!(s.save(&file).is_err());
+        assert_eq!(fs::read_to_string(&file)?, valid);
+        for bad in [
+            valid.replace("discord_volume=25", "discord_volume=101"),
+            valid.replace("false|45|true", "false|255|true"),
+            valid.replace("app2=", "app1="),
+            valid.replace("Chat二.exe", "chat.EXE"),
+            valid.replace("Chat二.exe", "Discord.exe"),
+            valid.replace("app2=true", "app2=1"),
+            valid.replace("app2=true|0|false", "app2=true|0|maybe"),
+            valid
+                .lines()
+                .take_while(|line| !line.starts_with("app2="))
+                .map(|line| format!("{line}\n"))
+                .collect(),
+            format!("{valid}app2=empty\n"),
+        ] {
+            fs::write(&file, bad)?;
+            assert!(Settings::load(&file, dir.clone()).is_err());
+        }
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn bounds_shortcuts_and_local_folder() -> Result<(), Error> {
@@ -441,7 +518,7 @@ mod tests {
         s.video_key = 1;
         s.audio_key = 11;
         s.enabled = [false, true, true];
-        for source in Source::BASE {
+        for source in Source::ALL {
             s.chosen = source;
             s.save(&path)?;
             let loaded = Settings::load(&path, env::temp_dir())?;

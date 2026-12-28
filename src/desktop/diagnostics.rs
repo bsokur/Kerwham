@@ -38,7 +38,7 @@ pub(super) fn process() -> Result<(u64, usize), Error> {
 #[derive(Default)]
 pub(super) struct View {
     previous: Option<(Instant, u64)>,
-    rows: [String; 14],
+    rows: [String; ROWS.len()],
     pub(super) active: bool,
     last: Option<Instant>,
 }
@@ -106,7 +106,8 @@ impl View {
             let value = offset.map_or("unavailable".into(), |ticks| {
                 format!("{:+.1} ms", ticks as f64 / 10_000.)
             });
-            self.rows[9 + i] = format!("{} − video    {value}", TRACKS[i]);
+            let row = if i < 3 { 9 + i } else { 11 + i };
+            self.rows[row] = format!("{} − video    {value}", TRACKS[i]);
         }
         self.rows[12] = d.last_save.map_or("Last save    —".into(), |elapsed| {
             format!("Last save    {} ms", elapsed.as_millis())

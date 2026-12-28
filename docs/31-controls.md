@@ -10,7 +10,7 @@ Keep a short first-run path. The Kerwham tray shows status, available history, S
 | Quality | Standard | Standard uses 1080p60 at 10 Mb/s. Economy uses 720p30 at 4 Mb/s. Both require hardware H.264. |
 | Custom | Inactive | Choose 720p or 1080p, 30 or 60 fps and a target of 1 to 20 Mb/s in whole steps. Validate against the actual encoder. |
 | History | 120 seconds | Accept 15 to 300 whole seconds. Show estimated seconds before applying, plus the measured playable window while recording. |
-| Audio | Game only | Independently opt into a selected microphone and desktop Discord. **Save settings** can [remember each input](26-voice-tracks.md#remembering-a-voice-input) after confirmation. Choose one enabled source for F9. F8 mixes Game and Microphone by default when both are enabled. **Include Discord in default mix** is a separate preference that starts off. |
+| Audio | Game only | Independently opt into a selected microphone and desktop Discord. **Save settings** can [remember each input](26-voice-tracks.md#remembering-a-voice-input) after confirmation. Choose up to two dedicated apps on **App audio** and set their mix levels. Choose one enabled source for F9. F8 mixes Game and Microphone by default when both are enabled. **Include Discord in default mix** is a separate preference that starts off. |
 | Controls | F8 and F9 | Rebind separately. Show conflicts. Optional short success sound is off. Text confirms the file and duration. |
 | Recovery | 30 seconds | Choose 0 to 60 seconds after confirmed game crash. Zero discards immediately. Show countdown and Discard. |
 | Resource limits | Conservative | Automatic 60 to 30 fps change is off. Storage cap is off. When set, show folder consumption in GiB and provide manual review. |

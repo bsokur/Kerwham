@@ -36,7 +36,7 @@ fn exact_endpoint(id: &str, devices: Vec<Endpoint>) -> Result<Endpoint, Error> {
     }
 }
 
-fn disclosure(settings: &Settings, input: &str) -> String {
+pub(super) fn disclosure(settings: &Settings, input: &str) -> String {
     let games = settings
         .games
         .iter()
@@ -134,11 +134,27 @@ impl App {
         next.remembered = grants(&self.draft, self.mic.as_ref(), |title, body| {
             confirm(self, title, body)
         })?;
+        self.remember_apps(&mut next, confirm);
         // Update both views only after successful atomic publication.
         next.save(&self.file)?;
         self.draft.remembered.clone_from(&next.remembered);
+        for (draft, saved) in self.draft.apps.slots.iter_mut().zip(&next.apps.slots) {
+            if let (Some(d), Some(s)) = (draft, saved)
+                && s.enabled()
+                && d.target == s.target
+            {
+                d.permission = s.permission;
+            }
+        }
         self.saved = next;
+        self.app_controls()?;
         self.form.text(NOTE, self.voice_scope())?;
+        if self.page == super::APPS {
+            return self.form.text(
+                NOTICE,
+                "Settings saved. Apps marked Saved will record on future launches.",
+            );
+        }
         self.form
             .text(NOTICE, &format!("Settings saved. {}", self.voice_scope()))
     }

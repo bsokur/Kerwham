@@ -29,6 +29,81 @@ fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
 }
 
 #[test]
+#[ignore = "native application audio controls, disposable profile and simulated app confirmations"]
+fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<(), Error> {
+    use crate::{
+        identity::Application,
+        settings::{AppTrack, Permission},
+    };
+    let (_sta, root, mut app) = fixture()?;
+    let path = app.file.clone();
+    click(&mut app, APPS)?;
+    assert!(!enabled(&app.form, LEVEL_ONE)?);
+    assert!(enabled(&app.form, LEVEL_PRESET)?);
+    app.draft.apps.discord_volume = 35;
+    click(&mut app, MIX_PRESET)?;
+    assert!(!app.draft.enabled[2] && app.draft.mix_discord);
+    let mut first = AppTrack::selected(Application::fixture("Chat.exe")?);
+    first.volume = 55;
+    let mut second = AppTrack::selected(Application::fixture("Other.exe")?);
+    second.volume = 20;
+    app.draft.apps.slots = [Some(first), Some(second)];
+    app.preferences()?;
+    assert!(enabled(&app.form, LEVEL_ONE)? && enabled(&app.form, LEVEL_TWO)?);
+    click(&mut app, MIX_ONE)?;
+    let mut prompts = 0;
+    app.save_preferences(|_, title, text| {
+        assert_eq!(title, "Remember application audio?");
+        assert!(text.contains("approved games") && text.contains("Windows sign-in"));
+        prompts += 1;
+        text.contains("Chat.exe")
+    })?;
+    assert_eq!(prompts, 2);
+    assert!(app.draft.apps.active(Source::App2).is_some());
+    app.permissions(false, Vec::new())?;
+    let contents = fs::read_to_string(&path)?;
+    assert!(contents.contains("Chat.exe") && !contents.contains("Other.exe"));
+    drop(app);
+    let mut reopened = App::create(path.clone(), root.clone())?;
+    let selected = reopened
+        .draft
+        .apps
+        .active(Source::App1)
+        .ok_or(Error::NoAudio)?;
+    assert_eq!(
+        (selected.volume, selected.mix, selected.permission),
+        (55, true, Permission::Remembered)
+    );
+    assert!(reopened.draft.apps.slots[1].is_none());
+    assert_eq!(reopened.draft.apps.discord_volume, 35);
+    assert!(reopened.draft.mix_discord && !reopened.draft.enabled[2]);
+    reopened.save_preferences(|_, _, _| {
+        prompts += 1;
+        false
+    })?;
+    assert_eq!(prompts, 2);
+    let alias = root.join("blocked-write");
+    fs::hard_link(&path, &alias)?;
+    assert!(reopened.disable_app(0, false).is_err());
+    assert!(reopened.draft.apps.active(Source::App1).is_none());
+    assert!(reopened.saved.apps.active(Source::App1).is_none() && reopened.watch.is_none());
+    fs::remove_file(alias)?;
+    reopened.command(APPLY)?;
+    let saved = Settings::load(&path, root.clone())?;
+    let off = saved.apps.slots[0].as_ref().ok_or(Error::NoAudio)?;
+    assert_eq!(
+        (off.volume, off.mix, off.permission),
+        (55, true, Permission::Off)
+    );
+    reopened.disable_app(0, true)?;
+    assert!(!fs::read_to_string(&path)?.contains("Chat.exe"));
+    drop(reopened);
+    fs::remove_file(path)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "temporary native settings and tray, simulated microphone list and confirmations only"]
 fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;

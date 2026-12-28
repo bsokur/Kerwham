@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod apps;
+
 const KEY: Key = Key::new(1, 1);
 const PERIOD: i64 = 5 * SECOND;
 const PACKET: i64 = SECOND / 100;
@@ -61,8 +63,8 @@ impl Device {
         let n = source as usize;
         Ok(Self {
             path: Pipeline::new(source)?,
-            time: [0, 30_000, 60_000][n],
-            period: PACKET + [-20, 0, 20][n], // -200, 0 and +200 ppm
+            time: [0, 30_000, 60_000, 90_000, 120_000][n],
+            period: PACKET + [-20, 0, 20, -10, 10][n], // -200, 0 and +200 ppm
             units: 0,
         })
     }
@@ -80,7 +82,7 @@ impl Device {
             // different clocks. Generate PCM from those instants, never from
             // the resampled output index being checked.
             let mut pcm = [[0i16; 2]; 480];
-            let frequency = [600., 1200., 2400.][self.path.source as usize];
+            let frequency = [600., 1200., 2400., 3000., 3600.][self.path.source as usize];
             let phase = self.time % PERIOD;
             if phase + self.period >= SECOND && phase < SECOND + SECOND / 10 {
                 for (n, value) in pcm.iter_mut().enumerate() {
@@ -155,7 +157,10 @@ fn run(
 ) -> Result<(), Error> {
     let mut replay = Replay::new(Limits::new(100 * 1024 * 1024, 65_536)?);
     let asc = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some([0x11, 0x90]));
-    let contributors = mix_sources(asc.map(|a| a.is_some()), mix_discord);
+    // Preserve the original three-input diagnostic matrix, including its
+    // Discord-only file without a derived playback stream.
+    let contributors = mix_sources(asc.map(|a| a.is_some()), mix_discord, &Default::default())
+        .filter(|_| mask != 4);
     let mut mixer = contributors.map(Mixer::new).transpose()?;
     let format = Format::new(KEY, [1920, 1080], &video.avcc, asc)?;
     replay.start(

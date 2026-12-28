@@ -232,42 +232,51 @@ impl Form {
         label(STATUS, "Capture off", 44, 97, 300, 23, 2)?;
         label(SOURCE, "", 353, 99, 410, 23, 0)?;
         label(INPUTS, "", 44, 125, 716, 20, 1)?;
-        button(RECORDING, "Recording", 24, 164, 144, 36)?;
-        button(STORAGE, "Storage", 178, 164, 144, 36)?;
-        button(ADVANCED, "Advanced", 332, 164, 144, 36)?;
-        button(GAMES, "Games", 486, 164, 144, 36)?;
-        button(DIAGNOSTICS, "Diagnostics", 640, 164, 144, 36)?;
+        button(RECORDING, "Recording", 24, 164, 120, 36)?;
+        button(APPS, "App audio", 152, 164, 120, 36)?;
+        button(STORAGE, "Storage", 280, 164, 120, 36)?;
+        button(ADVANCED, "Advanced", 408, 164, 120, 36)?;
+        button(GAMES, "Games", 536, 164, 120, 36)?;
+        button(DIAGNOSTICS, "Diagnostics", 664, 164, 120, 36)?;
+        label(200, "Record application audio", 44, 185, 334, 26, 2)?;
+        label(201, "Default playback mix", 432, 185, 334, 26, 2)?;
+        label(
+            202,
+            "Each app gets its own editable track.",
+            44,
+            214,
+            334,
+            22,
+            1,
+        )?;
+        label(
+            203,
+            "Levels leave the original tracks unchanged.",
+            432,
+            214,
+            334,
+            22,
+            1,
+        )?;
+        for i in 0..3u16 {
+            let y = 247 + i32::from(i) * 54;
+            button(APP_DISCORD + i, "", 44, y, 332, 38)?;
+            button(MIX_PRESET + i, "", 432, y, 154, 38)?;
+            button(LEVEL_PRESET + i, "", 596, y, 168, 38)?;
+        }
         label(166, "Process and GPU", 44, 185, 330, 26, 2)?;
         label(167, "Media", 432, 185, 330, 26, 2)?;
         for (i, &id) in ROWS.iter().enumerate() {
             label(
                 id,
                 "",
-                if i < 7 { 44 } else { 432 },
-                214 + (i % 7) as i32 * 22,
+                if (7..14).contains(&i) { 432 } else { 44 },
+                214 + (if i >= 14 { i - 7 } else { i % 7 }) as i32 * 22,
                 334,
                 21,
                 1,
             )?;
         }
-        label(
-            168,
-            "Offsets compare encoded track ends.",
-            44,
-            370,
-            330,
-            21,
-            1,
-        )?;
-        label(
-            169,
-            "Sampling stops when this view is hidden.",
-            44,
-            391,
-            330,
-            21,
-            1,
-        )?;
         button(EXPORT, "Save redacted report", 432, 370, 332, 34)?;
         label(159, "Startup", 44, 185, 330, 26, 2)?;
         button(SIGN_IN, "Start at sign-in", 44, 221, 332, 34)?;

@@ -1,5 +1,8 @@
 //! Pin a process object through activation and teardown. Neither a bare PID,
 //! an executable name nor an exit code alone proves a source or a crash.
+mod apps;
+pub(crate) use apps::Application;
+
 use crate::Error;
 use std::{
     collections::HashMap,
@@ -33,6 +36,7 @@ pub(crate) struct Process {
     handle: OwnedHandle,
     pid: u32,
     created: u64,
+    application: Option<Application>,
 }
 
 impl Process {
@@ -71,6 +75,7 @@ impl Process {
             handle,
             pid,
             created: (u64::from(hi) << 32) | u64::from(lo),
+            application: None,
         };
         if process.created == 0 || process.exited()? {
             return Err(Error::Identity);
@@ -124,7 +129,7 @@ impl Process {
     /// Discover a unique, signed desktop Discord root. Reject overlapping
     /// trees in either direction, including a game launched from Discord.
     pub(crate) fn discord(game_pid: u32) -> Result<Self, Error> {
-        let (parents, candidates) = snapshot()?;
+        let (parents, candidates) = snapshot(Some("Discord.exe"))?;
         let pid = discord_root(&parents, &candidates, game_pid)?;
         let process = Self::open(pid)?;
         let image = process.image()?;
@@ -134,7 +139,7 @@ impl Process {
         }
         // Recheck after signature verification so an ambiguous restart cannot
         // replace the original selection while trust policy runs.
-        let (parents, candidates) = snapshot()?;
+        let (parents, candidates) = snapshot(Some("Discord.exe"))?;
         if discord_root(&parents, &candidates, game_pid)? != pid || process.exited()? {
             return Err(Error::Identity);
         }
@@ -187,7 +192,24 @@ fn corroborated(mut query: impl FnMut() -> windows::core::Result<bool>) -> bool 
     false
 }
 
-fn snapshot() -> Result<(HashMap<u32, u32>, Vec<u32>), Error> {
+// Match case variants conservatively when testing uniqueness. The final
+// executable path and identity are always compared exactly, never folded.
+fn same_image(raw: &[u16], name: &str) -> bool {
+    if raw.iter().all(|&c| c < 128) && name.is_ascii() {
+        return raw.len() == name.len()
+            && raw
+                .iter()
+                .zip(name.bytes())
+                .all(|(&a, b)| (a as u8).eq_ignore_ascii_case(&b));
+    }
+    String::from_utf16(raw).is_ok_and(|text| {
+        text.chars()
+            .flat_map(char::to_uppercase)
+            .eq(name.chars().flat_map(char::to_uppercase))
+    })
+}
+
+fn snapshot(name: Option<&str>) -> Result<(HashMap<u32, u32>, Vec<u32>), Error> {
     let mut parents = HashMap::new();
     let mut candidates = Vec::new();
     let mut item = PROCESSENTRY32W {
@@ -211,9 +233,7 @@ fn snapshot() -> Result<(HashMap<u32, u32>, Vec<u32>), Error> {
             .iter()
             .position(|&v| v == 0)
             .ok_or(Error::Identity)?;
-        if end == 11
-            && String::from_utf16_lossy(&item.szExeFile[..end]).eq_ignore_ascii_case("Discord.exe")
-        {
+        if name.is_some_and(|name| same_image(&item.szExeFile[..end], name)) {
             if candidates.len() >= 128 {
                 return Err(Error::Identity);
             }
@@ -251,6 +271,16 @@ fn discord_root(parents: &HashMap<u32, u32>, candidates: &[u32], game: u32) -> R
     if !parents.contains_key(&game) || candidates.len() < 2 {
         return Err(Error::Identity);
     }
+    let pid = unique_root(parents, candidates)?;
+    if descends(parents, game, pid)? || descends(parents, pid, game)? {
+        return Err(Error::Identity);
+    }
+    Ok(pid)
+}
+
+// Electron-style helpers are part of their parent source, never independent
+// approvals. Multiple roots, cycles and missing candidates cannot authorize.
+fn unique_root(parents: &HashMap<u32, u32>, candidates: &[u32]) -> Result<u32, Error> {
     let mut root = None;
     for &pid in candidates {
         let parent = *parents.get(&pid).ok_or(Error::Identity)?;
@@ -259,9 +289,6 @@ fn discord_root(parents: &HashMap<u32, u32>, candidates: &[u32], game: u32) -> R
         }
     }
     let pid = root.ok_or(Error::Identity)?;
-    if descends(parents, game, pid)? || descends(parents, pid, game)? {
-        return Err(Error::Identity);
-    }
     for &candidate in candidates {
         if !descends(parents, candidate, pid)? {
             return Err(Error::Identity);

@@ -7,7 +7,7 @@ Standard is the acceptance workload. The reference tests use one game track. All
 | Standard | 1080p60 at 10 Mb/s | AAC 128 kb/s | 151.92 MB / 144.88 MiB |
 | Economy | 720p30 at 4 Mb/s | AAC 128 kb/s | 61.92 MB / 59.05 MiB |
 
-Custom settings allow 720p or 1080p, 30 or 60 fps, 1-20 Mb/s video and 15-300 seconds. Estimate bytes using total bit rate × seconds ÷ 8, including 128 kb/s per original source and 160 kb/s when a playback mix is present. Standard with all three sources and a playback mix requires 158.16 MB for two minutes before overhead. Also estimate the packet limit at one packet per video frame and 46.875 packets per second per AAC stream.
+Custom settings allow 720p or 1080p, 30 or 60 fps, 1-20 Mb/s video and 15-300 seconds. Estimate bytes using total bit rate × seconds ÷ 8, including 128 kb/s per original source and 160 kb/s when a playback mix is present. Standard with five originals and a playback mix requires 162 MB for two minutes before overhead. Also estimate the packet limit at one packet per video frame and 46.875 packets per second per AAC stream.
 
 The hard 176 MiB cap leaves 31.12 MiB above Standard for keyframe alignment, variation and pinned bytes. At 20 Mb/s with three tracks, estimate 72.4 seconds before overhead. Warn before applying a longer request and show actual coverage.
 

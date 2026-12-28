@@ -10,7 +10,7 @@ use std::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-fn launch(exe: &Path) -> Result<Window, Error> {
+pub(super) fn launch(exe: &Path) -> Result<Window, Error> {
     let child = Command::new(exe)
         .arg("--owned-m2-fixture")
         .env_clear()

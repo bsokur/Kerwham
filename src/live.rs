@@ -6,10 +6,12 @@ use crate::{
     controls::{Controls, Event},
     encoder::Packet,
     identity::Process,
-    live_audio::{Mixer, Stream, mix_sources},
+    live_audio::{Levels, Mixer, Stream, mix_sources},
     live_video, picker, qpc,
     quality::Quality,
-    replay_writer, stop,
+    replay_writer,
+    settings::Applications,
+    stop,
     wasapi::{self, Input},
 };
 use kerwham::{
@@ -37,6 +39,7 @@ struct Options {
     adaptive: bool,
     enabled: [bool; 3],
     mix_discord: bool,
+    apps: Applications,
     chosen: Source,
     video_key: u8,
     audio_key: u8,
@@ -84,11 +87,17 @@ impl Options {
         if enabled[chosen as usize] && video_key == audio_key {
             return Err(Error::Usage);
         }
+        // The console probe has no per-app mixer. Its Discord-only case has
+        // always played the sole original directly, with no derived stream.
+        if enabled == [false, false, true] {
+            mix_discord = true;
+        }
         Ok(Self {
             quality: Quality::Standard,
             adaptive: false,
             enabled,
             mix_discord,
+            apps: Applications::default(),
             chosen,
             video_key,
             audio_key,
@@ -96,13 +105,18 @@ impl Options {
         })
     }
 
-    fn contributors(&self) -> Option<[bool; 3]> {
-        mix_sources(self.enabled, self.mix_discord)
+    fn contributors(&self) -> Option<Levels> {
+        mix_sources(self.enabled, self.mix_discord, &self.apps)
     }
 
     fn format(&self, key: Key, quality: Quality) -> Result<Format, Error> {
         let audio = self.enabled.map(|on| on.then_some([0x11, 0x90]));
-        let format = Format::awaiting_video(key, quality.size(), audio)?;
+        let mut format = Format::awaiting_video(key, quality.size(), audio)?;
+        for source in Source::APPS {
+            if let Some(app) = self.apps.active(source) {
+                format = format.with_application(source, app.target.name())?;
+            }
+        }
         if self.contributors().is_some() {
             return Ok(format.with_mix()?);
         }
@@ -112,7 +126,11 @@ impl Options {
     fn limited_history(&self) -> Result<Option<i64>, Error> {
         let estimate = self.policy.estimate_replay(
             self.quality.mbps().try_into().map_err(|_| Error::Size)?,
-            self.enabled.into_iter().map(u8::from).sum(),
+            self.apps
+                .enabled(self.enabled)
+                .into_iter()
+                .map(u8::from)
+                .sum(),
             self.contributors().is_some(),
             self.quality.fps(),
             Limits::new(PAYLOAD, 65_536)?,
@@ -121,7 +139,53 @@ impl Options {
     }
 
     fn audio_key(&self) -> Option<u8> {
-        self.enabled[self.chosen as usize].then_some(self.audio_key)
+        self.apps.enabled(self.enabled)[self.chosen as usize].then_some(self.audio_key)
+    }
+}
+
+// Pin the selected process objects through final teardown. Resolve only at
+// startup, never by basename or via system audio after a source exits.
+struct AudioPeers(Vec<(Source, Process)>);
+
+impl AudioPeers {
+    fn open(options: &Options, game: &Process) -> Result<Self, Error> {
+        let mut peers = Vec::with_capacity(3);
+        if options.enabled[2] {
+            peers.push((Source::Discord, Process::discord(game.pid())?));
+        }
+        for s in Source::APPS {
+            if let Some(app) = options.apps.active(s) {
+                peers.push((s, app.target.resolve()?));
+            }
+        }
+        Ok(Self(peers))
+    }
+
+    fn pid(&self, source: Source) -> Result<u32, Error> {
+        self.0
+            .iter()
+            .find(|(s, _)| *s == source)
+            .map(|(_, p)| p.pid())
+            .ok_or(Error::Identity)
+    }
+
+    fn check(&self, game: &Process) -> Result<(), Error> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let roots = std::iter::once(game)
+            .chain(self.0.iter().map(|(_, p)| p))
+            .collect::<Vec<_>>();
+        Process::separate(&roots)
+    }
+
+    fn live(&self) -> Result<bool, Error> {
+        for (_, peer) in &self.0 {
+            if peer.exited()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -342,7 +406,11 @@ impl<'a> Session<'a> {
                             Save::Audio(Source::Game) => "game audio",
                             Save::Audio(Source::Microphone) => "microphone",
                             Save::Audio(Source::Discord) => "Discord audio",
-                            Save::Audio(Source::App1 | Source::App2) => "application audio",
+                            Save::Audio(source @ (Source::App1 | Source::App2)) => self
+                                .options
+                                .apps
+                                .active(source)
+                                .map_or("application audio", |a| a.target.name()),
                         };
                         format!("Saved {name} · {track} · {:.3} s", seconds(range.ticks()))
                     }
@@ -526,9 +594,8 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let opts = self.options;
         let game = Process::open(source.pid())?;
-        let discord = opts.enabled[2]
-            .then(|| Process::discord(game.pid()))
-            .transpose()?;
+        let enabled = opts.apps.enabled(opts.enabled);
+        let peers = AudioPeers::open(opts, &game)?;
         if opts.enabled[1] != mic.is_some() {
             return Err(Error::NoAudio);
         }
@@ -556,12 +623,13 @@ impl<'a> Session<'a> {
             let heartbeat = Cell::new(None);
             let still = Cell::new(false);
             let result = {
-                let mut streams = Vec::with_capacity(3);
+                let mut streams = Vec::with_capacity(Source::ALL.len());
+                peers.check(&game)?;
                 // This encoder and its PCM queues belong to this generation
                 // alone. Drop them with the inputs on stop or a rate change.
                 let mut mixer = opts.contributors().map(Mixer::new).transpose()?;
-                for s in Source::BASE {
-                    if !opts.enabled[s as usize] {
+                for s in Source::ALL {
+                    if !enabled[s as usize] {
                         continue;
                     }
                     if self.controls.stopped() {
@@ -569,23 +637,17 @@ impl<'a> Session<'a> {
                     }
                     let input = match s {
                         Source::Game => Input::process(game.pid())?,
-                        Source::App1 | Source::App2 => return Err(Error::Identity),
                         Source::Microphone => Input::microphone(mic.ok_or(Error::NoAudio)?)?,
-                        Source::Discord => {
-                            Input::process(discord.as_ref().ok_or(Error::Identity)?.pid())?
+                        Source::Discord | Source::App1 | Source::App2 => {
+                            Input::process(peers.pid(s)?)?
                         }
                     };
                     streams.push(Stream::open(s, input)?);
                 }
                 source.check()?;
-                if let Some(d) = &discord
-                    && d.exited()?
-                {
-                    return Err(Error::Identity);
-                }
+                peers.check(&game)?;
                 let mut started = false;
-                let (session, game, discord, last_live) =
-                    (&mut *self, &game, &discord, &mut last_live);
+                let (session, game, peers, last_live) = (&mut *self, &game, &peers, &mut last_live);
                 let (heartbeat, still) = (&heartbeat, &still);
                 let mut scratch = vec![0i16; 24_000];
                 let mut video = Video {
@@ -604,9 +666,7 @@ impl<'a> Session<'a> {
                         if game.exited()? {
                             return Err(picker::Error::ProcessExited.into());
                         }
-                        if let Some(d) = discord
-                            && d.exited()?
-                        {
+                        if !peers.live()? {
                             return Err(Error::Identity);
                         }
                         #[cfg(test)]
@@ -635,6 +695,11 @@ impl<'a> Session<'a> {
                             })?;
                         }
                         drive(session)?;
+                        // Don't dequeue a save if a peer exited during an
+                        // encoder call. Its loss never qualifies for grace.
+                        if !peers.live()? {
+                            return Err(Error::Identity);
+                        }
                         let keep = session.service(still.get())?;
                         *last_live = session.start.elapsed();
                         heartbeat.set(
@@ -653,13 +718,7 @@ impl<'a> Session<'a> {
                 break result;
             }
             source.check()?;
-            if game.exited()?
-                || discord
-                    .as_ref()
-                    .map(Process::exited)
-                    .transpose()?
-                    .unwrap_or(false)
-            {
+            if game.exited()? || !peers.live()? {
                 return Err(Error::Identity);
             }
             self.reduce_rate()?;
@@ -681,10 +740,7 @@ impl<'a> Session<'a> {
         )) = &result
         {
             println!("Capture ended because {cause}.");
-            let other_live = match discord {
-                Some(d) => !d.exited()?,
-                None => true,
-            };
+            let other_live = peers.live()?;
             let confirmed = other_live
                 && opts.policy.grace_seconds() > 0
                 && game.exited()?

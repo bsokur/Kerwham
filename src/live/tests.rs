@@ -38,7 +38,16 @@ fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
         ("--discord --mix-discord", [true, false, true]),
     ] {
         let opt = options(args)?;
-        assert_eq!(opt.contributors(), Some(contributors));
+        assert_eq!(
+            opt.contributors(),
+            Some([
+                contributors[0].then_some(100),
+                contributors[1].then_some(100),
+                contributors[2].then_some(100),
+                None,
+                None
+            ])
+        );
         assert!(opt.format(KEY, opt.quality)?.has_mix());
     }
     assert_eq!(
@@ -46,6 +55,7 @@ fn no_implicit_opt_in_or_source_substitution() -> Result<(), Error> {
         (8, Some(9), Source::Game)
     );
     assert_eq!(options("--no-game --discord")?.audio_key(), None);
+    assert!(options("--no-game --discord")?.contributors().is_none());
     assert_eq!(options("--mic --audio discord")?.audio_key(), None);
     let chosen =
         options("--no-game --audio mic --mic --audio-key F6 --discord --grace 0 --history 300")?;

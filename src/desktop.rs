@@ -1,5 +1,6 @@
 //! M3 desktop. The STA owns the shell and native controls. One authorized
 //! selection at a time runs on a joined MTA, with no UI references.
+mod apps;
 mod diagnostics;
 mod folders;
 mod games;
@@ -70,8 +71,18 @@ const ADVANCED: u16 = 122;
 const GAMES: u16 = 123;
 const DIAGNOSTICS: u16 = 124;
 const EXPORT: u16 = 165;
-const ROWS: [u16; 14] = [
-    171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184,
+const APPS: u16 = 125;
+const APP_DISCORD: u16 = 190;
+const APP_ONE: u16 = 191;
+const APP_TWO: u16 = 192;
+const MIX_PRESET: u16 = 193;
+const MIX_ONE: u16 = 194;
+const MIX_TWO: u16 = 195;
+const LEVEL_PRESET: u16 = 196;
+const LEVEL_ONE: u16 = 197;
+const LEVEL_TWO: u16 = 198;
+const ROWS: [u16; 16] = [
+    171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186,
 ];
 const SIGN_IN: u16 = 153;
 const AUTO: u16 = 154;
@@ -90,7 +101,25 @@ const CHIME: u16 = 131;
 const RESCAN: u16 = 132;
 const USAGE: u16 = 133;
 const PAGES: &[(u16, &[u16])] = &[
-    (DIAGNOSTICS, &[EXPORT, 166, 167, 168, 169]),
+    (
+        APPS,
+        &[
+            200,
+            201,
+            202,
+            203,
+            APP_DISCORD,
+            APP_ONE,
+            APP_TWO,
+            MIX_PRESET,
+            MIX_ONE,
+            MIX_TWO,
+            LEVEL_PRESET,
+            LEVEL_ONE,
+            LEVEL_TWO,
+        ],
+    ),
+    (DIAGNOSTICS, &[EXPORT, 166, 167]),
     (DIAGNOSTICS, &ROWS),
     (
         GAMES,
@@ -183,10 +212,12 @@ const LIVE_EDITS: &[u16] = &[
     GAME,
     DISCORD,
     MIC,
+    APP_ONE,
+    APP_TWO,
     HISTORY,
     APPLY,
 ];
-const TRACKS: [&str; 3] = ["Game", "Microphone", "Discord"];
+const TRACKS: [&str; 5] = ["Game", "Microphone", "Discord", "App 1", "App 2"];
 fn scale(value: i32, dpi: i32) -> i32 {
     (value * dpi + 48) / 96
 }
@@ -270,10 +301,10 @@ pub(super) fn launch(sign_in: bool) -> ExitCode {
 }
 
 fn enabled_names(settings: &Settings) -> String {
-    let names = TRACKS
+    let names = Source::ALL
         .into_iter()
-        .zip(settings.enabled)
-        .filter_map(|(name, on)| on.then_some(name))
+        .zip(settings.apps.enabled(settings.enabled))
+        .filter_map(|(source, on)| on.then_some(apps::name(settings, source)))
         .collect::<Vec<_>>();
     if names.is_empty() {
         String::from("Video only")
@@ -423,8 +454,8 @@ impl App {
 
     fn preferences(&mut self) -> Result<(), Error> {
         let s = &self.draft;
-        let track = TRACKS[s.chosen as usize];
-        let sound = if s.enabled[s.chosen as usize] {
+        let track = apps::name(s, s.chosen);
+        let sound = if s.apps.enabled(s.enabled)[s.chosen as usize] {
             format!("Save sound   F{}", s.audio_key)
         } else {
             "Sound off".into()
@@ -472,7 +503,7 @@ impl App {
                 TRACK,
                 format!(
                     "Save sound from   {track}{}",
-                    if s.enabled[s.chosen as usize] {
+                    if s.apps.enabled(s.enabled)[s.chosen as usize] {
                         ""
                     } else {
                         " (off)"
@@ -487,6 +518,7 @@ impl App {
         ] {
             self.form.text(id, &value)?;
         }
+        self.app_controls()?;
         self.estimate()
     }
     fn sync(&mut self) -> Result<(), Error> {
@@ -494,6 +526,7 @@ impl App {
         for &id in EDITABLE {
             self.form.enable(id, !active)?
         }
+        self.app_controls()?;
         self.form.text(
             APPLY,
             if active {
@@ -733,7 +766,8 @@ impl App {
         let video = format!("Save clip\tF{}", self.draft.video_key);
         let audio = format!(
             "Save sound · {}\tF{}",
-            TRACKS[self.draft.chosen as usize], self.draft.audio_key
+            apps::name(&self.draft, self.draft.chosen),
+            self.draft.audio_key
         );
         let inputs = if active {
             enabled_names(&self.draft)
@@ -779,6 +813,11 @@ impl App {
         Ok(())
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
+        let id = match id {
+            APP_DISCORD => DISCORD,
+            MIX_PRESET => MIX_DISCORD,
+            _ => id,
+        };
         match id {
             START => self.start_or_stop(None),
             SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME => self.game_control(id),
@@ -796,7 +835,8 @@ impl App {
             }
             edit if self.worker.is_some() && LIVE_EDITS.contains(&edit) => {
                 let revoke = (edit == MIC && self.draft.remembered.mic_id.is_some())
-                    || (edit == DISCORD && self.draft.remembered.discord);
+                    || (edit == DISCORD && self.draft.remembered.discord)
+                    || matches!(edit, APP_ONE | APP_TWO);
                 let message = if revoke {
                     "Turn off this input and forget its saved permission? Recording will stop and replay history will clear. A sealed save can finish."
                 } else {
@@ -806,6 +846,9 @@ impl App {
                     && self.confirm("Stop recording and clear history?", message)
                 {
                     self.suspend()?;
+                    if matches!(edit, APP_ONE | APP_TWO) {
+                        return self.disable_app(usize::from(edit - APP_ONE), false);
+                    }
                     if revoke {
                         // A quit, lock or worker error can discard deferred
                         // edits. Revoke now that the worker has a stop request.
@@ -863,6 +906,7 @@ impl App {
     }
     fn change(&mut self, id: u16) -> Result<(), Error> {
         match id {
+            APP_ONE | APP_TWO | MIX_ONE..=LEVEL_TWO => return self.app_change(id),
             PRESET => {
                 let Some(choice) = self.pick(
                     id,
@@ -954,7 +998,7 @@ impl App {
                 self.draft.enabled[1] = true;
             }
             TRACK => {
-                let labels = TRACKS.map(String::from);
+                let labels = Source::ALL.map(|s| apps::name(&self.draft, s).to_owned());
                 let Some(n) = self.pick(TRACK, &labels)? else {
                     return Ok(());
                 };

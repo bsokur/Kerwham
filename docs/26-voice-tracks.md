@@ -10,7 +10,9 @@ Resolve only the exact saved endpoint ID. Missing or ambiguous matches leave rec
 
 ## Default F8 playback
 
-Mix Game and Microphone when enabled. Include Discord only when recorded and **Include Discord in default mix** is on. This preference defaults off and grants no capture permission. With at least two contributors, write **Playback Mix** first and mark it as the sole default audio stream. Keep the original tracks in Game, Microphone, Discord order. With fewer contributors, omit the mix and mark the first recorded source as default if present.
+Mix Game and Microphone when enabled. Discord and two app slots each have a separate inclusion switch and volume from 0% to 100%. Exclude apps by default. Scale each contributor by its level and divide by the number of non-muted contributors. Preserve original levels for editing and F9.
+
+Keep originals in Game, Microphone, Discord, App 1, App 2 order, skipping disabled sources. If only the first original contributes at 100%, use it as the default. Otherwise write **Playback Mix** first as the sole default. When all recorded sources are excluded, the desktop uses the first recorded clock for silent playback. Video-only clips have no audio. The console diagnostics retain their original source choices.
 
 The editor ignores the derived stream and enables every original source initially. To share only selected sources, mute the others and export a new file. Sharing an original gives access to every recorded source.
 
@@ -21,6 +23,9 @@ The editor ignores the derived stream and enables every original source initiall
 | Game | WASAPI process loopback for the chosen game and its children, including in-game voice. | The target changes identity or overlaps another selected process tree. |
 | Microphone | Bind the explicitly selected capture endpoint by device ID. | Permission is denied, the endpoint disappears or the device changes identity. |
 | Discord | Include the selected desktop Discord process tree. Explain that alerts and other app sounds may be captured. | Identity changes, the tree overlaps or only a shared browser process is available. |
+| App 1, App 2 | Pick a visible dedicated app and disclose its path and child-process scope. Remember only after confirmation. Match path, volume, file ID and change time, then pin the process object. | An update, ambiguous root, another session, missing source, shared host or overlap prevents capture. |
+
+Turning off a saved app revokes permission and keeps the disabled preset. Removal also forgets its identity and mix settings. Saving the game list, F9 source or volume cannot authorize a new app. The Discord preset retains its publisher check.
 
 On enabled source loss, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
 

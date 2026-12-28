@@ -26,7 +26,7 @@ Kerwham keeps a rolling replay of one Windows game in memory. Press **F8** to sa
 
 **M4 adds a local [gallery and clip editor](#gallery-and-clip-editor).** Trim a replay, cut out a middle section, adjust each audio track and preview the result. Export a new MP4, M4A, WAV or MP3. The [focused M4 checks](evidence/M4.md) covered generated markers, cancellation and a live recording on a Radeon RX 6800M. Preview renders the selection before playback, so long edits take time to open.
 
-Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, Discord, rate reduction, storage limits and save sounds are all opt-in.
+Kerwham runs in the Windows notification area and opens native settings. A fresh profile starts idle. Automatic capture, Windows sign-in startup, microphone, [application audio](#record-application-audio), rate reduction, storage limits and save sounds are all opt-in.
 
 The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate live replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 2.91 seconds. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
 
@@ -161,18 +161,31 @@ Saved inputs apply to manual recordings and to approved games when **Record appr
 
 Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. You can also click **Microphone** to forget the missing device. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](evidence/M3.md#saved-voice-settings).
 
+### Record application audio
+
+F8 clips can have **five separate audio tracks**. In addition to Game and Microphone, the desktop recorder offers a Discord preset and two slots for other Windows apps.
+
+1. While idle, open **App audio**. Turn on **Discord preset** or click **+ Add application** and choose a visible, running app. Check the executable before confirming. Recording covers all its windows and child processes, including calls and alerts.
+2. Set **In mix** and **Volume** for each app. Apps start with **In mix** off. Volume ranges from 0% to 100% in 5% steps and changes only F8 playback. Each original track and F9 retain the source level.
+3. Click **Save settings**. Confirm each app you want restored for manual and approved game recordings, including after sign-in. Declining keeps that selection for this launch. Kerwham stores confirmed paths, file identities and preferences locally. Clips show the executable basename, such as `App 1 - Chat.exe`.
+4. For F9, select the app under **Recording → Save sound from**. F9 follows that slot and is unavailable while the source is off.
+
+Click a saved app to turn recording off and keep its mix settings or choose **Remove application** to forget it. If a settings write fails, retry **Save settings** before restarting.
+
+Choose dedicated desktop apps on a local drive. Kerwham filters common browsers and shared hosts and cannot isolate one tab or call. Recording requires one matching process tree for each source. Missing, changed, ambiguous or overlapping sources block capture. Start one copy and retry. After an update, remove the app and select it again. Closing a selected app stops capture and clears replay.
+
 ### F8 playback mix
 
 Before recording, open **Recording**, leave **Game audio** on and select a **Microphone**. New F8 clips play both together in players that honor the default track. If you hear only one source, select the first audio track, **Playback Mix**. Existing clips stay unchanged.
 
-To hear Discord in the mix, enable **Discord** and **Include Discord in default mix**. Choose **Save settings** to remember the mix preference. It starts off and never grants permission to record Discord.
+**Discord preset** and its **In mix** switch mirror **Discord** and **Include Discord in default mix** on Recording. Mix settings never grant recording permission.
 
-The recorder adds a 160 kb/s stereo mix when at least two sources contribute. That costs about 2.4 MB per two minutes of replay. Otherwise the first recorded source is the default. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
+The recorder adds a 160 kb/s stereo mix when several sources contribute, when a level changes or when a later track should play first. That costs about 2.4 MB per two minutes of replay. A single full-level contributor can play directly if it is the first original. If you mute or exclude every recorded source, the desktop app adds a silent default track. Each original remains a separate 128 kb/s track. **Save sound from** controls only F9.
 
 Windows selected the mix automatically in [all six generated playback tests](evidence/M4.md#f8-playback-mix). Other players can choose a different track.
 
 > [!IMPORTANT]
-> Anyone with the original MP4 can switch to any recorded track, including Discord when it was left out of the mix. To share fewer sources, mute them in the editor and share the exported copy.
+> Anyone with the original MP4 can switch to any recorded track, including apps you muted or left out of the mix. To share fewer sources, mute them in the editor and share the exported copy.
 
 ## Gallery and clip editor
 

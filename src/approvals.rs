@@ -28,13 +28,20 @@ const UNCERTAIN: Error =
     Error::Settings("Cannot identify one approved game. Choose a window manually.");
 const INVALID: Error = Error::Settings("Invalid game approval. Review approved games.");
 
+/// A path alone cannot authorize an updated or replaced executable. Game
+/// windows and application audio both use the same local file checks.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Executable {
+    pub(crate) image: String,
+    pub(crate) volume: u64,
+    pub(crate) file: u128,
+    pub(crate) changed: u64,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Game {
-    image: String,
+    exe: Executable,
     class: String,
-    volume: u64,
-    file: u128,
-    changed: u64,
 }
 
 impl std::fmt::Debug for Game {
@@ -59,10 +66,24 @@ impl Game {
     }
 
     fn inspect(window: Window, process: &Process) -> Result<(Self, File), Error> {
+        let class = window.class()?;
+        let (exe, file) = Executable::inspect(process)?;
+        if !valid_class(&class)
+            || Window::read(hwnd(window.id))? != Some(window)
+            || process.pid() != window.pid
+            || process.exited()?
+        {
+            return Err(UNCERTAIN);
+        }
+        Ok((Self { exe, class }, file))
+    }
+}
+
+impl Executable {
+    pub(crate) fn inspect(process: &Process) -> Result<(Self, File), Error> {
         let path = process.image()?;
         let image = path.to_str().ok_or(UNCERTAIN)?.to_owned();
-        let class = window.class()?;
-        if !valid_strings(&image, &class) {
+        if !valid_image(&image) {
             return Err(UNCERTAIN);
         }
         output::local(path.parent().ok_or(UNCERTAIN)?)?;
@@ -92,9 +113,8 @@ impl Game {
             )?;
             GetFileInformationByHandle(handle, &mut link)?;
         }
-        let game = Game {
+        let exe = Self {
             image,
-            class,
             volume: id.VolumeSerialNumber,
             file: u128::from_le_bytes(id.FileId.Identifier),
             changed: u64::try_from(info.ChangeTime).map_err(|_| UNCERTAIN)?,
@@ -102,55 +122,58 @@ impl Game {
         if link.nNumberOfLinks != 1
             || info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
                 != 0
-            || game.file == 0
-            || game.changed == 0
-            || game.changed > process.created()
-            || Window::read(hwnd(window.id))? != Some(window)
-            || process.pid() != window.pid
+            || exe.file == 0
+            || exe.changed == 0
+            || exe.changed > process.created()
             || process.exited()?
         {
             return Err(UNCERTAIN);
         }
-        Ok((game, file))
+        Ok((exe, file))
     }
 
+    pub(crate) fn valid(&self) -> bool {
+        self.file != 0 && self.changed != 0 && valid_image(&self.image)
+    }
+}
+
+impl Game {
     pub(crate) fn label(&self) -> &str {
-        &self.image
+        &self.exe.image
     }
 
     pub(crate) fn description(&self) -> String {
-        format!("{} · {} · {}", self.class, self.changed, self.label())
+        format!("{} · {} · {}", self.class, self.exe.changed, self.label())
     }
 
     pub(crate) fn encode(&self) -> String {
         format!(
             "{}|{}|{}|{}|{}",
-            self.volume, self.file, self.changed, self.class, self.image
+            self.exe.volume, self.exe.file, self.exe.changed, self.class, self.exe.image
         )
     }
 
     pub(crate) fn decode(value: &str) -> Result<Self, Error> {
         let mut fields = value.split('|');
         let mut next = || fields.next().ok_or(INVALID);
-        let game = Self {
-            volume: next()?.parse().map_err(|_| INVALID)?,
-            file: next()?.parse().map_err(|_| INVALID)?,
-            changed: next()?.parse().map_err(|_| INVALID)?,
-            class: next()?.into(),
+        let volume = next()?.parse().map_err(|_| INVALID)?;
+        let file = next()?.parse().map_err(|_| INVALID)?;
+        let changed = next()?.parse().map_err(|_| INVALID)?;
+        let class = next()?.to_owned();
+        let exe = Executable {
+            volume,
+            file,
+            changed,
             image: next()?.into(),
         };
-        if game.file == 0
-            || game.changed == 0
-            || !valid_strings(&game.image, &game.class)
-            || fields.next().is_some()
-        {
+        if !exe.valid() || !valid_class(&class) || fields.next().is_some() {
             return Err(INVALID);
         }
-        Ok(game)
+        Ok(Self { exe, class })
     }
 }
 
-fn valid_strings(image: &str, class: &str) -> bool {
+fn valid_image(image: &str) -> bool {
     let path = Path::new(image);
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
@@ -158,16 +181,20 @@ fn valid_strings(image: &str, class: &str) -> bool {
     matches!(prefix.kind(), Prefix::Disk(_))
         && path.is_absolute()
         && image.len() <= 3072
-        && !class.is_empty()
-        && class.encode_utf16().count() < 256
-        && !class.contains('|')
         && !image.contains(['|', '*', '?', '<', '>', '"'])
-        && !class.chars().chain(image.chars()).any(char::is_control)
+        && !image.chars().any(char::is_control)
         && image.get(2..).is_some_and(|suffix| !suffix.contains(':'))
         && !path.components().any(|c| c == Component::ParentDir)
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn valid_class(class: &str) -> bool {
+    !class.is_empty()
+        && class.encode_utf16().count() < 256
+        && !class.contains('|')
+        && !class.chars().any(char::is_control)
         && !matches!(
             class,
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "ApplicationFrameWindow"
@@ -289,7 +316,7 @@ fn candidates(approved: &[Game]) -> Result<Vec<u32>, Error> {
             .ok_or(UNCERTAIN)?;
         let name = String::from_utf16_lossy(&item.szExeFile[..end]);
         if approved.iter().any(|game| {
-            Path::new(&game.image)
+            Path::new(game.label())
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case(&name))
         }) {
@@ -321,9 +348,12 @@ unsafe extern "system" fn collect(handle: HWND, context: LPARAM) -> BOOL {
         // live Windows for synchronous callbacks on this thread. No call
         // back to Windows while holding its exclusive reference.
         unsafe {
+            if !IsWindowVisible(handle).as_bool() {
+                return true;
+            }
             GetWindowThreadProcessId(handle, Some(&mut pid));
             let windows = &mut *(context.0 as *mut Windows);
-            if windows.pids.contains(&pid) {
+            if windows.pids.is_empty() || windows.pids.contains(&pid) {
                 if windows.ids.len() >= 512 {
                     return false;
                 }
@@ -335,6 +365,36 @@ unsafe extern "system" fn collect(handle: HWND, context: LPARAM) -> BOOL {
     BOOL::from(valid.unwrap_or(false))
 }
 
+fn enumerate(pids: Vec<u32>) -> Result<Vec<HWND>, Error> {
+    let mut windows = Windows {
+        ids: Vec::new(),
+        pids,
+    };
+    // SAFETY: the context is an exclusive stack local until synchronous
+    // enumeration returns. Callback rejection also rejects the entire scan.
+    unsafe {
+        EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)).map_err(|_| UNCERTAIN)?;
+    }
+    Ok(windows.ids)
+}
+
+/// Visible top-level owners on this desktop, solely to populate the audio
+/// picker. An inaccessible window grants nothing. No text is queried.
+pub(crate) fn visible_apps() -> Result<Vec<u32>, Error> {
+    let mut owners = Vec::new();
+    for handle in enumerate(Vec::new())? {
+        if let Ok(Some(window)) = Window::read(handle)
+            && !owners.contains(&window.pid)
+        {
+            if owners.len() == 128 {
+                return Err(Error::Identity);
+            }
+            owners.push(window.pid);
+        }
+    }
+    Ok(owners)
+}
+
 pub(crate) fn find(approved: &[Game]) -> Result<Option<Candidate>, Error> {
     if approved.is_empty() {
         return Ok(None);
@@ -342,20 +402,12 @@ pub(crate) fn find(approved: &[Game]) -> Result<Option<Candidate>, Error> {
     if approved.len() > 8 || !unlocked() {
         return Err(UNCERTAIN);
     }
-    let mut windows = Windows {
-        ids: Vec::new(),
-        pids: candidates(approved)?,
-    };
-    if windows.pids.is_empty() {
+    let pids = candidates(approved)?;
+    if pids.is_empty() {
         return Ok(None);
     }
-    // SAFETY: the context is an exclusive stack local until synchronous
-    // enumeration returns. Callback rejection also rejects the entire scan.
-    unsafe {
-        EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)).map_err(|_| UNCERTAIN)?;
-    }
     let mut found = None;
-    for handle in windows.ids {
+    for handle in enumerate(pids)? {
         let Some(window) = Window::read(handle)? else {
             continue;
         };
@@ -440,7 +492,7 @@ mod tests {
         let revoked = candidate()?;
         assert!(revoked.bind(&[]).is_err());
         let mut replaced = approved.clone();
-        replaced[0].file ^= 1;
+        replaced[0].exe.file ^= 1;
         assert!(find(&replaced).is_err());
         let mut reused = candidate()?;
         reused.window.thread ^= 1;

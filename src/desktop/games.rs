@@ -28,8 +28,22 @@ impl App {
     }
 
     fn approval_audio(&self) -> String {
+        let remembered = self
+            .saved
+            .apps
+            .slots
+            .iter()
+            .flatten()
+            .filter(|a| a.enabled())
+            .map(|a| a.target.name())
+            .collect::<Vec<_>>();
+        let apps = if remembered.is_empty() {
+            String::new()
+        } else {
+            format!(" · Saved apps · {}", remembered.join(", "))
+        };
         format!(
-            "This launch · {}. {}",
+            "This launch · {}. {}{apps}",
             enabled_names(&self.draft),
             self.voice_scope()
         )

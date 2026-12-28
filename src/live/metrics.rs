@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Counters {
     first: Option<i64>,
     last: Option<i64>,
-    audio: [Option<i64>; 3],
+    audio: [Option<i64>; kerwham::Source::ALL.len()],
     frames: u64,
     bytes: u64,
     save: Option<Instant>,
@@ -56,7 +56,7 @@ impl Counters {
             self.bytes as f64 * 8.0 / 1_000_000.0 / seconds,
         ))
     }
-    fn offsets(&self) -> [Option<i64>; 3] {
+    fn offsets(&self) -> [Option<i64>; kerwham::Source::ALL.len()] {
         self.audio.map(|end| end?.checked_sub(self.last?))
     }
 }
@@ -65,7 +65,7 @@ impl Counters {
 pub(crate) struct Sample {
     pub(crate) stats: live_video::Stats,
     pub(crate) rates: Option<(f64, f64)>,
-    pub(crate) offsets: [Option<i64>; 3],
+    pub(crate) offsets: [Option<i64>; kerwham::Source::ALL.len()],
     pub(crate) total: usize,
     pub(crate) pinned: usize,
     pub(crate) records: usize,
@@ -109,7 +109,8 @@ mod tests {
         }
         c.observe(Track::Audio(Source::Game), SECOND, 500, 10);
         c.observe(Track::Audio(Source::Discord), SECOND - 1500, 500, 10);
-        assert_eq!(c.offsets(), [Some(500), None, Some(-1000)]);
+        c.observe(Track::Audio(Source::App2), SECOND + 100, 500, 10);
+        assert_eq!(c.offsets(), [Some(500), None, Some(-1000), None, Some(600)]);
         assert_eq!(c.rates(), Some((30., 6.)));
         c.accepted();
         c.finished(false);
@@ -118,6 +119,6 @@ mod tests {
         c.restart();
         c.finished(true);
         assert!(c.published.is_some() && c.rates().is_none());
-        assert_eq!(c.offsets(), [None; 3]);
+        assert_eq!(c.offsets(), [None; 5]);
     }
 }

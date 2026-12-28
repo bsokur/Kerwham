@@ -183,6 +183,7 @@ fn recording_options(settings: &Settings) -> Result<Options, Error> {
         audio_key: settings.audio_key,
         enabled: settings.enabled,
         mix_discord: settings.mix_discord,
+        apps: settings.apps.clone(),
         chosen: settings.chosen,
     })
 }
@@ -377,6 +378,109 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        identity::Application,
+        settings::{AppTrack, Permission},
+    };
+
+    #[test]
+    fn application_choice_follows_the_slot_without_enabling_it() -> Result<(), Error> {
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        settings.chosen = Source::App2;
+        let mut second = AppTrack::selected(Application::fixture("Two.exe")?);
+        second.volume = 40;
+        second.mix = true;
+        second.permission = Permission::Off;
+        settings.apps.slots[1] = Some(second.clone());
+        let disabled = recording_options(&settings)?;
+        assert_eq!(disabled.audio_key(), None);
+        assert_eq!(disabled.contributors(), None);
+        second.permission = Permission::Remembered;
+        settings.apps.slots[1] = Some(second);
+        settings.apps.slots[0] = Some(AppTrack::selected(Application::fixture("One.exe")?));
+        settings.enabled = [true; 3];
+        settings.mix_discord = true;
+        settings.apps.discord_volume = 65;
+        let options = recording_options(&settings)?;
+        assert_eq!(options.audio_key(), Some(9));
+        assert_eq!(
+            options.contributors(),
+            Some([Some(100), Some(100), Some(65), None, Some(40)])
+        );
+        let format = options.format(KEY, options.quality)?;
+        assert_eq!(format.label(Source::App1), "App 1 - One.exe");
+        assert_eq!(format.label(Source::App2), "App 2 - Two.exe");
+        assert!(format.has_mix());
+        assert!(Source::ALL.iter().all(|&s| format.audio(s).is_some()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "WGC of an owned test window and one generated FFplay process, no private inputs"]
+    fn application_worker_saves_and_invalidates_on_process_exit() -> Result<(), Error> {
+        use crate::fixture_window::Window;
+        use std::fs;
+        let _mta = crate::initialize()?;
+        let exe = std::env::var_os("KERWHAM_M2_FAULT")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file())
+            .ok_or(Error::Identity)?;
+        let folder =
+            std::env::temp_dir().join(format!("kerwham-app-worker-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        let mut peer = Window::silent_motion()?;
+        let target = Application::running()?
+            .into_iter()
+            .find(|a| a.name().eq_ignore_ascii_case("ffplay.exe"))
+            .ok_or(Error::Identity)?;
+        let owner = peer.source()?.pid();
+        assert_eq!(target.resolve()?.pid(), owner);
+        let mut settings = Settings::defaults(folder.clone());
+        settings.chosen = Source::App2;
+        let mut track = AppTrack::selected(target.clone());
+        track.mix = true;
+        track.volume = 50;
+        track.permission = Permission::Remembered;
+        settings.apps.slots[1] = Some(track);
+        let profile = folder.join("settings.v1");
+        settings.save(&profile)?;
+        let restored = Settings::load(&profile, folder.clone())?;
+        fs::remove_file(profile)?;
+        // Use only the generated static window. Never send a fault command.
+        let recorder = Recorder::launch(restored, None, false, move |_, _| {
+            let child = super::super::crash_tests::launch(&exe)?;
+            Ok((child.source()?, child))
+        })?;
+        if let Err(error) = wait(&recorder, |s| s.video && s.audio) {
+            recorder.stop();
+            recorder.join()?;
+            return Err(error);
+        }
+        assert_eq!(target.resolve()?.pid(), owner);
+        thread::sleep(Duration::from_secs(2));
+        for (audio, ext) in [(true, ".m4a"), (false, ".mp4")] {
+            wait(&recorder, |s| s.video && s.audio)?;
+            assert!(recorder.save(audio, false, 60));
+            wait(&recorder, |s| {
+                s.notice.starts_with("Saved ") && s.notice.contains(ext)
+            })?;
+        }
+        peer.stop()?;
+        wait(&recorder, |s| s.line == "Stopped")?;
+        let state = recorder.status();
+        assert_eq!(state.published, 2);
+        assert!(!state.frozen && !state.audio && !state.video && !recorder.save(true, false, 60));
+        assert!(matches!(
+            recorder.join(),
+            Err(Error::Identity | Error::Input(_))
+        ));
+        assert!(target.resolve().is_err());
+        for file in fs::read_dir(&folder)? {
+            fs::remove_file(file?.path())?;
+        }
+        fs::remove_dir(folder)?;
+        Ok(())
+    }
 
     #[test]
     fn playback_choice_never_grants_discord_or_changes_the_sound_key() -> Result<(), Error> {
@@ -393,7 +497,10 @@ mod tests {
             settings.mix_discord = include;
             let options = recording_options(&settings)?;
             assert_eq!(options.enabled, [true; 3]);
-            assert_eq!(options.contributors(), Some([true, true, include]));
+            assert_eq!(
+                options.contributors(),
+                Some([Some(100), Some(100), include.then_some(100), None, None])
+            );
             assert_eq!(options.audio_key(), Some(9));
             assert_eq!(options.chosen, Source::Discord);
         }

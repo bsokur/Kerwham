@@ -3,7 +3,7 @@
 use crate::{Error, aac, timing::Fault, wasapi::Input};
 use kerwham::{SECOND, Source, Track};
 mod mix;
-pub(crate) use mix::{Mixer, mix_sources};
+pub(crate) use mix::{Levels, Mixer, mix_sources};
 const RATE: i64 = 48_000;
 const BLOCK: i64 = 1024;
 
