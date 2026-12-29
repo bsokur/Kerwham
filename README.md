@@ -44,7 +44,20 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
-**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, the updated [display GPU path](#recording-quality) reduced the extra time taken by the slowest frames. In three short rounds the median increase in p99 frame time fell from **13.41% to 1.85%**. Both versions used the integrated Radeon for video-only replay at 1080p60 and 10 Mb/s.
+**Squad training with a full replay buffer.** Kerwham kept two minutes of 1080p60 video at 10 Mb/s, game audio, microphone and the playback mix in RAM. The game ran on a Radeon RX 6800M and [Use display GPU](#recording-quality) put recording on the Ryzen 9 5900HX’s integrated Radeon.
+
+| Full-buffer result | Before the history fix | After |
+| :--- | ---: | ---: |
+| Dips below 120 seconds in one minute | 60 | **0** |
+| Median game FPS loss vs capture off | 1.74% | **1.17%** |
+| Median p99 frame-time increase vs off | 2.92% | **3.99%** |
+| Fresh recording frames/s | 59.93 | 59.91 |
+| Recorder CPU | 1.15% | 1.25% |
+| Private working set, p95 | 308.12 MB | 308.43 MB |
+
+Kerwham now waits for audio to catch up before discarding the oldest keyframe. In the retest, Squad averaged **71.03 FPS** during the full minute. Both paired windows met the game-impact targets. **Memory exceeded the 250 MB reference** for a single game track. The replay itself held about 157 MB. Each build ran once and baseline FPS varied, so the small performance differences are inconclusive. See the [full results and limitations](evidence/Squad.md#full-replay-with-squad-audio-and-microphone).
+
+**Earlier video-only test.** In three short training rounds, direct GPU conversion and a four-millisecond encoder offset reduced the median increase in p99 frame time from **13.41% to 1.85%**. Both versions used the integrated Radeon at 1080p60 and 10 Mb/s while the buffer was filling.
 
 | Replay | Game FPS | FPS loss vs off | p99 frame time increase | Fresh recording frames/s |
 | :--- | ---: | ---: | ---: | ---: |
@@ -52,7 +65,7 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 | Display GPU · before | 84.93 | 3.28% | 13.41% | 59.96 |
 | Display GPU · now | **86.65** | **0.61%** | **1.85%** | 59.93 |
 
-Game FPS counts submissions. Percentages are medians of changes against capture off in each round. The optimized path met both game-impact targets in this short test. Full-buffer play with audio remains unverified. See the [Squad report](evidence/Squad.md) for individual results, quality checks and the [earlier GPU comparison](evidence/Squad.md#full-video-replay).
+Game FPS counts submissions. Percentages are medians of changes against capture off in each round. The [Squad report](evidence/Squad.md) includes individual results, quality checks and the [earlier GPU comparison](evidence/Squad.md#full-video-replay).
 
 **F8 saves with the current writer.** On a Ryzen 9 5900HX and Radeon RX 6800M, Kerwham recorded a generated 2560 × 1440 window at 1080p60 and 10 Mb/s with silent game audio. Save time includes writing, verifying and publishing the MP4 while recording continues.
 

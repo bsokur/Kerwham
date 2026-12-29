@@ -95,7 +95,8 @@ impl Replay {
         }
         let policy = Policy::new(seconds, self.policy.grace_seconds())?;
         if policy.history < self.policy.history {
-            self.index.shrink_history(policy);
+            self.index
+                .trim_history(policy, self.format.as_ref().ok_or(Error::Stale)?);
         }
         self.policy = policy;
         Ok(())
@@ -287,7 +288,8 @@ impl Replay {
         let Some(packet) = self.queue.pop_front() else {
             return Ok(false);
         };
-        if !self.accepting() || self.format.as_ref().is_none_or(|f| f.key() != packet.key()) {
+        let format = self.format.as_ref().ok_or(Error::Stale)?;
+        if !self.accepting() || format.key() != packet.key() {
             return Err(Error::Stale);
         }
         let pin = self
@@ -295,7 +297,7 @@ impl Replay {
             .as_mut()
             .filter(|f| f.pending().is_some())
             .map(|f| (f, Arc::clone(&packet)));
-        match self.index.append(packet, self.policy) {
+        match self.index.append(packet, self.policy, format) {
             Ok(()) => {
                 if let Some((f, packet)) = pin {
                     f.observe(&packet);

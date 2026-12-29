@@ -77,6 +77,80 @@ fn automatic_silence_allocations() -> Result<(), Error> {
     Ok(())
 }
 
+// Exact byte rate at 60 fps by cumulative byte counts, with one IDR per second.
+fn video_bytes(frame: &mut [u8], rate: i64, i: i64) -> Result<&[u8], Error> {
+    let len = ((i + 1) * rate / 60 - i * rate / 60) as usize;
+    frame[..4].copy_from_slice(
+        &u32::try_from(len - 4)
+            .map_err(|_| Error::Packet)?
+            .to_be_bytes(),
+    );
+    frame[4..6].copy_from_slice(if i % 60 == 0 {
+        &[0x65, 0xb8]
+    } else {
+        &[0x41, 0xe0]
+    });
+    Ok(&frame[..len])
+}
+
+#[test]
+fn rolling_history_keeps_two_minutes_with_delayed_game_mic_and_mix() -> Result<(), Error> {
+    let mut replay = Replay::new(Limits::default());
+    let format = Format::new(
+        KEY,
+        [1920, 1080],
+        AVCC,
+        [Some([0x11, 0x90]), Some([0x11, 0x90]), None],
+    )?;
+    replay.start(format.with_mix()?, Policy::new(120, 30)?)?;
+    // Finalize AAC at different times, with the derived mix up to 62 ms
+    // behind video. Timestamps describe the original synchronized samples.
+    let tracks = [
+        (Track::Audio(Source::Game), 128, 10),
+        (Track::Audio(Source::Microphone), 128, 20),
+        (Track::Mix, 160, 40),
+    ];
+    let mut units = [0_i64; 3];
+    let mut frame = [0x31; 20_834];
+    let audio = [0x42; 427];
+    let tick = |i: i64| i * 1024 * SECOND / 48_000;
+    let mut minimum = i64::MAX;
+    let mut peak = 0;
+    for i in 0..185 * 60 {
+        let start = i * SECOND / 60;
+        let end = (i + 1) * SECOND / 60;
+        let bytes = video_bytes(&mut frame, 1_250_000, i)?;
+        submit(&mut replay, Track::Video, start, end, bytes)?;
+        peak = peak.max(replay.usage().bytes());
+        if start >= 125 * SECOND {
+            minimum = minimum.min(replay.coverage(Save::Video)?.ticks());
+        }
+        for ((track, kbps, delay), unit) in tracks.into_iter().zip(&mut units) {
+            while tick(*unit + 1) <= end - delay * SECOND / 1000 {
+                let bytes = |i: i64| i * kbps * 8 / 3;
+                let len = (bytes(*unit + 1) - bytes(*unit)) as usize;
+                submit(
+                    &mut replay,
+                    track,
+                    tick(*unit),
+                    tick(*unit + 1),
+                    &audio[..len],
+                )?;
+                peak = peak.max(replay.usage().bytes());
+                *unit += 1;
+            }
+        }
+    }
+    println!("Minimum complete history {minimum} ticks, peak {peak} bytes");
+    assert!(minimum >= 120 * SECOND);
+    // Two minutes plus at most two seconds for keyframe alignment.
+    assert!(peak <= 122 * (1_250_000 + 16_000 * 2 + 20_000));
+    assert_eq!(replay.last_fault(), None);
+    replay.pause();
+    assert_eq!(replay.usage(), Usage::default());
+    Ok(())
+}
+
 #[test]
 fn long_replay() -> Result<(), Error> {
     let mut r = replay(3)?;
@@ -92,20 +166,9 @@ fn long_replay() -> Result<(), Error> {
     for i in 0..18_000_i64 {
         let start = i * SECOND / 60;
         let end = (i + 1) * SECOND / 60;
-        // Exact 20 Mb/s and 128 kb/s per source by cumulative byte counts.
-        let len = ((i + 1) * 2_500_000 / 60 - i * 2_500_000 / 60) as usize;
-        frame[..4].copy_from_slice(
-            &u32::try_from(len - 4)
-                .map_err(|_| Error::Packet)?
-                .to_be_bytes(),
-        );
-        frame[4..6].copy_from_slice(if i % 60 == 0 {
-            &[0x65, 0xb8]
-        } else {
-            &[0x41, 0xe0]
-        });
-        submit(&mut r, Track::Video, start, end, &frame[..len])?;
-        copied += len;
+        let bytes = video_bytes(&mut frame, 2_500_000, i)?;
+        submit(&mut r, Track::Video, start, end, bytes)?;
+        copied += bytes.len();
         peak = peak.max(r.usage().bytes());
         while tick(units) < end {
             let a = tick(units);

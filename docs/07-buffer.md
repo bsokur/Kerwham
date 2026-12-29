@@ -12,7 +12,7 @@ Limit unique packet records across queues, live history and saves to 65,536. At 
 
 ## Eviction order
 
-1. **Time.** Retain audio for the shared 15–300 second target, even before video starts. Keep the latest verified video start at or before the target boundary and its matching audio, allowing up to two extra seconds. Drop older groups and expired audio. During warm-up keep the earliest playable start.
+1. **Time.** Retain audio for the shared 15–300 second target, even before video starts. Measure the video boundary from the latest complete end shared by video and all required audio tracks. Keep the latest verified start at or before that boundary and its matching audio. Recheck when audio catches up. A stalled audio track cannot extend retention beyond two extra seconds relative to the video clock. During warm-up keep the earliest playable start.
 2. **Capacity.** Reserve before copying. Enforce 176 MiB across live, queued and save-pinned bytes. Charge each allocation's capacity once until its final owner releases it. Frozen history, F8 and F9 share handles. Release writer references promptly. Reclaim audio before the earliest playable group first, then evict whole groups with their audio to meet either cap. Report the shorter interval.
 3. **Pressure.** Cancel a stalled writer when pinned bytes prevent admission. Never wait for disk or credit unreleased permits. If admission still fails, invalidate the broken interval and resume at a verified independent start with aligned audio. Surface the gap.
 

@@ -35,7 +35,12 @@ impl Index {
         .map(|p| p.end())
     }
 
-    pub fn append(&mut self, packet: Arc<Packet>, policy: Policy) -> Result<(), Error> {
+    pub fn append(
+        &mut self,
+        packet: Arc<Packet>,
+        policy: Policy,
+        format: &Format,
+    ) -> Result<(), Error> {
         let pts = packet.pts();
         let end = packet.end();
         let slot = packet.track().slot();
@@ -67,32 +72,39 @@ impl Index {
                     return Err(Error::Gap);
                 }
                 group.frames.push(packet);
-                self.trim_video(end, policy);
             }
             Track::Audio(_) | Track::Mix => self.audio[slot - 1].push_back(packet),
         }
         self.expected[slot] = Some(end);
-        self.trim_audio(policy);
+        self.trim_history(policy, format);
         Ok(())
     }
 
-    pub fn shrink_history(&mut self, policy: Policy) {
+    pub fn trim_history(&mut self, policy: Policy, format: &Format) {
         if let Some(end) = self.last(Track::Video) {
-            self.trim_video(end, policy);
+            self.trim_video(end, policy, format);
         }
         // Audio may be available while the very first IDR is still pending.
         self.trim_audio(policy);
     }
 
-    // Keep the independent group containing the requested boundary. A policy
-    // change follows the same rule as normal expiry, without marking pressure.
-    fn trim_video(&mut self, end: Time, policy: Policy) {
+    // Only inspect the other clocks when a group can expire. The mix may
+    // finish a few packets after video. Keep the IDR needed at the last
+    // common end until audio catches up, even between video arrivals.
+    fn trim_video(&mut self, end: Time, policy: Policy, format: &Format) {
         let target = Time(end.0.saturating_sub(policy.history));
-        while self
-            .video
-            .get(1)
-            .is_some_and(|second| second.start <= target)
-        {
+        if self.video.get(1).is_none_or(|g| g.start > target) {
+            return;
+        }
+        let common = self.complete(Save::Video, format).unwrap_or(end);
+        let boundary = Time(common.0.saturating_sub(policy.history));
+        // A stalled source cannot extend retention beyond the two-second
+        // alignment allowance. Capacity eviction always takes precedence.
+        let oldest = Time(target.0.saturating_sub(2 * SECOND));
+        while let Some(next) = self.video.get(1) {
+            if next.start > target || (next.start > boundary && self.video[0].start >= oldest) {
+                break;
+            }
             self.video.pop_front();
         }
     }

@@ -1,6 +1,54 @@
 use crate::{fixture::*, *};
 
 #[test]
+fn full_history_waits_for_the_last_audio_packet_before_expiring_an_idr() -> Result<(), Error> {
+    let mix = |i| {
+        let mut sample = audio(Source::Game, i, 0);
+        sample.track = Track::Mix;
+        sample
+    };
+    let mut replay = Replay::new(Limits::default());
+    replay.start(format(1, 3)?.with_mix()?, Policy::new(15, 0)?)?;
+    for i in 0..15 {
+        replay.push(video(1, i, true))?;
+    }
+    for i in 0..750 {
+        replay.push(audio(Source::Game, i, 0))?;
+        replay.push(audio(Source::Microphone, i, 0))?;
+        if i < 749 {
+            replay.push(mix(i))?;
+        }
+    }
+    replay.push(video(1, 15, true))?;
+    let ready = replay.coverage(Save::Video)?;
+    assert_eq!(ready.start(), at(0));
+    assert_eq!(ready.shortage(), None);
+    replay.push(mix(749))?;
+    let caught_up = replay.coverage(Save::Video)?;
+    assert_eq!((caught_up.start(), caught_up.end()), (at(1), at(16)));
+    assert_eq!(replay.usage().records(), 15 + 3 * (750 - 47));
+    Ok(())
+}
+
+#[test]
+fn stalled_audio_cannot_hold_video_beyond_the_alignment_allowance() -> Result<(), Error> {
+    let mut replay = Replay::new(Limits::default());
+    replay.start(format(1, 1)?, Policy::new(20, 0)?)?;
+    replay.push(audio(Source::Game, 0, 0))?;
+    for i in 0..20 {
+        replay.push(video(1, i, true))?;
+    }
+    replay.set_history(15)?;
+    // A stalled clock cannot keep more than the target plus two seconds.
+    // F9 retains its independent AAC unit on the audio clock.
+    assert_eq!(replay.usage().records(), 17 + 1);
+    replay.push(video(1, 20, true))?;
+    assert_eq!(replay.usage().records(), 17 + 1);
+    assert!(replay.coverage(Save::Audio(Source::Game)).is_ok());
+    Ok(())
+}
+
+#[test]
 fn warmup_exact_and_between_idrs() -> Result<(), Error> {
     let mut r = live(0)?;
     assert_eq!(r.push(video(1, 1, false)), Err(Error::Waiting));
