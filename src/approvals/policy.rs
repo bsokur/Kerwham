@@ -131,12 +131,7 @@ fn detected(exclusions: &[Exclusion]) -> Result<Option<Candidate>, Error> {
     if foreground() != window.id || !playable(handle) || !unlocked() {
         return Ok(None);
     }
-    Ok(Some(Candidate {
-        game,
-        process,
-        window,
-        _file: file,
-    }))
+    Ok(Some(Candidate::new(game, process, window, file)))
 }
 
 pub(crate) fn automatic(settings: &Settings) -> Result<Option<Candidate>, Error> {

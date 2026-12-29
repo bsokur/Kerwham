@@ -13,6 +13,7 @@ use std::{
     fs::{File, OpenOptions},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, Prefix},
+    sync::Arc,
 };
 use windows::{
     Graphics::Capture::GraphicsCaptureItem,
@@ -255,40 +256,96 @@ impl Window {
 
 /// Single-use handoff. No raw process or window pointer is shared.
 pub(crate) struct Candidate {
-    game: Game,
-    process: Process,
-    window: Window,
+    target: Arc<ReturnTarget>,
+    returning: bool,
     _file: File,
 }
 
+/// One automatically selected game, retained only for this session. Share the
+/// query handle to distinguish process exit from PID reuse. Never keep the
+/// executable lock, WGC item or media alive while the game is minimized.
+pub(crate) struct ReturnTarget {
+    game: Game,
+    process: Process,
+    window: Window,
+}
+
+impl ReturnTarget {
+    fn matches(&self, other: &Self) -> Result<bool, Error> {
+        Ok(self.window == other.window
+            && self.game == other.game
+            && self
+                .process
+                .matches_instance(other.process.pid(), other.process.created())?)
+    }
+
+    pub(crate) fn exit_code(&self) -> Result<Option<u32>, Error> {
+        self.process.exit_code()
+    }
+
+    pub(crate) fn restored(
+        &self,
+        policy: &crate::settings::Settings,
+    ) -> Result<Option<Candidate>, Error> {
+        if foreground() != self.window.id {
+            return Ok(None);
+        }
+        // Repeat ordinary policy checks, including exclusions and ambiguity.
+        // An approval can normally start in the background, a return cannot.
+        let Some(mut current) = automatic(policy)? else {
+            return Ok(None);
+        };
+        if !self.matches(&current.target)? {
+            return Err(UNCERTAIN);
+        }
+        current.returning = true;
+        Ok((foreground() == self.window.id).then_some(current))
+    }
+}
+
 impl Candidate {
+    fn new(game: Game, process: Process, window: Window, file: File) -> Self {
+        Self {
+            target: Arc::new(ReturnTarget {
+                game,
+                process,
+                window,
+            }),
+            returning: false,
+            _file: file,
+        }
+    }
+
+    pub(crate) fn target(&self) -> Arc<ReturnTarget> {
+        Arc::clone(&self.target)
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(&self) -> (u32, usize) {
-        (self.window.pid, self.window.id)
+        (self.target.window.pid, self.target.window.id)
     }
 
     /// Re-enumerate on the receiving MTA and require the exact same match.
     pub(crate) fn bind(self, policy: &crate::settings::Settings) -> Result<picker::Source, Error> {
         let current = automatic(policy)?.ok_or(UNCERTAIN)?;
-        if self.window != current.window
-            || self.game != current.game
-            || !self
-                .process
-                .matches_instance(current.process.pid(), current.process.created())?
+        let target = &self.target;
+        let foreground_only =
+            self.returning || policy.mode == crate::settings::CaptureMode::Detected;
+        if !target.matches(&current.target)?
+            || (foreground_only && foreground() != target.window.id)
         {
             return Err(UNCERTAIN);
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: the pinned process still owns this eligible window.
         // Revalidate the newly owned WGC item before starting any capture.
-        let item = unsafe { interop.CreateForWindow(hwnd(self.window.id))? };
+        let item = unsafe { interop.CreateForWindow(hwnd(target.window.id))? };
         let source = picker::Source::bind(item)?;
-        if source.window_id() != self.window.id
-            || source.pid() != self.window.pid
-            || Game::selected(&source)? != self.game
-            || self.process.exited()?
-            || (policy.mode == crate::settings::CaptureMode::Detected
-                && foreground() != self.window.id)
+        if source.window_id() != target.window.id
+            || source.pid() != target.window.pid
+            || Game::selected(&source)? != target.game
+            || target.process.exited()?
+            || (foreground_only && foreground() != target.window.id)
             || !unlocked()
         {
             return Err(UNCERTAIN);
@@ -423,12 +480,7 @@ fn find(approved: &[Game], exclusions: &[Exclusion]) -> Result<Option<Candidate>
         if !approved.contains(&game) || found.is_some() {
             return Err(UNCERTAIN);
         }
-        found = Some(Candidate {
-            window,
-            game,
-            process,
-            _file: file,
-        });
+        found = Some(Candidate::new(game, process, window, file));
     }
     Ok(found)
 }
@@ -436,6 +488,40 @@ fn find(approved: &[Game], exclusions: &[Exclusion]) -> Result<Option<Candidate>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_requires_the_original_window_owner_and_game() -> Result<(), Error> {
+        let target = || -> Result<ReturnTarget, Error> {
+            let pid = std::process::id();
+            Ok(ReturnTarget {
+                game: Game::decode(r"1|2|3|SDL_app|X:\Games\cs2.exe")?,
+                process: Process::open(pid)?,
+                window: Window {
+                    id: 1,
+                    pid,
+                    thread: 2,
+                },
+            })
+        };
+        let original = target()?;
+        let mut other = target()?;
+        assert!(original.matches(&other)?);
+        other.window.id += 1;
+        assert!(!original.matches(&other)?);
+        other.window = original.window;
+        other.window.thread += 1;
+        assert!(!original.matches(&other)?);
+        other.window = original.window;
+        other.window.pid ^= 1;
+        assert!(!original.matches(&other)?);
+        other.window = original.window;
+        other.game.exe.file ^= 1;
+        assert!(!original.matches(&other)?);
+        other.game = original.game.clone();
+        other.game.class.push('2');
+        assert!(!original.matches(&other)?);
+        Ok(())
+    }
 
     #[test]
     fn matching_pid_with_a_different_creation_time_is_a_different_instance() -> Result<(), Error> {
@@ -515,7 +601,10 @@ mod tests {
         replaced[0].exe.file ^= 1;
         assert!(find(&replaced, &[]).is_err());
         let mut reused = candidate()?;
-        reused.window.thread ^= 1;
+        Arc::get_mut(&mut reused.target)
+            .ok_or(UNCERTAIN)?
+            .window
+            .thread ^= 1;
         assert!(reused.bind(&policy).is_err());
         let stale = candidate()?;
         let second = Window::silent_motion()?;

@@ -379,7 +379,7 @@ fn automatic_capture_revalidates_revokes_and_stays_paused() -> Result<(), Error>
     app.arm()?;
     app.form.timer(true)?;
     pump_until(&mut app, |a| a.status.video && a.status.audio)?;
-    assert!(app.automatic_session && app.watch.is_none());
+    assert!(app.auto_target.is_some() && app.watch.is_none());
     app.revoke(0)?;
     pump_until(&mut app, |a| a.worker.is_none())?;
     assert!(app.watch.is_none() && app.status.game.is_none());

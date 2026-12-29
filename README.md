@@ -72,6 +72,8 @@ Choose **Edit** to trim the ends or cut a wait between rounds with **Select rang
 
 **Want automatic replay?** In **Games → Recording mode**, pick **Approved games** or **All detected games**. You can [exclude specific games](docs/player-guide.md#automatic-game-recording). Closing Settings leaves the recorder in the tray. **Pause and clear** stops capture and discards unsaved history.
 
+**Switching back after Alt+Tab?** If your game minimizes during automatic recording, Kerwham stops video and audio and clears unsaved history. Bring the same game window back to the foreground to start a fresh replay. **Pause and clear** cancels that restart. After a manual pause, select **Games → Resume automatic detection** when you're ready.
+
 ## Choose an audio mode
 
 In **Settings → Audio mixer**, choose what to record. Your microphone is optional and stays on its own track in every mode.

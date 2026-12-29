@@ -11,6 +11,7 @@ Offer eligible windows with recognizable application names. A manual choice auth
 | Login startup enabled | Launch one tray instance. Apply capture permissions separately. | A second launch activates existing controls. |
 | One approved match | Start when idle in Approved games mode. | The executable identity and window class still match. |
 | Recognized foreground game | In All detected games mode, recheck a single eligible window and its owner after focus settles. | A clean process exit clears history and resumes watching. A deliberate stop keeps detection paused. |
+| Automatically selected game minimizes | Stop all inputs and clear history. Wait for the same window and process to return to the foreground. | Recheck identity and permissions before starting a fresh replay. Either pause control cancels the wait. A manual selection needs the picker again. |
 | Excluded executable | Block automatic starts in both modes. | Replacing the executable at the same path keeps it excluded. Manual selection remains available. |
 | Uncertain or multiple candidates | Stay idle and offer manual selection. | Another game never replaces an active source. |
 | F8 or F9 | F8 saves MP4. F9 saves only its playback mix as a stereo M4A. Both use the configured replay length. | Holding a key triggers once. A second request returns Busy. F9 requires available audio and can save before video is ready. |

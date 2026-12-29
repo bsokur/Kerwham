@@ -95,6 +95,7 @@ fn losing_an_endpoint_stops_the_whole_session() -> Result<(), Error> {
 #[test]
 fn teardown_faults_override_crash_candidates_and_cancellation() -> Result<(), Error> {
     for cause in [
+        Error::Source(picker::Error::Minimized),
         Error::Source(picker::Error::ItemClosed),
         Error::Source(picker::Error::Hidden),
         Error::Source(picker::Error::ProcessExited),
@@ -124,6 +125,7 @@ fn teardown_faults_override_crash_candidates_and_cancellation() -> Result<(), Er
         assert_eq!(replay.usage(), kerwham::Usage::default());
     }
     let mut replay = Replay::new(Limits::default());
+    clear_after_stop(&mut replay, Err(Error::Source(picker::Error::Minimized)))?;
     clear_after_stop(
         &mut replay,
         crate::capture::retired(Err(Error::Cancelled), Ok(())),

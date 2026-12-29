@@ -77,7 +77,11 @@ impl GameWindow {
         let image = Image(bin.join("KerwhamDemo-Win64-Shipping.exe"));
         fs::create_dir_all(&bin)?;
         fs::copy(env::current_exe()?, &image.0)?;
-        let name = format!(r"Local\Kerwham-GameFixture-{}", std::process::id());
+        let name = format!(
+            r"Local\Kerwham-GameFixture-{}-{}",
+            std::process::id(),
+            crate::qpc()?
+        );
         // SAFETY: the name is borrowed for creation. The event is owned
         // locally. The child receives its name, never an inherited handle.
         let stop = unsafe { Owned::new(CreateEventW(None, true, false, &HSTRING::from(&name))?) };
@@ -129,6 +133,35 @@ impl GameWindow {
 
     pub(super) fn identity(&self) -> (u32, usize) {
         (self.child.id(), self.hwnd.0.addr())
+    }
+
+    pub(super) fn minimize(&mut self, minimized: bool) -> Result<(), Error> {
+        let command = if minimized { SW_MINIMIZE } else { SW_RESTORE };
+        let mut pid = 0;
+        // SAFETY: check the owner against our pinned live child before asking
+        // its own thread to change visibility. No keyboard input or hooks.
+        unsafe {
+            if GetWindowThreadProcessId(self.hwnd, Some(&mut pid)) == 0
+                || pid != self.child.id()
+                || self.child.try_wait()?.is_some()
+                || !ShowWindowAsync(self.hwnd, command).as_bool()
+            {
+                return Err(Error::Identity);
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && self.child.try_wait()?.is_none() {
+            // SAFETY: read only scalar state for the generated child HWND.
+            if unsafe { IsIconic(self.hwnd).as_bool() } == minimized
+                && (minimized || approvals::foreground() == self.hwnd.0.addr())
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(Error::Settings(
+            "Generated game did not minimize or regain focus.",
+        ))
     }
 
     pub(super) fn path(&self) -> &Path {

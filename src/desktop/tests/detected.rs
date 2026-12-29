@@ -83,7 +83,7 @@ fn first_launch_rearms_on_exit_and_excluding_stops_capture() -> Result<(), Error
     app.fixture = Some(first.identity());
     assert!(app.draft.games.is_empty());
     pump_until(&mut app, |a| a.status.video)?;
-    assert!(app.automatic_session && app.watch.is_none() && enabled(&app.form, EXCLUDE)?);
+    assert!(app.auto_target.is_some() && app.watch.is_none() && enabled(&app.form, EXCLUDE)?);
     assert_eq!(
         app.status.game.as_deref().ok_or(Error::Identity)?.label(),
         first.path().to_str().ok_or(Error::Identity)?
@@ -140,4 +140,81 @@ fn first_launch_rearms_on_exit_and_excluding_stops_capture() -> Result<(), Error
     fs::remove_dir(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "foreground generated games on an unlocked desktop, no global keys or private audio"]
+fn minimize_returns_only_to_the_same_game_and_pause_wins() -> Result<(), Error> {
+    let (_sta, root, mut app) = super::fixture()?;
+    let mut game = fixture::GameWindow::launch(&root)?;
+    app.fixture = Some(game.identity());
+    app.set_mode(Detected, |_, _, _| true)?;
+    app.form.timer(true)?;
+    pump_until(&mut app, |a| a.status.video && a.status.audio)?;
+    let approved = app.status.game.as_deref().ok_or(Error::Identity)?.clone();
+    for mode in [Detected, Approved] {
+        if mode == Approved {
+            app.permissions(Approved, vec![approved.clone()])?;
+            app.arm()?;
+            app.form.timer(true)?;
+            pump_until(&mut app, |a| a.status.video && a.status.audio)?;
+        }
+        game.minimize(true)?;
+        pump_until(&mut app, |a| a.worker.is_none())?;
+        assert!(app.waiting_for_game() && app.watch.is_some());
+        assert!(!app.status.video && !app.status.audio && app.status.fps == 0);
+        assert!(enabled(&app.form, RESUME)?);
+        app.form.timer(true)?;
+        if mode == Detected {
+            // A different, independently eligible game must not take over.
+            let folder = root.join("other");
+            fs::create_dir(&folder)?;
+            let other = fixture::GameWindow::launch(&folder)?;
+            assert_eq!(
+                approvals::automatic(&app.draft)?
+                    .ok_or(Error::Identity)?
+                    .fixture(),
+                other.identity()
+            );
+            let start = Instant::now();
+            pump_until(&mut app, |a| {
+                start.elapsed() > Duration::from_secs(1) && a.settling.is_none()
+            })?;
+            assert!(app.waiting_for_game() && app.worker.is_none());
+            drop(other);
+            fs::remove_dir(folder)?;
+        }
+        game.minimize(false)?;
+        pump_until(&mut app, |a| a.status.video && a.status.audio)?;
+        assert!(app.watch.is_none() && app.auto_target.is_some());
+        assert_eq!(app.status.game.as_deref(), Some(&approved));
+        if mode == Detected {
+            let start = Instant::now();
+            pump_until(&mut app, |a| {
+                start.elapsed() > Duration::from_secs(1) && a.status.video
+            })?;
+            app.command(VIDEO)?;
+            pump_until(&mut app, |a| a.status.published == 1 && a.status.video)?;
+            fixture::decode_clip(&root)?;
+        }
+        game.minimize(true)?;
+        pump_until(&mut app, |a| a.worker.is_none())?;
+        assert!(app.waiting_for_game());
+        app.form.timer(true)?;
+        game.minimize(false)?;
+        pump_until(&mut app, |a| a.settling.is_some())?;
+        // Both Pause and clear and Pause automatic detection revoke a
+        // pending return, even with another hint or stale timer queued.
+        app.command(if mode == Detected { START } else { RESUME })?;
+        app.discover()?;
+        app.settled()?;
+        assert!(app.auto_target.is_none() && app.worker.is_none() && app.watch.is_none());
+        eprintln!("{mode:?} restored a fresh replay and honored pause during focus settling.");
+    }
+    drop(game);
+    drop(app);
+    fs::remove_file(root.join("settings.v1"))?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
 mod fixture;

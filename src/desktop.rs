@@ -430,7 +430,9 @@ struct App {
     watch: Option<crate::approvals::Watch>,
     settling: Option<usize>,
     saved: Settings,
-    automatic_session: bool,
+    // With a worker this identifies the automatic selection. With a watch
+    // it restricts resumption to the minimized game, never another window.
+    auto_target: Option<std::sync::Arc<crate::approvals::ReturnTarget>>,
     rules_unsaved: bool,
     page: u16,
     scan: Option<std::thread::JoinHandle<(PathBuf, Result<u64, Error>)>>,
@@ -507,7 +509,7 @@ impl App {
             watch: None,
             settling: None,
             saved: draft.clone(),
-            automatic_session: false,
+            auto_target: None,
             rules_unsaved: false,
             page: RECORDING,
             scan: None,
@@ -675,7 +677,7 @@ impl App {
         )?;
         self.form.text(
             START,
-            if active {
+            if active || self.waiting_for_game() {
                 "Pause and clear"
             } else {
                 "Choose window"
@@ -749,10 +751,10 @@ impl App {
                 .enable(EXCLUDE, current.game.is_some() && !current.frozen)?;
             self.form.enable(
                 REMEMBER,
-                !self.automatic_session && !current.frozen && current.game.is_some(),
+                self.auto_target.is_none() && !current.frozen && current.game.is_some(),
             )?;
         }
-        if current.fps > 0 && self.status.fps == 0 && self.automatic_session {
+        if current.fps > 0 && self.status.fps == 0 && self.auto_target.is_some() {
             self.tray.notice(&format!(
                 "Recording {} · {}",
                 if self.draft.mode == CaptureMode::Detected {
@@ -795,14 +797,21 @@ impl App {
         }
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
-            let resume = self.automatic_session
-                && self.draft.mode == CaptureMode::Detected
-                && current.game_exited;
-            self.automatic_session = false;
+            let target = self.auto_target.take();
+            let resume =
+                target.is_some() && self.draft.mode == CaptureMode::Detected && current.game_exited;
             self.form.timer(self.scan.is_some())?;
             self.sync()?;
             self.games_status()?;
             let edit = self.after_stop.take();
+            if matches!(result, Err(Error::Source(crate::picker::Error::Minimized)))
+                && !self.quitting
+                && !self.rules_unsaved
+                && edit.is_none()
+                && let Some(target) = target
+            {
+                return self.wait_for_game(target);
+            }
             result?;
             if self.rules_unsaved {
                 return self.form.text(NOTICE, games::UNSAVED);
@@ -889,7 +898,6 @@ impl App {
     ) -> Result<(), Error> {
         self.disarm();
         if let Some(worker) = &self.worker {
-            self.automatic_session = false;
             worker.stop();
             self.form.text(
                 NOTICE,
@@ -902,13 +910,16 @@ impl App {
             self.check_voice_ready()?;
             let mic = self.mic.as_ref().map(|(id, _)| id.clone());
             self.form.timer(true)?;
-            self.automatic_session = candidate.is_some();
+            let target = candidate.as_ref().map(crate::approvals::Candidate::target);
             let started = match candidate {
                 Some(game) => Recorder::automatic(self.draft.clone(), mic, game),
                 None => Recorder::start(self.draft.clone(), mic),
             };
             match started {
-                Ok(worker) => self.worker = Some(worker),
+                Ok(worker) => {
+                    self.worker = Some(worker);
+                    self.auto_target = target;
+                }
                 Err(error) => {
                     self.form.timer(self.scan.is_some())?;
                     return Err(error);
@@ -916,7 +927,7 @@ impl App {
             }
             self.form.text(
                 NOTICE,
-                if self.automatic_session {
+                if self.auto_target.is_some() {
                     "Checking the game window and audio sources…"
                 } else {
                     "Choose one SDR window. If prompted, click the picker window first."
@@ -951,7 +962,7 @@ impl App {
                 START,
                 if self.status.frozen {
                     "Discard replay"
-                } else if active {
+                } else if active || self.waiting_for_game() {
                     "Pause and clear"
                 } else {
                     "Choose window…"
@@ -1017,6 +1028,7 @@ impl App {
                 self.form.caption_command(id == MINIMIZE_SETTINGS);
                 Ok(())
             }
+            START if self.waiting_for_game() => self.suspend(),
             START => self.start_or_stop(None),
             SIGN_IN | AUTO | REMEMBER | REVIEW | RESUME | EXCLUDE | EXCLUSIONS => {
                 self.game_control(id)
@@ -1095,6 +1107,7 @@ impl App {
             }
             QUIT => {
                 self.quitting = true;
+                self.disarm();
                 if let Some(worker) = &self.worker {
                     worker.stop();
                 }

@@ -927,7 +927,9 @@ impl<'a> Session<'a> {
 fn clear_after_stop(replay: &mut Replay, result: Result<(), Error>) -> Result<(), Error> {
     replay.pause();
     match result {
-        Err(Error::Cancelled) => Ok(()),
+        // A simultaneous stop (including lock or power loss) wins over
+        // minimization. The desktop must not schedule a return in this case.
+        Err(Error::Cancelled | Error::Source(picker::Error::Minimized)) => Ok(()),
         other => other,
     }
 }
