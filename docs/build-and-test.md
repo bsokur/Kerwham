@@ -50,9 +50,23 @@ $archive = (Resolve-Path -LiteralPath (Read-Host 'Path to the full shared .7z'))
 $package | Format-List Path,Hash
 ```
 
-The builder compiles the selected source files from `HEAD` and writes a new ZIP under `target\portable`. It includes the recorder, editor, setup tool, matching sources, instructions, notices and a SHA-256 manifest. Send the original ZIP. The extracted folder after setup also contains third-party binaries. Omit `-Video` for generated audio and editor checks without the GPU encoder.
+The builder compiles the selected source files from `HEAD` and writes a new ZIP under `target\portable`. It includes the recorder, editor, setup tool, matching sources, instructions, notices and a SHA-256 manifest. Keep the original ZIP separate from the extracted folder, which also contains third-party binaries after setup. Omit `-Video` for generated audio and editor checks without the GPU encoder.
 
 The [portable beta report](../evidence/PortableBeta.md) includes the tested ZIP checksum, clean-folder results and remaining release checks.
+
+### Rehearse a Windows release
+
+Start with a trusted, reviewed beta revision. Use the Windows prerequisites above, Git with `archive --mtime`, the Rust documentation component, the original pinned FFmpeg archive, and the x64 Inno Setup 7.1.1 compiler. Fetch locked crates before going offline. Use an ordinary account and a separate test folder with enough space for clean builds.
+
+```powershell
+$archive = (Resolve-Path -LiteralPath (Read-Host 'Path to the full shared .7z')).Path
+$iscc = (Resolve-Path -LiteralPath (Read-Host 'Path to ISCC.exe')).Path
+.\tools\New-ReleaseCandidate.ps1 -Revision HEAD -Compiler $iscc -Archive $archive
+```
+
+The rehearsal builds twice in separate folders and requires identical portable ZIP hashes. It checks the relocated recorder and editor with generated media. A separate test installer runs offline beside a disposable profile, with no Start menu entry or startup registry changes. It checks for failed installations, verifies the installed files and exercises uninstall and reinstall. The regular installer is compiled but never launched.
+
+Successful runs leave the ZIP, KerwhamSetup.exe, SHA256SUMS.txt and a build record under `target\candidates`. A repeat refuses to overwrite an existing candidate. The ZIP comparison covers two builds on the same machine. No byte-for-byte claim is made for installer wrappers. Verify checksums against a trusted record kept separately. See the [release report](../evidence/M5.md) for remaining checks and [rollback](player-guide.md#updates-and-rollback) before installing a candidate.
 
 ## Run modes
 
@@ -147,7 +161,7 @@ Open `Kerwham-M0b-7.mp4` in the new directory to try switching tracks. It contai
 
 ## Verification
 
-Milestone reports · [Window capture](../evidence/M0.md) · [Multitrack audio](../evidence/M0b.md) · [Replay core](../evidence/M1.md) · [Live replay](../evidence/M2.md) · [Desktop](../evidence/M3.md) · [Editor](../evidence/M4.md)
+Milestone reports · [Window capture](../evidence/M0.md) · [Multitrack audio](../evidence/M0b.md) · [Replay core](../evidence/M1.md) · [Live replay](../evidence/M2.md) · [Desktop](../evidence/M3.md) · [Editor](../evidence/M4.md) · [Release rehearsal](../evidence/M5.md)
 
 ### Replay suite
 

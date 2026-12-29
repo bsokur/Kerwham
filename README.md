@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Keep the chaos.</strong><br>
-  Instant replay and clip editing for Windows 11 · Beta
+  Instant replay and clip editing for Windows 11 · Private beta
 </p>
 
 <p align="center">
@@ -37,6 +37,8 @@ Save a play **after it happens**. Kerwham keeps a rolling replay of your game in
 ## Get started
 
 You’ll need **Windows 11 x64**, Windows media features, a GPU with hardware H.264 encoding and a visible SDR game window. Recording and editing work offline.
+
+**0.1.0-beta.1 is a local release candidate.** Public downloads are pending review. See [what changed](CHANGELOG.md), [tested hardware](docs/compatibility.md) and [how to update or roll back](docs/player-guide.md#updates-and-rollback).
 
 - **Beta installer** — Run `KerwhamSetup.exe` and open Kerwham from Start. [Setup](docs/player-guide.md#windows-installer) downloads and verifies about 60 MiB of media tools once.
 - **Portable ZIP** — Extract the whole folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
@@ -143,7 +145,7 @@ Keep the recorder, editor and media files together in `target\release`. See the 
 
 <a name="live-replay"></a>
 
-[Console replay](docs/build-and-test.md#live-replay) · [Verification reports](docs/build-and-test.md#verification) · [Known limitations](evidence/M3.md#open-verification) · [Contributing](CONTRIBUTING.md)
+[Console replay](docs/build-and-test.md#live-replay) · [Release checks](evidence/M5.md) · [Verification reports](docs/build-and-test.md#verification) · [Security and privacy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
