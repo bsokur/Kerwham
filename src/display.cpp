@@ -18,6 +18,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 }
+#include "encoder/compact.h"
 
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -81,7 +82,9 @@ struct Display {
     AVCodecContext *codec{};
     AVPacket *packet{};
     Slot inputs[slots];
+    std::unique_ptr<kw::Compact> compact;
     ~Display() {
+        compact.reset();
         av_packet_free(&packet);
         avcodec_free_context(&codec);
         av_buffer_unref(&frames);
@@ -140,6 +143,21 @@ struct Display {
         for (auto& slot : inputs) {
             if ((rc = slot.open(device.Get(), d->device, frames)) < 0) return rc;
         }
+        if (kw::Compact::supports(desc.VendorId, desc.DeviceId, w, h, fps, mbps)) {
+            compact.reset(new(std::nothrow) kw::Compact);
+            if (!compact) return E_OUTOFMEMORY;
+            hr = compact->open(d->device);
+            if (SUCCEEDED(hr)) {
+                fprintf(stderr, "Hardware H.264 D3D12 %ux%u %u fps, %u Mb/s, two slices, LUID %08lx:%08lx\n",
+                        w, h, fps, mbps, static_cast<unsigned long>(id.HighPart), id.LowPart);
+                return 0;
+            }
+            // Only capability rejection before the first frame may select
+            // the existing hardware encoder on this same adapter.
+            if (hr != DXGI_ERROR_UNSUPPORTED && hr != E_NOINTERFACE) return hr;
+            compact.reset();
+            fprintf(stderr, "Two-slice encoding unsupported, using h264_d3d12va\n");
+        }
         codec = avcodec_alloc_context3(implementation);
         packet = av_packet_alloc();
         if (!packet || !codec || !(codec->hw_frames_ctx = av_buffer_ref(frames))) return -10;
@@ -192,6 +210,7 @@ extern "C" int kw_display_open(ID3D11Device *device, uint32_t w, uint32_t h,
 // its own slot and pass the identical ownership and fence checks.
 extern "C" int kw_display_acquire(Display *e, uint32_t requested,
         uint32_t *index, ID3D11Texture2D **image) noexcept {
+    if (e->compact && (e->compact->length || e->compact->draining)) return 0;
     for (uint32_t i = 0; i < slots; ++i) {
         if (requested != slots && requested != i) continue;
         auto& slot = e->inputs[i];
@@ -211,12 +230,13 @@ extern "C" int kw_display_submit(Display *e, uint32_t index, int64_t pts, int id
     if (!slot.available()) return -15;
     auto& sync = slot.descriptor()->sync_ctx;
     if (sync.fence_value >= UINT64_MAX - 2) return -16;
-    // Publish the D3D11 video processor writes before FFmpeg queues the
+    // Publish the D3D11 video processor writes before the encoder queues the
     // D3D12 wait. Its completion signal advances the same per-slot timeline.
     auto hr = e->context->Signal(slot.ready.Get(), sync.fence_value + 1);
     if (FAILED(hr)) return hr;
     ++sync.fence_value;
     e->context->Flush();
+    if (e->compact) return e->compact->submit(slot.descriptor(), pts, idr != 0);
     slot.frame->pts = pts;
     slot.frame->duration = (ticks + e->codec->framerate.num/2) / e->codec->framerate.num;
     slot.frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -225,6 +245,7 @@ extern "C" int kw_display_submit(Display *e, uint32_t index, int64_t pts, int id
 
 extern "C" int kw_display_poll(Display *e, const uint8_t **data, uint32_t *size,
         int64_t *pts, int64_t *dts) noexcept {
+    if (e->compact) return e->compact->poll(data, size, pts, dts);
     av_packet_unref(e->packet);
     int rc = avcodec_receive_packet(e->codec, e->packet);
     if (rc == AVERROR(EAGAIN)) return 0;
@@ -239,6 +260,10 @@ extern "C" int kw_display_poll(Display *e, const uint8_t **data, uint32_t *size,
 }
 
 extern "C" int kw_display_drain(Display *e) noexcept {
+    if (e->compact) {
+        e->compact->draining = true;
+        return 0;
+    }
     return avcodec_send_frame(e->codec, nullptr);
 }
 

@@ -493,6 +493,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the two-picture display encoder on the integrated Radeon 1638"]
+    fn compact_encoder_preserves_two_gops_and_drains_pending_idr() -> Result<(), Error> {
+        use crate::{avc::Avc, timing::SECOND};
+        let _mta = crate::initialize()?;
+        let child = crate::fixture_window::Window::silent_motion()?;
+        let source = child.source()?;
+        let (_capture, converter, mut encoder) =
+            crate::capture::setup(&source, Profile::DIAGNOSTIC, true)?;
+        let mut fixture = cached_fixture(&converter.device)?;
+        let mut avc = Avc::default();
+        let mut scratch = Vec::new();
+        let mut packet = crate::encoder::Packet::default();
+        for frame in 0..=120 {
+            let input = encoder.acquire()?.ok_or(Error::Device)?;
+            fixture.convert(input.texture(), input.subresource())?;
+            let pts = frame * SECOND / 60;
+            encoder.submit(input, pts)?;
+            // One output buffer. A second submit must not overwrite it.
+            assert!(encoder.acquire()?.is_none());
+            if frame == 120 {
+                encoder.begin_drain()?;
+            }
+            let ready = encoder.poll_into(&mut packet)?.ok_or(Error::Device)?;
+            assert_eq!(ready.pts, pts);
+            assert_eq!(avc.convert(&ready.bytes, &mut scratch)?, frame % 60 == 0);
+            assert!(encoder.poll_into(&mut packet)?.is_none());
+            assert_eq!(encoder.drained(), frame == 120);
+        }
+        assert_eq!(encoder.peak(), 1);
+        encoder.close().map_err(Error::from)
+    }
+
+    #[test]
     #[ignore = "requires D3D12 hardware AVC on the high-performance adapter"]
     fn shared_inputs_survive_heartbeats_and_drain() -> Result<(), Error> {
         let _mta = crate::initialize()?;

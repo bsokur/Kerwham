@@ -53,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/mux.c");
     println!("cargo:rerun-if-changed=src/wasapi.cpp");
     println!("cargo:rerun-if-changed=src/display.cpp");
+    println!("cargo:rerun-if-changed=src/encoder/compact.h");
+    println!("cargo:rerun-if-changed=src/encoder/avc_config.h");
+    println!("cargo:rerun-if-changed=src/encoder/avc_headers.h");
     println!("cargo:rerun-if-env-changed=KERWHAM_FFMPEG");
     if env::var("TARGET")? != "x86_64-pc-windows-msvc" {
         return Err("Kerwham M0 requires x64 Windows MSVC".into());

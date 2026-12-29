@@ -1,6 +1,71 @@
 # Squad game impact
 
-**Full replay verified · memory target missed · 29 December 2026.** With game audio, microphone and playback mix, the fixed build kept at least 120 seconds in all 17,758 checks during a minute of full-buffer play. The retest met both [game-impact limits](../docs/10-budgets.md) in two paired windows. Private working set p95 was 308.43 MB. This is a training test on one hybrid laptop.
+**29 December 2026 · 240.23 MB p95 with two minutes of history.** The integrated Radeon used 68.20 MB less private resident memory in the new Squad test. All 19,262 checks retained at least 120 seconds with game audio, microphone and playback mix. The full-buffer game-impact medians met both [limits](../docs/10-budgets.md). Differences between sessions and a slowdown while filling leave gaming performance equivalence open.
+
+## Display encoder memory
+
+**29 December 2026 · [Use display GPU](../docs/05-windows.md#display-gpu-for-live-replay) · integrated AMD Radeon 1002:1638, driver 31.0.21923.11000.** We used the last full-history retest at `12c1e07` as the baseline (`FullAfter`) and ran the new encoder once (`Compact`). The [measurement protocol](#how-we-measured) and 1080p60, 10 Mb/s, 120-second workload stayed the same. Both sessions used Squad process audio, the default microphone and the playback mix. This compares the live recorder in steady state. The desktop, saves and editor were outside the test.
+
+| Full minute, capture seconds 125–185 | Previous | Two pictures |
+| --- | ---: | ---: |
+| Private working set p95 / peak | 308.43 / 308.43 MB | **240.23 / 240.23 MB** |
+| Private commit p95 | 353.44 MB | 295.12 MB |
+| Peak sampled packet payload / records | 157.39 MB / 24,255 | 157.35 MB / 24,251 |
+| Recorder CPU, 16 logical processors | 1.245% | 1.032% |
+| Minimum complete replay | 120.0006641 s | 120.0000739 s |
+| Checks below 120 seconds / total | 0 / 17,758 | 0 / 19,262 |
+| Fresh inputs / rate | 3,594 / 59.91 fps | 3,596 / 59.93 fps |
+| Capacity skips / repeats / pacing drops | 0 / 0 / 0 | 0 / 0 / 1 |
+| Stale timestamp rejections | 667 | 1,566 |
+| H.264 payload rate | 9.988 Mb/s | 9.993 Mb/s |
+| Game / microphone / mix AAC packets | 2,812 / 2,812 / 2,812 | 2,812 / 2,812 / 2,812 |
+| Maximum common endpoint lag | 86.71 ms | 96.88 ms |
+| Game submissions/s | 71.03 | 86.05 |
+| Intervals / span in 100 ns ticks | 4,261 / 599,884,318 | 5,162 / 599,881,900 |
+| Game p99 / maximum interval | 16.08 / 20.69 ms | 13.81 / 22.64 ms |
+| Game intervals over 20 ms | 2 | 3 |
+
+The [one-second readings](Squad-full.csv) put p95 resident memory at 240,234,496 bytes, **68.20 MB lower (22.1%)**. The highest sample across the whole recording was also 240,234,496 bytes. After teardown the process used 10.09 MB. MB here means 1,000,000 bytes. Private commit still exceeded 250 MB. One-second sampling can miss transient peaks and excludes shared GPU memory. This run meets the [resident memory reference](../docs/10-budgets.md) on this configuration. It does not certify the single-track Standard test or establish a universal cap.
+
+### Game timing and cadence
+
+| New run | Game FPS by window | Pooled FPS | p99 ms by window | Median FPS loss | Median p99 rise |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 88.02 / 88.03 | 88.03 | 13.13 / 13.10 | — | — |
+| Filling | 85.09 / 86.21 | 85.65 | 15.01 / 13.65 | 2.71% | 9.27% |
+| Full | 86.40 / 86.05 | 86.22 | 13.52 / 13.95 | **2.05%** | **4.75%** |
+
+The [paired comparisons](Squad.csv) met the full-buffer median limits of less than 3% FPS loss and at most 5% p99 increase. The two full windows lost 1.85% and 2.26% FPS. The p99 changes were +3.03% and **+6.47%**. The previous run’s medians were 1.17% and 3.99%. Game-only FPS changed from 71.74 to 88.03, so neither a gaming improvement nor equal performance follows from these sessions.
+
+**Filling was less consistent.** The first paired window lost 3.33% FPS and p99 rose 14.38%. Separately, during seconds 30–40, the game submitted 84.55 frames/s while the recorder accepted 532 fresh updates in ten seconds. It also rejected 209 stale updates. No capacity skips, repeats or pacing drops were counted in that interval. The counts do not distinguish upstream delivery gaps from delays in consuming frames. Over seconds 40–50 it accepted 596 updates. Over all 185 seconds it accepted 11,011 (59.52/s). We cannot rule out short recording or game slowdowns during startup.
+
+During the full minute all three AAC streams advanced every second at 128 / 128 / 160 kb/s, the recorder emitted 3,597 video packets and there were zero discontinuities. Input and packet totals can differ by one across sampling boundaries. The collector saw one swap chain and 20,002 Present starts with no reported event loss. No game media left RAM. The test checked coverage and clock progress, leaving actual game frames and audible synchronization unverified.
+
+### Why memory fell
+
+At `12c1e07`, the display GPU path used FFmpeg’s hardware encoder. On devices requiring a texture array, the [D3D12 encoder](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/d3d12va_encode.c) reserves space for the maximum decoded picture buffer plus a destination. Reducing the requested reference count alone left the allocation in place. On this adapter the earlier initialization trace showed a roughly 57 MB step. That is consistent with a large NV12 array. The process counters cannot assign every byte to a resource.
+
+The [new encoder](../src/encoder/compact.h) issues the D3D12 commands on the same device. With one previous reference and no B-frames it can alternate between just two reconstructed pictures. It waits for the encode to finish before reusing the allocator. The three shared inputs and the compressed replay budget are unchanged. It does not trim the working set, page out the replay, spill to disk or lower the video rate. A driver stall could delay shutdown. The change applies only to the [tested profile and adapter](../docs/05-windows.md#display-gpu-for-live-replay). The existing Media Foundation default, other GPUs and other resolutions or rates have no measured saving here.
+
+### Recording checks
+
+- **Identical inputs.** A temporary native harness linked the old and new display bridges separately. It uploaded the same 180 NV12 frames to each, used timestamps `floor(i × 10,000,000 / 60)` and requested IDRs at frames 0, 60 and 120. Both produced the same 3,702,963 bytes of Annex B H.264, SHA-256 `b2729bb08b662bb8524d241a1c675446359993a8319eb52ab4c191eef7455aeb`. Strict FFmpeg decoding yielded 180 distinct frame hashes and zero mismatches. This tests the encoder on that sequence. It does not establish identical output for every scene or driver.
+- **Moving window.** Two separate 30-second runs used the generated marker window and the old and new recording paths. Both submitted 1,800 frames, admitted 1,799 before the cutoff, decoded all 1,799 and passed both seeks. Both reported 30.000 s, 30 IDRs, an independent start, equal PTS and DTS, limited Rec.709 and no marker losses or duplicates. Maximum IDR gap was 1.00104 s or less. Measured bitrates were 9.981 and 9.986 Mb/s. Private working set sampled every 60 frames peaked at 112.32 and 53.10 MB in these video-only runs.
+- **Matched motion.** For 60 marker IDs spread across 1,794 common frames, aggregate PSNR changed from 41.691 to 41.690 dB and SSIM from 0.991219 to 0.991166 against the generated reference. The new run scored lower on 27 PSNR and 33 SSIM samples. The two sessions began five markers apart, so matched pictures had different positions relative to IDRs. The identical-input comparison above controls that difference. No Squad media was saved for visual analysis.
+
+### Release checks for the memory change
+
+The [GPU test](../src/gpu.rs) encodes two GOPs and a final IDR, checks timestamps and picture types, refuses a second input while output is pending and drains the final packet. Five hardware tests passed on the staged source tree `2baa7e7473b9359f51b868cdb0cb493831583bb9` (verify at this commit with `git rev-parse HEAD:src`). The [generated live replay](../src/live/m3_tests.rs) accepted 1,536 inputs with zero skips, repeats, paced or stale updates and a peak of one NV12 lease. The 15.980 s MP4 and 14.976 s M4A both passed probing and full decoding. The regular recorder suite passed 154 tests and the device-independent suite passed 69 including doctests. Formatting, release Clippy with warnings denied and the offline release build passed.
+
+Run the [sample calculations](#sample-calculations) and [offline game comparison](#recalculate-the-results) on the committed counters. The generated GPU checks below require compatible hardware. The first one specifically exercises the two-picture path. The separate native input comparison and foreground Squad collector used temporary instrumentation. To repeat the input comparison, bind each revision’s display bridge to the same adapter, submit the raw fixture below with the timestamps and IDRs above, poll each packet, drain and compare both Annex B streams and the decoded frame hashes. A new live run requires fresh consent.
+
+```powershell
+cargo test --offline --locked --release --bin kerwham -- --ignored --exact gpu::tests::compact_encoder_preserves_two_gops_and_drains_pending_idr --test-threads=1
+cargo test --offline --locked --release --bin kerwham -- --ignored --exact live::m3_tests::display_gpu_preserves_video_and_sound_replays --nocapture --test-threads=1
+ffmpeg -n -f lavfi -i testsrc2=size=1920x1080:rate=60 -frames:v 180 -vf format=nv12 -f rawvideo fixture.nv12
+# For each output of the native comparison
+ffmpeg -v error -err_detect explode -xerror -i display.h264 -map 0:v:0 -fps_mode passthrough -f framehash -hash sha256 -
+```
 
 ## Full replay with Squad audio and microphone
 
@@ -48,7 +113,7 @@ Both full-buffer comparisons after the fix met the [game-impact targets](../docs
 
 The three AAC timelines all advanced every second, at about 128 / 128 / 160 kb/s. The lag column measures the recorder clock minus the last complete shared endpoint. It stayed below the 250 ms tail target. This cannot prove audible sync, isolation or microphone levels. Each run had zero replay discontinuities. Stale timestamps were rejected before submission. Inputs count accepted updates, and output packet counts can differ by one across a sampling boundary. There was no game file to decode or compare visually.
 
-**Memory remains over budget.** The process used about 308 MB against the 250 MB single-track reference. The retest held 157.23–157.39 MB of charged packet data at the one-second samples, below the 166,657,984-byte live allowance. Even before packets accumulated, private working set rose from 9.65 to 44.63 MB across D3D12 device creation, then from 44.64 to 101.47 MB when opening the hardware codec. A generated-window run reproduced both increases (34.78 and 56.83 MB). The increments include native and driver work. They do not identify individual allocations. After capture stopped, private working set fell to 10.21 MB in the retest. No working-set trimming, disk spill, bitrate cut or shorter history was used. Lower-memory hardware encoding at equivalent quality remains open.
+**Memory before the encoder change.** The process used about 308 MB against the 250 MB single-track reference. The retest held 157.23–157.39 MB of charged packet data at the one-second samples, below the 166,657,984-byte live allowance. Even before packets accumulated, private working set rose from 9.65 to 44.63 MB across D3D12 device creation, then from 44.64 to 101.47 MB when opening the hardware codec. A generated-window run reproduced both increases (34.78 and 56.83 MB). The increments include native and driver work. They do not identify individual allocations. After capture stopped, private working set fell to 10.21 MB in the retest. No working-set trimming, disk spill, bitrate cut or shorter history was used. The [later encoder experiment](#display-encoder-memory) uses this retest as its baseline.
 
 ### How we measured
 
@@ -77,7 +142,7 @@ Import-Csv .\evidence\Squad-full.csv | Group-Object Study | ForEach-Object {
 }
 ```
 
-The new [rolling history test](../tests/pressure.rs) interleaves 185 seconds of synthetic video and delayed game, microphone and mix packets. It checks the last minute at every video arrival. The original index failed at 119.9226666 seconds and the fixed index held 120.0000000 seconds. Peak charged bytes increased from 157,518,659 to 157,626,070. Additional [unit tests](../src/index_tests.rs) cover releasing a keyframe on the last mix packet and a stalled source during history reduction.
+The [rolling history test](../tests/pressure.rs) interleaves 185 seconds of synthetic video and delayed game, microphone and mix packets. It checks the last minute at every video arrival. The original index failed at 119.9226666 seconds and the fixed index held 120.0000000 seconds. Peak charged bytes increased from 157,518,659 to 157,626,070. Additional [unit tests](../src/index_tests.rs) cover releasing a keyframe on the last mix packet and a stalled source during history reduction.
 
 ```powershell
 cargo test --offline --locked --release --no-default-features --test pressure rolling_history -- --nocapture
@@ -263,7 +328,7 @@ From the repository root in PowerShell 7, run the [offline comparison](../tools/
 
 All tick fields use 100 ns. Span runs from first to last Present start. Wall covers the entire sampling window. P99 uses the nearest rank of the individual intervals. Pooled FPS divides total intervals by total span. Take the median of within-round percentage changes for each comparison, including the direct change vs Current. A ratio of the pooled rates gives a different statistic. Fresh inputs/s is the median of the per-window rates.
 
-The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 64 windows and 29 aggregate rows across eight studies.
+The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 70 windows and 32 aggregate rows across nine studies.
 
 ## Earlier focused checks on `6595fb3`
 

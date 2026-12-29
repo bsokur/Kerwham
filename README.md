@@ -46,16 +46,18 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 **Squad training with a full replay buffer.** Kerwham kept two minutes of 1080p60 video at 10 Mb/s, game audio, microphone and the playback mix in RAM. The game ran on a Radeon RX 6800M and [Use display GPU](#recording-quality) put recording on the Ryzen 9 5900HX’s integrated Radeon.
 
-| Full-buffer result | Before the history fix | After |
+| Full-buffer result | Previous encoder | Two-picture encoder |
 | :--- | ---: | ---: |
-| Dips below 120 seconds in one minute | 60 | **0** |
-| Median game FPS loss vs capture off | 1.74% | **1.17%** |
-| Median p99 frame-time increase vs off | 2.92% | **3.99%** |
-| Fresh recording frames/s | 59.93 | 59.91 |
-| Recorder CPU | 1.15% | 1.25% |
-| Private working set, p95 | 308.12 MB | 308.43 MB |
+| Private working set, p95 | 308.43 MB | **240.23 MB** |
+| Recorder CPU | 1.25% | 1.03% |
+| Dips below 120 seconds in one minute | 0 | 0 |
+| Fresh recording frames/s | 59.91 | 59.93 |
+| Median game FPS loss vs capture off | 1.17% | 2.05% |
+| Median p99 frame-time increase vs off | 3.99% | 4.75% |
 
-Kerwham now waits for audio to catch up before discarding the oldest keyframe. In the retest, Squad averaged **71.03 FPS** during the full minute. Both paired windows met the game-impact targets. **Memory exceeded the 250 MB reference** for a single game track. The replay itself held about 157 MB. Each build ran once and baseline FPS varied, so the small performance differences are inconclusive. See the [full results and limitations](evidence/Squad.md#full-replay-with-squad-audio-and-microphone).
+**22% less resident memory.** Kerwham alternates between two reconstructed pictures on this GPU. The replay still held up to 157 MB of compressed packets. Both encoders produced identical H.264 bytes for the same 180 generated frames. The 250 MB target covers steady recording. Saving clips, other hardware and different profiles can use more.
+
+Both full-buffer medians met the game-impact targets. One paired window exceeded the frame-time target, and recording briefly slowed while filling. Game-only FPS differed between runs (71.74 vs 88.03), so these tests cannot establish equal gaming performance. See the [measurements and limitations](evidence/Squad.md#display-encoder-memory).
 
 **Earlier video-only test.** In three short training rounds, direct GPU conversion and a four-millisecond encoder offset reduced the median increase in p99 frame time from **13.41% to 1.85%**. Both versions used the integrated Radeon at 1080p60 and 10 Mb/s while the buffer was filling.
 
@@ -249,6 +251,8 @@ While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\setti
 Open **Settings → Advanced → Size** while idle. **Standard** caps recordings at 1080p and 60 fps. **Economy** caps them at 720p and 30 fps. Both use **Auto** bitrate. Changing size, frame rate or bitrate selects **Custom**. Click **Save settings** to keep your choices.
 
 **Use display GPU** is an optional setting for laptops where one GPU runs the game and another drives the screen. While idle, turn it on under **Advanced**, click **Save settings** and start a new capture. Check **Diagnostics** for **Display GPU · Direct3D 12 H.264**. Your size, frame rate, bitrate and audio settings stay the same. The display GPU must support hardware H.264 Main at the chosen size and rate. If capture fails, turn the switch off and save again. Do this before returning to an older build as well.
+
+The lower-memory encoder activates automatically on the integrated Radeon `1002:1638` when this option is on, the output resolves to 1920 × 1080 at 60 fps and 10 Mb/s, and the driver supports the required features. Other display configurations keep the existing hardware encoder. The default Media Foundation path is unchanged.
 
 | Size | Maximum output | Auto at 30 fps | Auto at 60 fps |
 | --- | --- | ---: | ---: |

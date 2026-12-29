@@ -15,7 +15,7 @@ For a valid, visible static window, resubmit the last owned surface on a one-sec
 
 ## Display GPU for live replay
 
-**Advanced → Use display GPU** opts into a driver-specific alternative under [D03](../DECISIONS.md). On the tested integrated AMD GPU, the Media Foundation transform accepted three inputs and timed out. The alternative uses the pinned FFmpeg 9.1 `h264_d3d12va` encoder with H.264 Main. High failed full decoding on both tested AMD GPUs. Verify decoded motion on each new driver.
+**Advanced → Use display GPU** opts into a driver-specific alternative under [D03](../DECISIONS.md). On the tested integrated AMD GPU, the Media Foundation transform accepted three inputs and timed out. The display path uses hardware H.264 Main through D3D12, with the pinned FFmpeg 9.1 `h264_d3d12va` encoder for general profiles. High failed full decoding on both tested AMD GPUs. Verify decoded motion on each new driver.
 
 WGC and D3D11 conversion use the adapter driving the selected window’s SDR output. The D3D12 device must match its adapter LUID. A failure stops capture. Turn the option off to retry with Media Foundation.
 
@@ -24,6 +24,10 @@ For an eligible update, convert directly from an exact-size [compatible WGC text
 The capture thread owns three shared NV12 inputs and leases one at a time. Each slot has a shared fence. Temporary NT handles close after import. D3D11 signals after conversion and flushes. [FFmpeg waits on that fence and signals it after encoding](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/d3d12va_encode.c#L608-L622). Reuse requires both fence completion and a writable frame. [Encoder reference surfaces](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/d3d12va_encode.c#L1571-L1583) consume additional GPU memory.
 
 The lease keeps the native owner alive. Close the codec before releasing the input frames. [FFmpeg releases each frame’s texture, fence and event](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavutil/hwcontext_d3d12va.c#L207-L218). Kerwham installs the [device release callback](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavutil/hwcontext_d3d12va.c#L603-L664) because it supplies the device. A stalled driver can delay capture or shutdown indefinitely during [FFmpeg’s GPU wait](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/d3d12va_encode.c#L122-L149).
+
+For the integrated Radeon `1002:1638` at exactly 1920 × 1080, 60 fps and 10 Mb/s, Kerwham first checks [hardware support](../src/encoder/avc_config.h) for Main level 4.2, CABAC, one reference, CBR with a one-second VBV and a full-frame slice. The [parameter sets](../src/encoder/avc_headers.h) describe this fixed profile, crop eight rows from the coded height and mark limited Rec.709. An unsupported interface or configuration at open keeps the FFmpeg path on the same GPU. Other profiles use that path directly. Errors after submission stop the session. No software encoder is selected.
+
+The [two-picture path](../src/encoder/compact.h) shares the same FFmpeg device, frames and D3D11 fence protocol. Its D3D12 queue waits for conversion, reads the previous picture and writes the other slice of one NV12 array. Both planes transition back to the common state. The capture thread waits for a completion signal before resetting command storage, mapping metadata or copying encoded bytes. It holds the resources through failure until the queue completes or the device is removed. A wedged driver can delay shutdown here too. Only one packet can be pending. The next acquisition waits for Rust to poll and copy that packet, including the final packet during drain. Close releases the command objects and encoder before the frame pool. See [memory and output checks](../evidence/Squad.md#display-encoder-memory).
 
 ## Device and source changes
 
