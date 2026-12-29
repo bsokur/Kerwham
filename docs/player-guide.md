@@ -1,6 +1,6 @@
 # Using Kerwham
 
-[Overview](../README.md) · [First clip](../README.md#save-your-first-clip) · [Recording quality](#recording-quality) · [Game detection](#automatic-game-recording) · [Audio](#choose-an-audio-mode) · [Editor](#gallery-and-clip-editor)
+[Overview](../README.md) · [First clip](../README.md#save-your-first-clip) · [Recording quality](#recording-quality) · [Game detection](#automatic-game-recording) · [Audio](#choose-an-audio-mode) · [Editor](#gallery-and-clip-editor) · [Beta feedback](beta-feedback.md)
 
 ## Check your download
 

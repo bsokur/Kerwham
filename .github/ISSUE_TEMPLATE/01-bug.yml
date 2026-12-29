@@ -1,0 +1,65 @@
+name: Bug report
+description: Report an installation, recording, audio, playback or export problem.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Leave out clips, screenshots, logs, file paths and account names.
+        For unexpected capture, exposed voices, overwritten files or security concerns, stop here and follow the [private reporting guidance](https://github.com/bsokur/Kerwham/blob/main/SECURITY.md#report-a-security-or-privacy-issue).
+
+        For slowdowns, use the [performance form](https://github.com/bsokur/Kerwham/issues/new?template=02-performance.yml). [Search existing issues](https://github.com/bsokur/Kerwham/issues) before opening a new one.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Installation, update or launch
+        - Game detection or window capture
+        - Replay, hotkeys or saving
+        - Audio tracks, mix or sync
+        - Gallery or playback
+        - Editing or export
+        - Settings or tray
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Kerwham version and installation method
+      description: Use the release number or Git revision. If you cannot find it, say which download you used.
+      placeholder: "0.1.0-beta.1, Windows installer"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: List the steps leading up to the problem. If it happened once, describe what you were doing.
+      placeholder: |
+        1. Choose a game window and wait for Recording.
+        2. Press F8 and wait for Saved.
+        3. Open the gallery and play the new clip.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+      description: Include how often it happens and any short error message with private details removed.
+      placeholder: I expected to hear the game. The saved video plays silently in the gallery every time.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows build, GPU and driver
+      description: Share what you know. The [tester guide](https://github.com/bsokur/Kerwham/blob/main/docs/beta-feedback.md#what-to-include) explains where to look.
+      placeholder: "Windows 11 build 26300, Radeon RX 6800M, driver 32.0.21045.35002"
+  - type: textarea
+    id: settings
+    attributes:
+      label: Relevant game or settings
+      description: For audio, include the source types, mix settings and whether the problem affects F8, F9, preview or export. Omit device names and conversations.

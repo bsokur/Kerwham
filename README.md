@@ -47,7 +47,7 @@ This beta is unsigned. [Check your download](docs/player-guide.md#check-your-dow
 - **[Portable ZIP](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.1/Kerwham-0.1.0-beta.1-x64-72d62acd79.zip)** — Extract the whole folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
 - **Source code** — [Build the Windows app](#build) with Rust.
 
-Testing on another PC helps. Try saving a clip, playing it and exporting a short edit. [Report a bug](https://github.com/bsokur/Kerwham/issues/new) with your Windows build, GPU, driver and steps to reproduce. Keep clips and personal details private. For sensitive issues, follow the [security guide](SECURITY.md).
+**Trying the beta?** The [tester guide](docs/beta-feedback.md) walks you through a first replay and an optional performance check. [Report a bug, slowdown or suggestion](https://github.com/bsokur/Kerwham/issues/new/choose). Successful tests on new hardware help too. Keep sensitive details out of public issues and follow the [security guide](SECURITY.md).
 
 <a name="desktop-controls"></a>
 

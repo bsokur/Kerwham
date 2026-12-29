@@ -1,0 +1,29 @@
+name: Beta feedback
+description: Tell us what worked on your PC, what was confusing or what would make Kerwham easier to use.
+title: "[Beta feedback] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** A short description is enough. Please leave out files, screenshots, personal details and conversations.
+        For unexpected recording, exposed voices, overwritten files or security concerns, use the [security guide](https://github.com/bsokur/Kerwham/blob/main/SECURITY.md#report-a-security-or-privacy-issue).
+
+        For a failure or slowdown, use the [bug report](https://github.com/bsokur/Kerwham/issues/new?template=01-bug.yml) or [performance form](https://github.com/bsokur/Kerwham/issues/new?template=02-performance.yml).
+  - type: textarea
+    id: experience
+    attributes:
+      label: What did you try and how did it go?
+      description: A successful test on a new PC helps too. Mention the part that worked well or where you got stuck.
+      placeholder: I saved a clip and exported a shorter version. It took me a while to find the trim handles.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Which build and PC did you try?
+      description: If known, include the Kerwham version, installer or ZIP, Windows build, GPU and game.
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What would you change?
+      description: Describe one improvement and how it would help you.

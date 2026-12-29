@@ -1,5 +1,7 @@
 # Contributing to Kerwham
 
+Testing the Windows beta? Use the [feedback guide](docs/beta-feedback.md) to report bugs, compare performance or share what worked. Send sensitive concerns through the [security process](SECURITY.md#report-a-security-or-privacy-issue).
+
 Kerwham is a local Windows recorder written in Rust. For development and review, follow the [Git policy](GIT.md) and [quality gates](templates/quality-gates.md). Coordinate changes to the milestone scope with the maintainer.
 
 ## Scope a change

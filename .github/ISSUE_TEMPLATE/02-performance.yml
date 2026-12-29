@@ -1,0 +1,62 @@
+name: Performance issue
+description: Report stutters, dropped frames, high CPU or memory use, or a slow save or export.
+title: "[Performance] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Describe the slowdown in words or share a few numbers. No benchmark or attachment is required.
+        Leave out clips, screenshots, logs, file paths and account names. For unexpected recording, exposed voices, overwritten files or other sensitive issues, use the [security guide](https://github.com/bsokur/Kerwham/blob/main/SECURITY.md#report-a-security-or-privacy-issue).
+
+        [Check for an existing report](https://github.com/bsokur/Kerwham/issues) or see [how to compare performance](https://github.com/bsokur/Kerwham/blob/main/docs/beta-feedback.md#compare-performance).
+  - type: dropdown
+    id: stage
+    attributes:
+      label: When do you notice it?
+      multiple: true
+      options:
+        - Idle or watching for a game
+        - Starting capture or filling replay history
+        - Recording with a full buffer
+        - Saving a clip or sound
+        - Playing a saved clip
+        - Browsing, editing or exporting
+        - Other or unsure
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: What slows down and how can we reproduce it?
+      description: Include the game or task, what felt different, how long it took to start and whether it happens repeatedly. Distinguish game stutter from a choppy recording.
+      placeholder: In the same training scene, the game stutters when I press F8. It recovers after Saved appears. The clip plays smoothly.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Kerwham version and installation method
+      description: Use the release number or Git revision. If unsure, tell us which download you used.
+      placeholder: "0.1.0-beta.1, portable ZIP"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Windows build, CPU, GPU and driver
+      description: Share what you know. On a laptop, include both GPUs if available.
+  - type: textarea
+    id: recording
+    attributes:
+      label: Recording settings
+      description: Include the size, FPS and bitrate shown during capture, replay length, audio mode and whether Use display GPU is on.
+      placeholder: "1920 × 1080 at 60 fps, 10 Mb/s, 120 s, game audio only, display GPU on"
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Optional measurements
+      description: Include units, the source of each number and how long you watched. Video mean in Diagnostics measures the recording rate. Use the game's own counter for game FPS.
+      placeholder: |
+        In the same scene over 30 seconds, the game averaged … FPS with capture off and … FPS with capture on.
+        During recording, Diagnostics showed … % CPU, … MB Private and … Skips. Last save took … ms.
