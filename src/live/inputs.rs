@@ -129,19 +129,23 @@ enum Message {
     Unavailable,
 }
 
-struct Worker {
+struct Worker<'a> {
     retired: Arc<AtomicBool>,
     start: Option<SyncSender<()>>,
     ready: Receiver<()>,
     packets: Receiver<Message>,
     thread: Option<JoinHandle<Result<(), Error>>>,
+    // Borrowed only by the coordinator. The video pump drops its callback
+    // (and this owner) before returning the result of the generation.
+    teardown: &'a mut Result<(), Error>,
 }
 
-impl Worker {
+impl<'a> Worker<'a> {
     fn open(
         devices: Vec<Device>,
         mut plan: AudioPlan,
         stop: Arc<AtomicBool>,
+        teardown: &'a mut Result<(), Error>,
     ) -> Result<Self, Error> {
         let retired = Arc::new(AtomicBool::new(false));
         let retired_flag = Arc::clone(&retired);
@@ -195,6 +199,7 @@ impl Worker {
             ready: opened,
             packets,
             thread: Some(thread),
+            teardown,
         };
         if owner.ready.recv().is_err() {
             return Err(owner.failure());
@@ -203,18 +208,17 @@ impl Worker {
     }
 
     fn failure(&mut self) -> Error {
-        self.retire();
-        self.thread
-            .take()
-            .and_then(|worker| worker.join().ok())
-            .and_then(Result::err)
-            .unwrap_or(Error::NoAudio)
+        self.join().err().unwrap_or(Error::NoAudio)
     }
 
-    fn retire(&mut self) {
+    fn join(&mut self) -> Result<(), Error> {
         // A rate change retires only this generation, never the session.
         self.retired.store(true, Ordering::Release);
         self.start = None;
+        match self.thread.take() {
+            Some(worker) => worker.join().unwrap_or(Err(Error::NoAudio)),
+            None => Ok(()), // The pump already took and reported the fault.
+        }
     }
 }
 
@@ -244,25 +248,27 @@ fn post(send: &SyncSender<Message>, message: Message) -> Result<(), Error> {
     })
 }
 
-impl Drop for Worker {
+impl Drop for Worker<'_> {
     fn drop(&mut self) {
-        // Disconnect before joining. No producer send can block on a
-        // stopped consumer. All clients and encoders retire on their MTA.
-        self.retire();
-        if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
+        // Closing the start channel or retiring a running stream can return
+        // Cancelled normally. Preserve any other failure after the last pump.
+        if let Err(error) = self.join()
+            && !matches!(error, Error::Cancelled)
+        {
+            *self.teardown = Err(error);
         }
     }
 }
 
-pub(super) struct Inputs(Option<Worker>);
+pub(super) struct Inputs<'a>(Option<Worker<'a>>);
 
-impl Inputs {
+impl<'a> Inputs<'a> {
     pub(super) fn open(
         session: &Session<'_>,
         game: &Process,
         peers: &AudioPeers,
         mic: Option<&str>,
+        teardown: &'a mut Result<(), Error>,
     ) -> Result<Self, Error> {
         let opts = session.options;
         let devices = devices(opts, game.pid(), peers, mic)?;
@@ -282,7 +288,7 @@ impl Inputs {
             .desktop
             .map(|ui| Arc::clone(&ui.stop))
             .unwrap_or_default();
-        Ok(Self(Some(Worker::open(devices, plan, stop)?)))
+        Ok(Self(Some(Worker::open(devices, plan, stop, teardown)?)))
     }
 
     pub(super) fn start(&mut self, controls: &Controls) -> Result<(), Error> {
@@ -410,19 +416,67 @@ mod tests {
     #[test]
     fn shutdown_before_start_joins_without_cancelling_the_next_generation() -> Result<(), Error> {
         let session = Arc::new(AtomicBool::new(false));
-        let worker = Worker::open(vec![], AudioPlan::default(), Arc::clone(&session))?;
+        let mut teardown = Ok(());
+        let worker = Worker::open(
+            vec![],
+            AudioPlan::default(),
+            Arc::clone(&session),
+            &mut teardown,
+        )?;
         let retired = Arc::clone(&worker.retired);
         drop(worker);
+        teardown?;
         assert!(retired.load(Ordering::Acquire));
         assert!(!session.load(Ordering::Acquire));
+        let mut teardown = Ok(());
         assert!(matches!(
             Worker::open(
                 vec![Device::Process(Source::Game, 0)],
                 AudioPlan::default(),
-                session
+                session,
+                &mut teardown,
             ),
             Err(Error::Input(_))
         ));
-        Ok(())
+        teardown
+    }
+
+    fn late_fault(teardown: &mut Result<(), Error>) -> Result<Worker<'_>, Error> {
+        let (start, closing) = mpsc::sync_channel(1);
+        // No timing assumptions or live devices. The final poll fails only
+        // once the video owner has requested shutdown and can no longer pump.
+        let thread = thread::Builder::new().spawn(move || {
+            assert!(closing.recv().is_err());
+            Err(Error::Input(wasapi::Error::Discontinuity))
+        })?;
+        Ok(Worker {
+            retired: Arc::new(AtomicBool::new(false)),
+            start: Some(start),
+            ready: mpsc::channel().1,
+            packets: mpsc::channel().1,
+            thread: Some(thread),
+            teardown,
+        })
+    }
+
+    #[test]
+    fn late_audio_fault_prevents_crash_recovery_and_rate_restart() -> Result<(), Error> {
+        for video in [Err(Error::Source(picker::Error::ProcessExited)), Ok(())] {
+            let mut teardown = Ok(());
+            drop(late_fault(&mut teardown)?);
+            assert!(matches!(
+                crate::capture::retired(video, teardown),
+                Err(Error::Input(wasapi::Error::Discontinuity))
+            ));
+        }
+        // An error returned directly by the pump must not be reported again.
+        let mut teardown = Ok(());
+        let mut worker = late_fault(&mut teardown)?;
+        assert!(matches!(
+            worker.failure(),
+            Error::Input(wasapi::Error::Discontinuity)
+        ));
+        drop(worker);
+        teardown
     }
 }

@@ -719,7 +719,9 @@ impl<'a> Session<'a> {
                 if self.controls.stopped() {
                     return Err(Error::Cancelled);
                 }
-                let mut audio = inputs::Inputs::open(self, &game, &peers, mic)?;
+                let mut audio_teardown = Ok(());
+                let mut audio =
+                    inputs::Inputs::open(self, &game, &peers, mic, &mut audio_teardown)?;
                 source.check()?;
                 peers.check(&game)?;
                 let mut started = false;
@@ -732,7 +734,7 @@ impl<'a> Session<'a> {
                     ..Default::default()
                 };
                 let drive = &mut drive;
-                live_video::run(
+                let video_result = live_video::run(
                     source,
                     profile,
                     move |packet, stats| {
@@ -780,7 +782,10 @@ impl<'a> Session<'a> {
                     },
                     heartbeat,
                     still,
-                )
+                );
+                // The last audio poll can fail while video exits. A failed
+                // generation cannot restart at 30 fps or enter crash grace.
+                crate::capture::retired(video_result, audio_teardown)
             }; // All media objects retire before any generation change.
             if result.is_err() || !self.should_reduce() || self.controls.stopped() {
                 break result;
