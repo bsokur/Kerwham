@@ -57,6 +57,8 @@ Kerwham recorded a moving test pattern on Windows 11 with a **Ryzen 9 5900HX** a
 
 Both runs submitted 59.94 frames per second to the encoder with zero capacity skips. FFmpeg decoded both clips without errors. **F8 save time includes writing and verifying the entire clip.** Both saves exceeded the three-second target.
 
+**With the default 120-second buffer**, a separate [30-save test](evidence/M3.md#standard-results) at 1080p60 and 10 Mb/s measured 0.78% CPU and 196.3 MB of private working set at p95 before saving. All 30 files decoded. Median save time was **23.20 seconds for F8** and **161 ms for F9**. Kerwham checks every video frame before publishing, using one decoder thread to limit CPU use during play. The three-second publication target remains unmet.
+
 The idle tray app used **23.8 MiB** of resident memory with no measurable CPU time over 60 seconds. These tests did not measure game FPS or frame times.
 
 [Test setup and results](evidence/Replay-benchmarks.md) · [Paired CPU and memory tests](evidence/M3.md#automatic-track-efficiency) · [In-game benchmark plan](docs/14-benchmark.md)
@@ -69,15 +71,11 @@ Kerwham runs in the Windows notification area and opens native settings. A fresh
 
 [Recording quality](#recording-quality) defaults to **1080p60 with Auto bitrate**. Choose Native to keep the game's resolution up to 4K, or cap the output to save GPU work and replay memory.
 
-The [focused M3 checks](evidence/M3.md) passed on a Radeon RX 6800M. Both presets and two Custom profiles produced decodable video with three generated audio tracks. A separate 320 × 180 replay trial decoded all 30 files, split evenly between MP4 and M4A. The 95th-percentile time from save request to receipt was 283 ms at that size. Full M3 verification still needs the two-hour soak and [manual checks](evidence/M3.md#open-verification).
+**M2–M4 stabilization is in progress.** The [replay checks](evidence/M2.md#stabilization-results) verified 100 randomized live saves and recovery after a confirmed crash. Console audio now keeps running through brief video stalls. [Settings](evidence/M3.md#privacy-stops-and-tray-recovery) discards pending capture commands when Windows locks. If the [editor exits unexpectedly](evidence/M4.md#abrupt-editor-exit), Windows stops its media helpers.
 
-**M2 verification remains open.** On the Radeon RX 6800M, the encoder fix stopped a three-handle increase per session. The [focused tests](evidence/M2.md#focused-handle-checks) measured 506 handles after each of ten resets. In 150 seconds of continuous replay, the median fell from 1,418 to 1,416 after warm-up.
+Both two-hour replay checks passed on the Radeon RX 6800M. Median process handles fell from 1,421 to 1,415 in the [console](evidence/M2.md#two-hour-console-result) and from 1,467 to 1,461 in the [desktop app](evidence/M3.md#two-hour-desktop-result). These runs used a small generated window.
 
-The [earlier two-hour test](evidence/M2.md#resource-and-regression-measurements) used a single encoder and failed when the median rose from 1,417 to 1,420. The cause of that late increase is still unknown. The two-hour test has not been repeated on the fix.
-
-In earlier tests, Kerwham saved 100 consecutive clips that decoded and passed seek checks. Held F8 and F9 each produced one save in a controlled retest. Recovery worked when a disposable Windows application crashed.
-
-The [M2 report](evidence/M2.md) separates hardware results from generated signals. The 30-minute sync test used distinct test tones. Timing and isolation with a real microphone and a remote Discord speaker still need verification. M0, M0b and the portable M1 core passed their earlier checks.
+The 30-minute sync check used generated signals. Live microphone and remote Discord isolation, physical lock and sleep, and other [manual checks](evidence/M3.md#open-verification) remain open. M0, M0b and the portable M1 core passed their earlier checks.
 
 | Run | What it does |
 | :--- | :--- |
