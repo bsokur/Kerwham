@@ -21,6 +21,7 @@ unsafe extern "C" {
         mbps: u32,
         out: *mut *mut c_void,
     ) -> i32;
+    fn kw_display_pending(enc: *mut c_void) -> i32;
     fn kw_display_acquire(
         enc: *mut c_void,
         requested: u32,
@@ -129,6 +130,25 @@ impl Encoder {
     /// Heartbeats can reuse a converted image only after the exact slot is
     /// released by the encoder and its GPU completion fence has advanced.
     pub(crate) fn acquire_slot(&mut self, requested: Option<u32>) -> Result<Option<Input>> {
+        if self.waiting_for_output() {
+            return Ok(None);
+        }
+        self.take_slot(requested)
+    }
+
+    pub(crate) fn waiting_for_output(&self) -> bool {
+        // SAFETY: the sole MTA retains the encoder and inspects only the
+        // presence of its unconsumed compact output. No COM reference escapes.
+        !self.pending.is_empty() && unsafe { kw_display_pending(self.owner.0.as_ptr()) != 0 }
+    }
+
+    /// Only the live pump can prepare the next conversion ahead of the
+    /// current encode. The slot still has to pass its own fence checks.
+    pub(crate) fn prepare_picture(&mut self) -> Result<Option<Input>> {
+        self.take_slot(None)
+    }
+
+    fn take_slot(&mut self, requested: Option<u32>) -> Result<Option<Input>> {
         if requested.is_some_and(|i| i >= SLOTS) {
             return Err(Error::Invalid("Invalid display cache index"));
         }

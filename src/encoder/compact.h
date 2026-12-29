@@ -23,7 +23,20 @@ struct Compact {
     UINT previous = 1, number = 0, refresh = 0;
     bool draining = false;
     int64_t time = -1;
-    UINT length = 0;
+    // The containing Display retains all input AVFrames until this
+    // destructor finishes. One signal protects every shared resource.
+    ComPtr<ID3D12Fence> completion;
+    UINT64 target = 0;
+    bool refreshPending = false;
+    ~Compact() noexcept {
+        // Cancellation can abandon a frame between submit and poll.
+        // Never reset/release the allocator, input, or output early.
+        if (completion && completion->GetCompletedValue() < target) {
+            if (FAILED(completion->SetEventOnCompletion(target, nullptr))) {
+                while (completion->GetCompletedValue() < target) Sleep(1);
+            }
+        }
+    }
     std::unique_ptr<uint8_t[]> bytes;
 
     HRESULT open(ID3D12Device* gpu) noexcept {
@@ -82,7 +95,7 @@ struct Compact {
     }
 
     HRESULT record(ID3D12Resource* input, bool idr) noexcept {
-        // The previous submit waited for the queue before returning.
+        // Poll retired the previous encode before this allocator reset.
         auto hr = allocator->Reset();
         if (FAILED(hr)) return hr;
         hr = commands->Reset(allocator.Get());
@@ -166,7 +179,7 @@ struct Compact {
         return S_OK;
     }
     HRESULT submit(AVD3D12VAFrame* input, int64_t pts, bool force) noexcept {
-        if (draining || length || pts < 0) return E_UNEXPECTED;
+        if (draining || completion || pts < 0) return E_UNEXPECTED;
         // Rust requests the first IDR and each whole-second crossing.
         // The frame-count bound also keeps frame_num within its six bits.
         const bool idr = force || !number || number == 60;
@@ -188,16 +201,22 @@ struct Compact {
             while (sync.fence->GetCompletedValue() < sync.fence_value) Sleep(1);
             return hr;
         }
-        hr = sync.fence->SetEventOnCompletion(sync.fence_value, nullptr);
-        if (FAILED(hr)) {
-            // If the event registration failed, retain the resources
-            // until completion or device removal (UINT64_MAX).
-            while (sync.fence->GetCompletedValue() < sync.fence_value) Sleep(1);
-            return hr;
-        }
-        if (sync.fence->GetCompletedValue() != sync.fence_value) return DXGI_ERROR_DEVICE_REMOVED;
+        completion = sync.fence;
+        target = sync.fence_value;
+        refreshPending = idr;
+        time = pts;
+        return S_OK;
+    }
+
+    int poll(const uint8_t** data, uint32_t* sizeOut, int64_t* pts, int64_t* dts) noexcept {
+        if (!completion) return draining ? 2 : 0;
+        const auto done = completion->GetCompletedValue();
+        if (done < target) return 0;
+        if (done != target) return DXGI_ERROR_DEVICE_REMOVED;
+        completion.Reset();
+        const bool idr = refreshPending;
         D3D12_VIDEO_ENCODER_OUTPUT_METADATA info{};
-        hr = copy(result.Get(), &info, sizeof(info));
+        auto hr = copy(result.Get(), &info, sizeof(info));
         if (FAILED(hr)) return hr;
         constexpr auto headers = kw::main_1080p60();
         const size_t prefix = idr ? headers.size() : 0;
@@ -207,16 +226,9 @@ struct Compact {
         if (idr) memcpy(bytes.get(), headers.data(), prefix);
         hr = copy(bitstream.Get(), bytes.get() + prefix, size);
         if (FAILED(hr)) return hr;
-        time = pts;
-        length = static_cast<UINT>(size + prefix);
-        return S_OK;
-    }
-    int poll(const uint8_t** data, uint32_t* size, int64_t* pts, int64_t* dts) noexcept {
-        if (!length) return draining ? 2 : 0;
         *data = bytes.get();
-        *size = length;
+        *sizeOut = static_cast<UINT>(size + prefix);
         *pts = *dts = time;
-        length = 0;
         return 1;
     }
 };

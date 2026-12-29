@@ -57,7 +57,7 @@ pub(crate) struct Converter {
     input: (u32, u32),
     output: [u32; 2],
     immediate: ID3D11DeviceContext,
-    bgra: ID3D11Texture2D,
+    bgra: Option<ID3D11Texture2D>,
     stream: D3D11_VIDEO_PROCESSOR_STREAM,
     initialized: bool,
 }
@@ -121,24 +121,6 @@ impl Converter {
         unsafe {
             let immediate = device.GetImmediateContext()?;
             let context = immediate.cast::<ID3D11VideoContext1>()?;
-            // WGC can return shader-only textures. A single reusable render
-            // target provides a supported processor view without CPU staging.
-            let mut bgra = None;
-            let texture = D3D11_TEXTURE2D_DESC {
-                Width: input.0,
-                Height: input.1,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                ..Default::default()
-            };
-            device.CreateTexture2D(&texture, None, Some(&mut bgra))?;
-            let bgra = bgra.ok_or(Error::Device)?;
             let formats = video.CreateVideoProcessorEnumerator(&desc)?;
             if !formats
                 .cast::<ID3D11VideoProcessorEnumerator1>()?
@@ -153,15 +135,6 @@ impl Converter {
                 return Err(Error::Device);
             }
             let processor = video.CreateVideoProcessor(&formats, 0)?;
-            // The reusable input view serves the BGRA path. Direct replay
-            // creates a temporary view valid only inside one WGC lease.
-            let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            let mut view = None;
-            video.CreateVideoProcessorInputView(&bgra, &formats, &read, Some(&mut view))?;
-            let view = view.ok_or(Error::Device)?;
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, desc.InputFrameFormat);
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
@@ -184,10 +157,9 @@ impl Converter {
                 input,
                 output: [desc.OutputWidth, desc.OutputHeight],
                 immediate,
-                bgra,
+                bgra: None,
                 stream: D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),
-                    pInputSurface: ManuallyDrop::new(Some(view)),
                     ..Default::default()
                 },
                 initialized: false,
@@ -211,8 +183,7 @@ impl Converter {
     pub(crate) fn remember(&mut self, src: &ID3D11Texture2D) -> Result<(), Error> {
         self.initialized = false;
         self.validate_source(src)?;
-        self.copy_source(src);
-        Ok(())
+        self.copy_source(src)
     }
 
     fn validate_source(&self, src: &ID3D11Texture2D) -> Result<D3D11_TEXTURE2D_DESC, Error> {
@@ -235,7 +206,49 @@ impl Converter {
         Ok(a)
     }
 
-    fn copy_source(&mut self, src: &ID3D11Texture2D) {
+    // Direct replay holds its last NV12 slot for heartbeats. Allocate the
+    // full-size BGRA fallback only on the first update that needs a copy.
+    fn ensure_cache(&mut self) -> Result<(), Error> {
+        if self.bgra.is_none() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.input.0,
+                Height: self.input.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut bgra = None;
+            let mut view = None;
+            // SAFETY: This MTA owns the converter. Both outputs are exclusive,
+            // on the same device and installed only after both calls succeed.
+            unsafe {
+                self.device.CreateTexture2D(&desc, None, Some(&mut bgra))?;
+                let target = bgra.as_ref().ok_or(Error::Device)?;
+                self.video.CreateVideoProcessorInputView(
+                    target,
+                    &self.formats,
+                    &read,
+                    Some(&mut view),
+                )?;
+            }
+            self.stream.pInputSurface = ManuallyDrop::new(Some(view.ok_or(Error::Device)?));
+            self.bgra = bgra;
+        }
+        Ok(())
+    }
+
+    fn copy_source(&mut self, src: &ID3D11Texture2D) -> Result<(), Error> {
+        self.ensure_cache()?;
         let rect = D3D11_BOX {
             right: self.input.0,
             bottom: self.input.1,
@@ -246,10 +259,19 @@ impl Converter {
         // checked region live through submission. This immediate context
         // orders copies and blits, with no lease on the capture pool.
         unsafe {
-            self.immediate
-                .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, src, 0, Some(&rect));
+            self.immediate.CopySubresourceRegion(
+                self.bgra.as_ref().ok_or(Error::Device)?,
+                0,
+                0,
+                0,
+                0,
+                src,
+                0,
+                Some(&rect),
+            );
         }
         self.initialized = true;
+        Ok(())
     }
 
     /// Convert an eligible capture frame into a free display-encoder slot
@@ -267,7 +289,7 @@ impl Converter {
             || desc.Usage != D3D11_USAGE_DEFAULT
             || (desc.Width, desc.Height) != self.input
         {
-            self.copy_source(src);
+            self.copy_source(src)?;
             return Ok(false);
         }
         let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -282,7 +304,7 @@ impl Converter {
                 .CreateVideoProcessorInputView(src, &self.formats, &read, Some(&mut view))
         } {
             if err.code() == windows::Win32::Foundation::E_INVALIDARG {
-                self.copy_source(src);
+                self.copy_source(src)?;
                 return Ok(false);
             }
             return Err(err.into());
@@ -501,6 +523,7 @@ mod tests {
         let source = child.source()?;
         let (_capture, converter, mut encoder) =
             crate::capture::setup(&source, Profile::DIAGNOSTIC, true)?;
+        assert!(converter.bgra.is_none() && converter.stream.pInputSurface.is_none());
         let mut fixture = cached_fixture(&converter.device)?;
         let mut avc = Avc::default();
         let mut scratch = Vec::new();
@@ -515,13 +538,71 @@ mod tests {
             if frame == 120 {
                 encoder.begin_drain()?;
             }
-            let ready = encoder.poll_into(&mut packet)?.ok_or(Error::Device)?;
+            let started = std::time::Instant::now();
+            let ready = loop {
+                if let Some(packet) = encoder.poll_into(&mut packet)? {
+                    break packet;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(2) {
+                    return Err(Error::Clock);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
             assert_eq!(ready.pts, pts);
             assert_eq!(avc.convert(&ready.bytes, &mut scratch)?, frame % 60 == 0);
             assert!(encoder.poll_into(&mut packet)?.is_none());
             assert_eq!(encoder.drained(), frame == 120);
         }
         assert_eq!(encoder.peak(), 1);
+        encoder.close().map_err(Error::from)
+    }
+
+    #[test]
+    #[ignore = "requires the two-picture display encoder on the integrated Radeon 1638"]
+    fn prepare_during_encode_and_cancel_with_a_pending_picture() -> Result<(), Error> {
+        let _mta = crate::initialize()?;
+        let child = crate::fixture_window::Window::silent_motion()?;
+        let source = child.source()?;
+        let (_capture, converter, mut encoder) =
+            crate::capture::setup(&source, Profile::DIAGNOSTIC, true)?;
+        let mut fixture = Converter::new(
+            &converter.device,
+            SizeInt32 {
+                Width: 640,
+                Height: 480,
+            },
+            Profile::DIAGNOSTIC,
+        )?;
+        let src = fixture_texture(&converter.device, D3D11_BIND_RENDER_TARGET)?;
+        let mut picture = crate::capture::Picture::default();
+        picture.remember(&mut encoder, &mut fixture, &src, true)?;
+        let first = picture
+            .input(&mut encoder, &mut fixture)?
+            .ok_or(Error::Device)?;
+        encoder.submit(first, 0)?;
+        // Leave output deliberately unpolled, even on a fast GPU.
+        assert!(encoder.acquire()?.is_none());
+        picture.remember(&mut encoder, &mut fixture, &src, true)?;
+        assert!(picture.prepared() && fixture.bgra.is_none());
+        assert_eq!(encoder.peak(), 2);
+        assert_eq!(encoder.queued(), 1);
+        assert!(encoder.begin_drain().is_err());
+        let started = std::time::Instant::now();
+        while encoder.poll()?.is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(2) {
+                return Err(Error::Clock);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second = picture
+            .input(&mut encoder, &mut fixture)?
+            .ok_or(Error::Device)?;
+        encoder.submit(second, crate::timing::SECOND / 60)?;
+        let shader = fixture_texture(&converter.device, D3D11_BIND_SHADER_RESOURCE)?;
+        picture.remember(&mut encoder, &mut fixture, &shader, true)?;
+        assert!(!picture.prepared() && fixture.bgra.is_some());
+        assert!(fixture.stream.pInputSurface.is_some());
+        // Cancel without polling. Native close must retire the fence.
         encoder.close().map_err(Error::from)
     }
 

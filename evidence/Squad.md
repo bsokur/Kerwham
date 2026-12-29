@@ -1,6 +1,88 @@
 # Squad game impact
 
-**29 December 2026 · 240.23 MB p95 with two minutes of history.** The integrated Radeon used 68.20 MB less private resident memory in the new Squad test. All 19,262 checks retained at least 120 seconds with game audio, microphone and playback mix. The full-buffer game-impact medians met both [limits](../docs/10-budgets.md). Differences between sessions and a slowdown while filling leave gaming performance equivalence open.
+**29 December 2026 · recording cadence improved · game frame-time target missed.** The longest gap between fresh recording timestamps fell from 50.05 to 16.69 ms. The new build held 120 seconds throughout the full-buffer minute at 239.71 MB p95. Squad had fewer long frames overall, but its median paired p99 increase was 11.47%, above the [5% limit](../docs/10-budgets.md).
+
+## Recording cadence and game frame times
+
+### Findings and change
+
+The [previous test](#game-timing-and-cadence) had 532 fresh updates at seconds 30–40. That ten-second slowdown did not recur in the new baseline on `f967fc2`. The baseline and retained candidate each accepted 599 fresh updates over those seconds. The baseline did reproduce shorter gaps at seconds 160–161 and 169–170. The latter included a 48.23 ms pass through the coordinator, a 56.42 ms capture-loop interval, four fewer Windows frame notifications than game submissions and a 50.05 ms gap in fresh recording timestamps. The game’s p99 was 14.06 ms in that second. A recording delay and a long game frame are different observations.
+
+The old submission path waited for hardware completion on the capture thread. It took 8.52 ms on average across the entire baseline, with 164 calls lasting at least 16 ms. This was a repeatable source of blocking. The longest individual submit was 19.47 ms, so it cannot alone explain the larger coordinator stall. Neither run identifies the cause of the original ten-second slowdown.
+
+The [new path](../src/encoder/compact.h) queues one encode and checks its fence during normal polling. It can convert the next input in an available slot while the encoder is busy. [The live loop](../src/live_video.rs) keeps one prepared frame and its original timestamp until the old output is collected. It combines the presentation and four-millisecond offset waits within the existing eight-millisecond service limit. The [converter](../src/gpu.rs) allocates the BGRA backup only on the first copy. The three-slot input pool, two reconstructed pictures, one encoded output, codec settings and replay budget are unchanged. See [ownership and shutdown](../docs/05-windows.md#display-gpu-for-live-replay).
+
+### Results with 120 seconds in memory
+
+| Full minute, seconds 125–185 | Baseline | Asynchronous |
+| --- | ---: | ---: |
+| Private working set p95 / peak | 249.14 / 249.15 MB | **239.71 / 239.72 MB** |
+| Private commit p95 | 303.25 MB | 285.81 MB |
+| Peak sampled packet payload | 157.32 MB | 157.34 MB |
+| Recorder CPU, 16 logical processors | 0.959% | 1.024% |
+| Minimum complete history | 120.0002719 s | 120.0004149 s |
+| Checks below 120 s / total | 0 / 19,289 | 0 / 23,521 |
+| Fresh inputs / rate | 3,593 / 59.89 fps | 3,596 / 59.94 fps |
+| Longest source timestamp step | 50.05 ms | **16.69 ms** |
+| Capacity skips / repeats / paced drops | 0 / 0 / 0 | 0 / 0 / 0 |
+| H.264 payload rate | 9.980 Mb/s | 9.989 Mb/s |
+| AAC packets, game / mic / mix | 2,812 each | 2,812 each |
+| Maximum common endpoint lag | 87.39 ms | 96.78 ms |
+| Game intervals / span in 100 ns ticks | 5,147 / 599,772,564 | 5,223 / 599,807,923 |
+| Game submissions/s | 85.82 | 87.08 |
+| Game p99 / maximum interval | 14.20 / 23.46 ms | 14.01 / 22.26 ms |
+| Game intervals over 20 ms | 2 | 2 |
+
+All three audio streams advanced every second at the configured rates with zero replay discontinuities. One encode was queued at a time. The peak number of input leases increased from one to two. The candidate spent more CPU on the recorder and the maximum tail lag increased by 9.39 ms. Both stayed below the 2% CPU and 250 ms tail references. One-second memory samples cannot rule out transient peaks.
+
+### Impact relative to the game alone
+
+| Run | Off FPS | Full FPS | Off p99 by window | Full p99 by window | Median FPS loss | Median p99 rise |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 88.07 | 85.95 | 13.22 / 13.40 ms | 13.97 / 14.12 ms | 2.40% | 5.49% |
+| Asynchronous | 89.42 | 86.83 | 12.45 / 13.31 ms | 14.01 / 14.70 ms | 2.89% | **11.47%** |
+
+The candidate met the median FPS limit and missed the p99 limit in both windows (+12.53% and +10.41%). Median p99 increases while filling were 6.13% and 8.26%, respectively. Across **all 185 seconds** of capture, game p99 went from 14.33 to 13.89 ms, p99.9 from 19.16 to 17.47 ms, and intervals longer than 20 ms from nine to six. The exploratory count over 14 ms fell from 272 of 15,874 intervals to 137 of 16,101. The second run also had a faster control. The paired target remains the acceptance measure. These two runs do not demonstrate a reliable improvement in game latency.
+
+Across those same 185 seconds, mean time in submit fell from 8.518 to 0.344 ms. No candidate submission took 16 ms. Maximum loop time fell from 56.42 to 18.21 ms. The candidate processed 11,087 fresh inputs, up from 11,084. Timestamp checks rejected 5,013 stale updates vs 4,788. There was no retiming, static padding or adaptive quality change. Capture-specific effects and machine variation cannot be separated with one trial per version.
+
+### Rejected early conversion experiment
+
+A third build (`TimingEarly`) explicitly flushed D3D11 immediately after the direct blit, ahead of the encoder deadline. It also cached the backend selection for that session. It finished with 57.58 fresh frames/s over the full minute and a 100.41 ms maximum timestamp gap. We excluded those code changes and retained the measurements.
+
+| Seconds during capture | Game submissions | Windows callbacks | Dequeues | Fresh inputs | Longest game interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 28–31 | 46 | 47 | 46 | 44 | 106.32 ms |
+| 170–173 | 42 | 42 | 42 | 41 | 101.68 ms |
+
+Neither interval had an encoder capacity skip. In the second interval the longest submit took 3.56 ms. Game submissions and Windows notifications both slowed down. Even **after capture stopped**, the game submitted only 22, 12 and 12 frames in successive one-second bins at seconds 19–22 of the closing control. Its 20-second p99 was 86.61 ms, up from 13.37 ms in the opening control. The Windows System log had no matching power or display event. These observations cannot establish whether the game, driver, hardware or another process triggered the stalls.
+
+The third run’s apparent +4.51% median p99 change is unreliable because its closing control also stalled. Likewise, 235.27 MB p95 came with a lower 9.49 Mb/s measured video rate. We do not count either figure as an improvement. Kerwham did not synthesize frames to mask the slowdowns.
+
+### How the comparison worked
+
+All three runs used the same foreground Squad window, laptop, driver, Balanced power plan and [off–record–off protocol](#how-we-measured). Squad ran on the RX 6800M. **Use display GPU** selected the integrated Radeon 1002:1638. Each release test process used 1080p60, 10 Mb/s H.264 Main with one-second IDRs, no B-frames and limited Rec.709 NV12. The 120-second buffer also held Squad process audio, the default microphone and a playback mix at 128 / 128 / 160 kb/s. Only counters left RAM. Real game picture quality and audible sync were outside this test.
+
+- [Game timings](Squad.csv) use the two paired full-buffer windows for median impact. The two filling windows are separate. The [recorder samples](Squad-full.csv) cover the entire 60 seconds from 125 to 185. Memory is private working set in decimal MB, sampled once per second in the recorder. Private commit, shared GPU memory, save peaks and the desktop are different measurements.
+- [Stage timings](Squad-cadence.csv) are overlapping intervals. Avoid adding them together. All durations use 100 ns ticks. Submission timing surrounds the capture thread’s call to submit. The asynchronous candidate returns before hardware completion, then checks the fence in poll. Poll totals include empty polls. Divide SubmitTicks by Inputs and by 10,000 for the mean milliseconds in submit. A shorter call alone cannot demonstrate that the hardware encoded faster.
+- Each test counted frame callbacks and timed capture, coordinator calls, output polls, sleeps, submission and source timestamp steps. Dequeues include stale updates. A frame held across a timer deadline can cross a sample boundary. Game submissions need not map one-to-one to fresh Windows frames. Coordinator timing includes the temporary harness’s own foreground checks, sampling and log writes. Timings cannot assign a stall to one call inside that block.
+- Repeat the [offline calculations](#sample-calculations) with studies `TimingBefore`, `TimingAfter` and `TimingEarly`. The live harness and DXGI collector were temporary. A live rerun needs equivalent instrumentation and fresh consent. One session per version on a single machine cannot control thermals, graphics load or all background activity.
+
+### Focused checks
+
+The [GPU tests](../src/gpu.rs) exercise the 120-frame sequence plus a final IDR, poll-until-ready, drain, an extra preparation with unpolled output, lazy creation of the BGRA fallback on a shader-only input and cancellation with work outstanding. The [scheduler tests](../src/live_video.rs) cover early arrivals, the eight-millisecond wake bound and unchanged source timestamps. The [generated replay](../src/live/m3_tests.rs) independently probes and fully decodes the saved F8 and F9 files.
+
+The release checks used source tree `01768757da35a2d71b9538659990fd7dec415381` (verify with `git rev-parse HEAD:src` at this commit). We ran 154 regular recorder tests, 69 device-independent checks including doctests, six hardware GPU tests and one generated replay test. All passed. The replay accepted 1,513 inputs, with no skips, paced drops, stale updates or static heartbeats. The F8 MP4 (15.981 s) and F9 M4A (14.976 s) decoded successfully. Formatting, release Clippy with warnings denied and the release build passed.
+
+```powershell
+cargo fmt --all -- --check
+cargo test --release --offline --locked --no-default-features
+cargo test --release --offline --locked --bin kerwham -- --test-threads=1
+cargo test --release --offline --locked --bin kerwham -- --ignored gpu::tests:: --nocapture --test-threads=1
+cargo test --release --offline --locked --bin kerwham -- --ignored --exact live::m3_tests::display_gpu_preserves_video_and_sound_replays --nocapture --test-threads=1
+cargo clippy --release --offline --locked --all-targets -- -D warnings
+cargo build --release --offline --locked --bin kerwham
+```
 
 ## Display encoder memory
 
@@ -45,7 +127,7 @@ During the full minute all three AAC streams advanced every second at 128 / 128 
 
 At `12c1e07`, the display GPU path used FFmpeg’s hardware encoder. On devices requiring a texture array, the [D3D12 encoder](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/d3d12va_encode.c) reserves space for the maximum decoded picture buffer plus a destination. Reducing the requested reference count alone left the allocation in place. On this adapter the earlier initialization trace showed a roughly 57 MB step. That is consistent with a large NV12 array. The process counters cannot assign every byte to a resource.
 
-The [new encoder](../src/encoder/compact.h) issues the D3D12 commands on the same device. With one previous reference and no B-frames it can alternate between just two reconstructed pictures. It waits for the encode to finish before reusing the allocator. The three shared inputs and the compressed replay budget are unchanged. It does not trim the working set, page out the replay, spill to disk or lower the video rate. A driver stall could delay shutdown. The change applies only to the [tested profile and adapter](../docs/05-windows.md#display-gpu-for-live-replay). The existing Media Foundation default, other GPUs and other resolutions or rates have no measured saving here.
+At `f967fc2` the [two-picture encoder](../src/encoder/compact.h) issued the D3D12 commands on the same device. With one previous reference and no B-frames it alternated between just two reconstructed pictures. It waited for the encode to finish before returning from submit. The subsequent [timing change](#recording-cadence-and-game-frame-times) moved that check to poll. The three shared inputs and the compressed replay budget are unchanged. It does not trim the working set, page out the replay, spill to disk or lower the video rate. A driver stall could delay shutdown. The change applies only to the [tested profile and adapter](../docs/05-windows.md#display-gpu-for-live-replay). The existing Media Foundation default, other GPUs and other resolutions or rates have no measured saving here.
 
 ### Recording checks
 
@@ -328,7 +410,7 @@ From the repository root in PowerShell 7, run the [offline comparison](../tools/
 
 All tick fields use 100 ns. Span runs from first to last Present start. Wall covers the entire sampling window. P99 uses the nearest rank of the individual intervals. Pooled FPS divides total intervals by total span. Take the median of within-round percentage changes for each comparison, including the direct change vs Current. A ratio of the pooled rates gives a different statistic. Fresh inputs/s is the median of the per-window rates.
 
-The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 70 windows and 32 aggregate rows across nine studies.
+The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 88 windows and 41 aggregate rows across twelve studies.
 
 ## Earlier focused checks on `6595fb3`
 

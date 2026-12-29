@@ -44,20 +44,19 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
-**Squad training with a full replay buffer.** Kerwham kept two minutes of 1080p60 video at 10 Mb/s, game audio, microphone and the playback mix in RAM. The game ran on a Radeon RX 6800M and [Use display GPU](#recording-quality) put recording on the Ryzen 9 5900HX’s integrated Radeon.
+**Squad training with two minutes of replay.** A Radeon RX 6800M ran the game. [Use display GPU](#recording-quality) put capture and hardware H.264 on the Ryzen 9 5900HX’s integrated Radeon. Each test kept 1080p60 at 10 Mb/s, game audio, the microphone and a playback mix in memory.
 
-| Full-buffer result | Previous encoder | Two-picture encoder |
+| Full-buffer result | Baseline | New build |
 | :--- | ---: | ---: |
-| Private working set, p95 | 308.43 MB | **240.23 MB** |
-| Recorder CPU | 1.25% | 1.03% |
-| Dips below 120 seconds in one minute | 0 | 0 |
-| Fresh recording frames/s | 59.91 | 59.93 |
-| Median game FPS loss vs capture off | 1.17% | 2.05% |
-| Median p99 frame-time increase vs off | 3.99% | 4.75% |
+| Longest gap between recording timestamps | 50.05 ms | **16.69 ms** |
+| Fresh recording frames/s | 59.89 | 59.94 |
+| Private working set, p95 | 249.14 MB | **239.71 MB** |
+| Recorder CPU | 0.96% | 1.02% |
+| Dips below 120 seconds | 0 | 0 |
+| Median game FPS loss vs capture off | 2.40% | 2.89% |
+| Median p99 frame-time increase vs off | 5.49% | 11.47% |
 
-**22% less resident memory.** Kerwham alternates between two reconstructed pictures on this GPU. The replay still held up to 157 MB of compressed packets. Both encoders produced identical H.264 bytes for the same 180 generated frames. The 250 MB target covers steady recording. Saving clips, other hardware and different profiles can use more.
-
-Both full-buffer medians met the game-impact targets. One paired window exceeded the frame-time target, and recording briefly slowed while filling. Game-only FPS differed between runs (71.74 vs 88.03), so these tests cannot establish equal gaming performance. See the [measurements and limitations](evidence/Squad.md#display-encoder-memory).
+The recorder can now prepare the next frame while the GPU encodes the previous one. Across 185 seconds of capture, Squad had nine frame intervals over 20 ms before the change and six afterward. **The 5% frame-time target is still missed.** The game ran faster with capture off in the second test, and the paired full-buffer comparison was worse. These are single runs on one laptop. The memory figures cover steady recording. Saving clips, the editor, other hardware and different profiles can use more. See the [recording and game timing results](evidence/Squad.md#recording-cadence-and-game-frame-times).
 
 **Earlier video-only test.** In three short training rounds, direct GPU conversion and a four-millisecond encoder offset reduced the median increase in p99 frame time from **13.41% to 1.85%**. Both versions used the integrated Radeon at 1080p60 and 10 Mb/s while the buffer was filling.
 

@@ -48,9 +48,13 @@ fn presentation_delay(pts: i64, now: i64, fps: u32) -> Result<Option<Duration>, 
 // accumulate delays. Late frames, static refreshes and BGRA stay immediate.
 fn display_delay(pts: i64, now: i64, prepared: bool, fps: u32) -> Option<Duration> {
     const OFFSET: i64 = 4 * SECOND / 1000;
-    let elapsed = now.saturating_sub(pts);
-    (prepared && fps == 60 && (0..OFFSET).contains(&elapsed))
-        .then(|| Duration::from_nanos((OFFSET - elapsed) as u64 * 100))
+    // A frame arriving early has one deadline. Do not wake at the PTS
+    // just to sleep again for the remaining display offset.
+    let remaining = pts.saturating_add(OFFSET).saturating_sub(now);
+    (prepared && fps == 60 && remaining > 0).then(|| {
+        let ticks = remaining.min(i64::from(SERVICE_MS) * SECOND / 1000);
+        Duration::from_nanos(ticks as u64 * 100)
+    })
 }
 
 // Count eligible raw updates only. Pacing drops and static heartbeats
@@ -294,11 +298,21 @@ pub(crate) fn run(
             let now = crate::qpc()?;
             clock.check_progress(now)?;
             if let Some(pts) = update {
-                if let Some(delay) = presentation_delay(pts, now, clock.fps)?
-                    .or_else(|| display_delay(pts, now, picture.prepared(), clock.fps)) {
+                let presentation = presentation_delay(pts, now, clock.fps)?;
+                if let Some(delay) = display_delay(pts, now, picture.prepared(), clock.fps).or(presentation) {
                     deferred = Some(pts);
                     // A new image cannot replace this one until presentation.
                     std::thread::sleep(delay);
+                    continue;
+                }
+                // One prepared picture may overlap a compact GPU submission.
+                // Do not advance cadence until the previous result is polled.
+                // The normal WGC wait remains interruptible when no frame is due.
+                if newer_frame(pts, clock.observed) && clock.eligible(pts)
+                    && matches!(&encoder, capture::Encoder::Display(d) if d.waiting_for_output())
+                {
+                    deferred = Some(pts);
+                    std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
                 if !clock.update(pts, now)? {
@@ -386,6 +400,14 @@ mod tests {
         assert_eq!(
             display_delay(pts, pts + 35_000, true, 60),
             Some(Duration::from_micros(500))
+        );
+        assert_eq!(
+            display_delay(pts, pts - 20_000, true, 60),
+            Some(Duration::from_millis(6))
+        );
+        assert_eq!(
+            display_delay(pts, pts - 100_000, true, 60),
+            Some(Duration::from_millis(8))
         );
         for now in [pts + 40_000, pts + SECOND, i64::MAX] {
             assert_eq!(display_delay(pts, now, true, 60), None);

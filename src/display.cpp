@@ -206,11 +206,17 @@ extern "C" int kw_display_open(ID3D11Device *device, uint32_t w, uint32_t h,
     return 0;
 }
 
+// The live pump may convert into another available slot while the
+// previous encode runs, but must poll its sole output before submission.
+extern "C" int kw_display_pending(Display *e) noexcept {
+    return e->compact && e->compact->completion ? 1 : 0;
+}
+
 // requested == slots selects any free input. A heartbeat must reacquire
 // its own slot and pass the identical ownership and fence checks.
 extern "C" int kw_display_acquire(Display *e, uint32_t requested,
         uint32_t *index, ID3D11Texture2D **image) noexcept {
-    if (e->compact && (e->compact->length || e->compact->draining)) return 0;
+    if (e->compact && e->compact->draining) return 0;
     for (uint32_t i = 0; i < slots; ++i) {
         if (requested != slots && requested != i) continue;
         auto& slot = e->inputs[i];
@@ -226,6 +232,7 @@ extern "C" int kw_display_acquire(Display *e, uint32_t requested,
 
 extern "C" int kw_display_submit(Display *e, uint32_t index, int64_t pts, int idr) noexcept {
     if (index >= slots) return -14;
+    if (e->compact && (e->compact->completion || e->compact->draining)) return E_UNEXPECTED;
     auto& slot = e->inputs[index];
     if (!slot.available()) return -15;
     auto& sync = slot.descriptor()->sync_ctx;

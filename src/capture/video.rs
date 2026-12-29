@@ -173,7 +173,7 @@ impl Picture {
         *self = Self::Bgra;
         if eligible
             && let Encoder::Display(display) = encoder
-            && let Some(input) = display.acquire()?
+            && let Some(input) = display.prepare_picture()?
         {
             if converter.direct_or_remember(texture, input.texture())? {
                 *self = Self::Display {
