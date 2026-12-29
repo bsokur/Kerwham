@@ -1,6 +1,17 @@
 //! A hidden Settings window, no tray icon, media or user preferences.
 use super::*;
 
+#[test]
+fn activation_age_survives_message_time_rollover() {
+    let wrap = 1_u64 << 32;
+    assert!(before_stop(u32::MAX - 2, wrap - 1, wrap + 3));
+    assert!(before_stop(u32::MAX, wrap - 1, wrap + 3));
+    assert!(!before_stop(0, wrap - 1, wrap + 3));
+    assert!(before_stop(u32::MAX, wrap + 1, wrap + 4));
+    assert!(!before_stop(3, wrap + 1, wrap + 4));
+    assert!(!before_stop(1, 1, wrap + 2));
+}
+
 fn click(form: &Form, id: u16) -> Result<(), Error> {
     let button = form.control(id)?;
     // SAFETY: deliver BN_CLICKED to the fixture's owner with its own child.
@@ -46,6 +57,49 @@ fn privacy_stop_invalidates_pending_capture_commands_but_keeps_quit() -> Result<
         click(&form, RESUME)?;
         assert!(matches!(form.next()?, Action::Command(RESUME)));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "hidden form, queued native input and a synthetic lock notification"]
+fn lock_discards_input_waiting_for_button_dispatch() -> Result<(), Error> {
+    let form = Form::new()?;
+    let resume = form.control(RESUME)?;
+    let start = form.control(START)?;
+    // SAFETY: send only scalar messages to this thread's hidden test form
+    // and its two buttons. No system input or actual lock is generated.
+    unsafe {
+        PostMessageW(
+            Some(resume),
+            WM_KEYDOWN,
+            WPARAM(VK_RETURN.0.into()),
+            LPARAM(0),
+        )?;
+        PostMessageW(Some(start), BM_CLICK, WPARAM(0), LPARAM(0))?;
+        SendMessageW(
+            form.hwnd,
+            WM_WTSSESSION_CHANGE,
+            Some(WPARAM(WTS_SESSION_LOCK as usize)),
+            None,
+        );
+        PostMessageW(Some(form.hwnd), REOPEN, WPARAM(0), LPARAM(0))?;
+    }
+    assert!(matches!(form.next()?, Action::Suspend));
+    assert!(matches!(form.next()?, Action::Show));
+    // A deferred native click would now be in front of this new Enter.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // SAFETY: the same STA still owns the two windows. REOPEN bounds the wait.
+    unsafe {
+        PostMessageW(
+            Some(resume),
+            WM_KEYDOWN,
+            WPARAM(VK_RETURN.0.into()),
+            LPARAM(0),
+        )?;
+        PostMessageW(Some(form.hwnd), REOPEN, WPARAM(0), LPARAM(0))?;
+    }
+    assert!(matches!(form.next()?, Action::Command(RESUME)));
+    assert!(matches!(form.next()?, Action::Show));
     Ok(())
 }
 

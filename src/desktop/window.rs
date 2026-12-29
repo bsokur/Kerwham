@@ -14,7 +14,9 @@ use windows::Win32::{
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
     },
-    System::{LibraryLoader::GetModuleHandleW, SystemServices::*},
+    System::{
+        LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64, SystemServices::*,
+    },
     UI::{
         Controls::{
             DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT, ODT_LISTBOX, WM_MOUSELEAVE,
@@ -256,6 +258,7 @@ impl Drop for Class {
 
 pub(super) struct Form {
     pub(super) hwnd: HWND,
+    stopped_at: std::cell::Cell<Option<u64>>,
     _class: Class,
     _icons: theme::Icons,
     fonts: palette::Fonts,
@@ -330,6 +333,7 @@ impl Form {
             )?;
             let form = Self {
                 hwnd,
+                stopped_at: std::cell::Cell::new(None),
                 _class: class,
                 fonts,
                 _icons: icons,
@@ -620,9 +624,40 @@ impl Form {
     // Pause and Resume share a button. A pause queued before a lock must not
     // turn into a fresh resume when the owner disarms the watcher first.
     pub(super) fn command_allowed(&self, id: u16, posted: Option<isize>) -> bool {
-        !matches!(id, START | RESUME | VIDEO | AUDIO)
+        !capture_command(id)
             || (posted.is_none_or(|generation| generation == GENERATION.get())
                 && !self.privacy_pending())
+    }
+
+    // A sent lock can overtake a queued key or click before the button has
+    // even produced BN_CLICKED. A generation on COMMAND alone cannot date it.
+    fn stale_activation(&self, msg: &MSG) -> bool {
+        let Some(stop) = self.stopped_at.get() else {
+            return false;
+        };
+        let id = match msg.message {
+            WM_COMMAND if msg.hwnd == self.hwnd => msg.wParam.0 as u16,
+            WM_KEYDOWN | WM_KEYUP | WM_CHAR
+                if msg.wParam.0 != usize::from(VK_RETURN.0)
+                    && msg.wParam.0 != usize::from(VK_SPACE.0) =>
+            {
+                return false;
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+            | BM_CLICK => {
+                // SAFETY: only inspect the borrowed message target. No
+                // pointer from the message is dereferenced.
+                unsafe {
+                    if GetParent(msg.hwnd).ok() != Some(self.hwnd) {
+                        return false;
+                    }
+                    GetDlgCtrlID(msg.hwnd) as u16
+                }
+            }
+            _ => return false,
+        };
+        // SAFETY: reading system uptime takes no pointers or resources.
+        capture_command(id) && before_stop(msg.time, stop, unsafe { GetTickCount64() })
     }
 
     pub(super) fn next(&self) -> Result<Action, Error> {
@@ -630,7 +665,18 @@ impl Form {
         loop {
             if SUSPENDED.replace(false) {
                 INSPECTION.set(false);
+                // A button can also be halfway through a press. Cancel
+                // tracking before closing the old command generation.
+                for id in [START, RESUME, VIDEO, AUDIO] {
+                    if let Ok(button) = self.control(id) {
+                        // SAFETY: this STA owns the button. No pointers or
+                        // borrowed app state cross the synchronous dispatch.
+                        unsafe { SendMessageW(button, WM_CANCELMODE, None, None) };
+                    }
+                }
                 GENERATION.set(GENERATION.get().wrapping_add(1));
+                // SAFETY: no parameters. Use the same uptime clock as MSG.time.
+                self.stopped_at.set(Some(unsafe { GetTickCount64() }));
                 return Ok(Action::Suspend);
             }
             if RESTORE_TRAY.replace(false) {
@@ -649,6 +695,9 @@ impl Form {
                     -1 => return Err(Native::from_thread().into()),
                     0 => return Ok(Action::Quit),
                     _ => {}
+                }
+                if self.stale_activation(&msg) {
+                    continue;
                 }
                 if msg.hwnd == self.hwnd {
                     match msg.message {
@@ -740,6 +789,17 @@ impl Form {
         }
     }
 }
+
+fn capture_command(id: u16) -> bool {
+    matches!(id, START | RESUME | VIDEO | AUDIO)
+}
+
+fn before_stop(queued: u32, stop: u64, now: u64) -> bool {
+    // MSG carries only the low 32 bits. Compare ages across rollover.
+    // Conservatively discard input from the same clock tick as the stop.
+    u64::from((now as u32).wrapping_sub(queued)) >= now.saturating_sub(stop)
+}
+
 enum Kind {
     Graphic,
     Text,
