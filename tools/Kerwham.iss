@@ -1,14 +1,22 @@
-#define Version "0.1.0"
+#ifndef ReleaseVersion
+  #error Compile with New-WindowsInstaller.ps1 to read the version from the tested package.
+#endif
 #define MediaFile "ffmpeg-9.1-full_build-shared.7z"
 #define MediaHash "6bc6f09cd4379ed914489728044c1e0115861a9d47f7a1c07d71b8bec02708d7"
 
 [Setup]
 AppName=Kerwham
-AppVersion={#Version}
-AppVerName=Kerwham {#Version} Beta
+AppVersion={#ReleaseVersion}
+AppVerName=Kerwham {#ReleaseVersion}
 AppPublisher=Kerwham
-VersionInfoVersion={#Version}.0
+VersionInfoVersion={#FileVersion}
+VersionInfoTextVersion={#ReleaseVersion}
+VersionInfoProductTextVersion={#ReleaseVersion}
+#ifdef IsolatedTest
+VersionInfoDescription=Kerwham Isolated Installer Test
+#else
 VersionInfoDescription=Kerwham Beta Installer
+#endif
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -141,13 +149,25 @@ begin
   end;
   Result := CheckDestination(Dest);
   if (Result <> '') or Prepared then Exit;
+#ifndef IsolatedTest
   Media.Clear;
   Media.Add('https://www.gyan.dev/ffmpeg/builds/packages/{#MediaFile}',
     '{#MediaFile}', '{#MediaHash}');
+#endif
   Media.Show;
   try
     try
+#ifdef IsolatedTest
+      { No network in the test build. The same helper verifies the archive
+        and its nine media files before setup can write to the destination. }
+      if not CopyFile(ExpandConstant('{src}\{#MediaFile}'),
+        ExpandConstant('{tmp}\{#MediaFile}'), True) then begin
+        Result := 'Cannot stage the isolated test archive.';
+        Exit;
+      end;
+#else
       Media.Download;
+#endif
       Media.SetText('Verifying and preparing the media files...', '');
       ExtractTemporaryFile('Kerwham-Setup.exe');
       if not Exec(ExpandConstant('{tmp}\Kerwham-Setup.exe'), '--offline',
@@ -170,14 +190,31 @@ begin
 end;
 
 #ifndef IsolatedTest
+{ RegQueryStringValue also accepts expandable strings. The recorder owns
+  only REG_SZ with a single terminating NUL, at most 260 UTF-16 units.
+  Ask for the stored size before reading, since RegGetValue can add a NUL. }
+function ReadStartupSize(Root: HKEY; Key, Name: String; Flags: Cardinal;
+  var Kind: Cardinal; Data: NativeUInt; var Bytes: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall uninstallonly';
+
+const
+  RawString = $10000002; { RRF_NOEXPAND or RRF_RT_REG_SZ }
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
-  Key, Value: String;
+  Key, Expected, Value: String;
+  Kind, Bytes: Cardinal;
 begin
   if Step <> usUninstall then Exit;
   Key := 'Software\Microsoft\Windows\CurrentVersion\Run';
-  if RegQueryStringValue(HKCU, Key, 'Kerwham', Value) and
-     (Value = ExpandConstant('"{app}\kerwham.exe" --sign-in')) then
-    RegDeleteValue(HKCU, Key, 'Kerwham');
+  Expected := ExpandConstant('"{app}\kerwham.exe" --sign-in');
+  if Length(Expected) >= 260 then Exit;
+  { Synchronous size query only. NULL data, separate live DWORD outputs. }
+  Bytes := 0;
+  if (ReadStartupSize(HKCU, Key, 'Kerwham', RawString, Kind, 0, Bytes) <> 0)
+    or (Kind <> 1) or (Bytes <> 2 * (Length(Expected) + 1)) then Exit;
+  if RegQueryStringValue(HKCU, Key, 'Kerwham', Value) and (Value = Expected) then
+    if not RegDeleteValue(HKCU, Key, 'Kerwham') then
+      Log('Unable to remove Kerwham from sign-in startup.');
 end;
 #endif

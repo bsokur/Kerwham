@@ -78,7 +78,11 @@ HRESULT devices(IMMDeviceEnumerator** out) noexcept {
     return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                             IID_PPV_ARGS(out));
 }
+} // namespace
 
+// A named namespace keeps this callback's MSVC runtime type name stable
+// when the same source is compiled in independent packaging directories.
+namespace kw::audio {
 // ActivateAudioInterfaceAsync retains the completion object until completion
 // and operation release. Even a late callback owns the event and parameters.
 // The PROPVARIANT blob borrows its sibling member, so it must not be cleared.
@@ -95,9 +99,11 @@ public:
         return SetEvent(ready) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     }
 };
+} // namespace kw::audio
 
+namespace {
 HRESULT loopback(DWORD pid, IAudioClient** out) noexcept {
-    auto completion = Make<Activation>();
+    auto completion = Make<kw::audio::Activation>();
     if (!completion || !completion->ready) return E_OUTOFMEMORY;
     completion->params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     completion->params.ProcessLoopbackParams = {pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE};

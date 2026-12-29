@@ -27,7 +27,7 @@ If something goes wrong
   https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z
 - For a checksum or file conflict, extract a fresh copy into an empty folder.
   For missing Windows media features or unavailable GPU encoding, report the
-  error, Windows version and GPU model. Keep clips and private paths private.
+  error, Windows version and GPU model. Leave out recordings and personal paths.
 
 Removal and rollback
 Disable sign-in startup in Games before moving or removing the folder. Quit the
@@ -35,6 +35,12 @@ tray app and editor. Keep any previous build separate. Settings are shared under
 %LOCALAPPDATA%\Kerwham. Back them up before trying a different version. Deleting
 the app folder leaves your settings and saved clips in place. Store clips outside
 the app folder.
+
+When upgrading an older settings format, the first save creates a private
+settings.pre-v5.bak file beside settings.v1. Never share these files. For a
+rollback, quit both programs, move the newer settings out of the way and use
+the previous build with fresh settings or its matching backup. Review old
+permissions before restoring any profile. Settings are never restored for you.
 
 See licenses\INDEX.txt for component notices. Kerwham-source.zip is provided for
 review and rebuilding. You can ignore it when testing the app.

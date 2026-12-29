@@ -23,4 +23,8 @@ To reconstruct the ZIP, put these sources in a fresh Git repository, commit
 the source snapshot and run .\tools\New-PortableBeta.ps1 with the matching
 Rust documentation component available for the compiler notices. Only the
 reviewed source and notices are included with the three Kerwham executables.
-The archive timestamp and file hashes may differ between builds.
+New-PortableBeta.ps1 uses fixed ZIP timestamps and file order. The candidate
+rehearsal compares two independent builds on the same machine. Toolchain,
+SDK, Git, and PowerShell versions can affect hashes on another system.
+See tools\New-ReleaseCandidate.ps1 for the isolated installer test. It also
+requires the pinned vendor archive, hardware H.264 and Inno Setup 7.1.1 x64.

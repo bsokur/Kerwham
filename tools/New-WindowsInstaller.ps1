@@ -2,7 +2,7 @@
 # Wrap the exact, already tested beta. Build in isolation, without installing it.
 # Use Inno Setup 7.1.1 x64 and a trusted SHA-256 from the portable beta test.
 # .\tools\New-WindowsInstaller.ps1 -Zip $beta.Path -ExpectedSha256 $beta.Hash -Compiler $iscc
-# The normal output is target\installer\KerwhamSetup.exe. For local testing only,
+# The default output is target\installer\KerwhamSetup.exe. For local testing only,
 # -IsolatedTest redirects the destination and shortcut beside the test EXE
 # and skips real app registration, sign-in cleanup and the live tray check.
 # Test on an empty destination. Uninstall the previous beta before reinstalling.
@@ -11,6 +11,7 @@ param(
     [Parameter(Mandatory)][string] $Zip,
     [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string] $ExpectedSha256,
     [Parameter(Mandatory)][string] $Compiler,
+    [string] $OutputDirectory,
     [switch] $IsolatedTest
 )
 
@@ -21,7 +22,9 @@ $zipFile = (Get-Item -LiteralPath $Zip).FullName
 $iscc = (Get-Item -LiteralPath $Compiler).FullName
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$output = Join-Path $root 'target\installer'
+$output = if ($OutputDirectory) {
+    [IO.Path]::GetFullPath($OutputDirectory, (Get-Location).ProviderPath)
+} else { Join-Path $root 'target\installer' }
 $base = 'KerwhamSetup.exe'
 if ($IsolatedTest) {
     $output = Join-Path $output "Test β $([guid]::NewGuid().ToString('N'))"
@@ -59,6 +62,24 @@ try {
     }
     $sources = [IO.Compression.ZipFile]::OpenRead((Join-Path $payload 'Kerwham-source.zip'))
     try {
+        # Don't wrap an older ZIP with a different revision of the installer.
+        foreach ($script in 'Kerwham.iss','Write-SetupIcon.ps1','New-WindowsInstaller.ps1') {
+            $entry = $sources.GetEntry("tools/$script")
+            if (!$entry) { throw "Missing installer source $script." }
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $packed = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $current = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $script))
+            if ($packed.ReplaceLineEndings() -cne $current.ReplaceLineEndings()) {
+                throw "Installer source differs from the portable build ($script)."
+            }
+        }
+        $reader = [IO.StreamReader]::new($sources.GetEntry('Cargo.toml').Open())
+        try { $cargo = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        if ($cargo -cnotmatch '(?m)^version = "((\d+\.\d+\.\d+)-beta\.(\d+))"\r?$') {
+            throw 'Expected a versioned beta package.'
+        }
+        $release = $Matches[1]
+        $fileVersion = "$($Matches[2]).$($Matches[3])"
         $reader = [IO.StreamReader]::new($sources.GetEntry('src/media_tools.rs').Open())
         try { $pins = $reader.ReadToEnd() } finally { $reader.Dispose() }
     } finally { $sources.Dispose() }
@@ -70,9 +91,14 @@ try {
     }
     if ($sizes.Count) { throw 'Incomplete media pins.' }
     [IO.File]::WriteAllLines((Join-Path $work 'media.iss'),[string[]]$entries)
-    $options = @('--quiet','--no-ide-signtools',"--output-dir=$work")
+    $options = @('--quiet','--no-ide-signtools',"--output-dir=$work",
+        "--define=ReleaseVersion=$release","--define=FileVersion=$fileVersion")
     if ($IsolatedTest) { $options += '--define=IsolatedTest=1' }
     & $iscc @options (Join-Path $work 'Kerwham.iss')
+    # Inno reserves fixed-width version fields and pads with spaces.
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $work $base)).ProductVersion.TrimEnd(' ') -cne $release) {
+        throw 'Installer version differs from package.'
+    }
     [void][IO.Directory]::CreateDirectory($output)
     [IO.File]::Move((Join-Path $work $base),$destination)
     Get-FileHash -LiteralPath $destination
