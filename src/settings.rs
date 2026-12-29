@@ -6,6 +6,7 @@ use crate::{Error, live::PAYLOAD, output};
 pub(crate) use apps::{AppTrack, AudioSettings, MAX_VOLUME, Permission};
 use kerwham::{Limits, Policy, SECOND};
 use std::{
+    fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -194,6 +195,16 @@ impl Settings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.validate_fields()?;
+        self.validate_destination()
+    }
+
+    fn validate_destination(&self) -> Result<(), Error> {
+        output::local(&self.folder)
+            .map_err(|_| Error::Settings("Choose an existing folder on a fixed local drive."))
+    }
+
+    fn validate_fields(&self) -> Result<(), Error> {
         self.audio.validate()?;
         if self.automatic && self.system.is_some() {
             return Err(INVALID);
@@ -248,8 +259,7 @@ impl Settings {
             ));
         }
         self.folder_text()?;
-        output::local(&self.folder)
-            .map_err(|_| Error::Settings("Choose an existing folder on a fixed local drive."))
+        Ok(())
     }
 
     fn folder_text(&self) -> Result<&str, Error> {
@@ -331,8 +341,8 @@ impl Settings {
 
     pub(crate) fn save(&self, path: &Path) -> Result<(), Error> {
         self.validate()?;
-        // Older readers must reject the shared F8/F9 policy. Only an explicit
-        // save upgrades an existing file, in the same atomic replacement.
+        // Older readers must reject the shared F8/F9 policy. Opening an
+        // older profile alone never modifies it or creates a backup.
         let mut text = format!(
             "Kerwham/5\nhistory={}\ngrace={}\nvideo={}\naudio={}\ngame={}\nfolder={}\nlimit={}\nchime={}\n",
             self.history,
@@ -389,19 +399,42 @@ impl Settings {
         if text.len() > MAX_BYTES {
             return Err(INVALID);
         }
-        output::replace_settings(path, text.as_bytes())
+        output::replace_settings(path, text.as_bytes(), Self::before_replace)
     }
 
     pub(crate) fn load(path: &Path, default_folder: PathBuf) -> Result<Self, Error> {
         let Some(file) = output::open_settings(path)? else {
             return Ok(Self::defaults(default_folder));
         };
+        let (_, settings) = Self::decode(&Self::read_profile(&file)?)?;
+        settings.validate_destination()?;
+        Ok(settings)
+    }
+
+    /// A read error can leave the UI on defaults. Never serialize those
+    /// defaults over an unknown schema or a malformed profile. Verify the
+    /// stored fields without requiring a deleted clips folder to still exist.
+    fn before_replace(file: &File) -> Result<Option<Vec<u8>>, Error> {
+        let bytes = Self::read_profile(file)?;
+        let (version, previous) = Self::decode(&bytes)?;
+        if version == 5 {
+            return Ok(None);
+        }
+        output::drive(&previous.folder)?;
+        Ok(Some(bytes))
+    }
+
+    fn read_profile(file: &File) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
         file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES {
             return Err(INVALID);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<(u8, Self), Error> {
+        let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
         // V1 allowed a file to end at several historical boundaries. A
         // truncated extended file must never become an unrestricted policy.
         let (header, body) = text.split_once('\n').ok_or(INVALID)?;
@@ -575,8 +608,8 @@ impl Settings {
         if lines.next().is_some() {
             return Err(INVALID);
         }
-        settings.validate()?;
-        Ok(settings)
+        settings.validate_fields()?;
+        Ok((version, settings))
     }
 }
 
@@ -668,9 +701,12 @@ mod tests {
             original_profile(&dir)
                 + "limit=0\nchime=false\nquality=standard\nadaptive=false\ndisplay_gpu=true\n",
         ] {
-            fs::write(&path, bad)?;
+            fs::write(&path, &bad)?;
             assert!(Settings::load(&path, dir.clone()).is_err());
+            assert!(s.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bad);
         }
+        fs::write(&path, opted_in)?;
         s.display_gpu = false;
         s.save(&path)?;
         assert_eq!(fs::read_to_string(&path)?, default);
@@ -1332,9 +1368,12 @@ mod tests {
                 assert_eq!(loaded.estimate_seconds()?, 264);
             }
             loaded.save(&file)?;
+            let backup = dir.join(output::SETTINGS_BACKUP);
+            assert_eq!(fs::read_to_string(&backup)?, old);
             let current = fs::read_to_string(&file)?;
             assert!(current.starts_with("Kerwham/5\n") && !current.contains("choice="));
             assert_eq!(Settings::load(&file, dir.clone())?, loaded);
+            fs::remove_file(backup)?;
             for bad in [
                 old.replace("choice=mix(game,discord)\n", ""),
                 old.replace("system_choice=mic", "system_choice=game"),
@@ -1370,7 +1409,7 @@ mod tests {
         assert_eq!(Settings::load(&path, dir.clone())?, s);
         let before_mix = legacy
             + "limit=0\nchime=false\nquality=standard\nadaptive=false\nautomatic=false\ngames=0\n";
-        fs::write(&path, before_mix)?;
+        fs::write(&path, &before_mix)?;
         assert!(!Settings::load(&path, dir.clone())?.audio.discord.mix);
         s.audio.discord.mix = true;
         s.chime = true;
@@ -1407,6 +1446,9 @@ mod tests {
         assert!(Settings::load(&path, dir.clone()).is_err());
         assert_eq!(fs::read(&other)?, original);
         fs::remove_file(other)?;
+        let backup = dir.join(output::SETTINGS_BACKUP);
+        assert_eq!(fs::read_to_string(&backup)?, before_mix);
+        fs::remove_file(backup)?;
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
@@ -1459,6 +1501,94 @@ mod tests {
         s.remembered.mic_id = Some(format!("{}x", "🎤".repeat(511)));
         s.save(&path)?;
         assert_eq!(Settings::load(&path, dir.clone())?.remembered, s.remembered);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_migration_reuses_only_the_exact_backup_and_never_restores_grants()
+    -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-upgrade-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let backup = dir.join(output::SETTINGS_BACKUP);
+        let old = original_profile(&dir)
+            + "limit=0\nchime=false\nquality=economy\nadaptive=false\nautomatic=false\ngames=0\n"
+            + "mix_discord=true\nremember_mic=off\nremember_discord=true\n";
+        fs::write(&path, &old)?;
+        let mut next = Settings::load(&path, dir.clone())?;
+        assert!(next.remembered.discord);
+        assert!(!backup.try_exists()?);
+        next.remembered.discord = false;
+        next.enabled[2] = false;
+
+        // Block replacement after the backup is safely published.
+        let lock = output::open_settings(&path)?.ok_or(Error::Destination)?;
+        assert!(next.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, old);
+        assert_eq!(fs::read_to_string(&backup)?, old);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        drop(lock);
+
+        next.save(&path)?;
+        assert_eq!(Settings::load(&path, dir.clone())?, next);
+        next.history = 65;
+        next.save(&path)?;
+        assert_eq!(fs::read_to_string(&backup)?, old);
+        fs::remove_file(&path)?;
+        assert_eq!(
+            Settings::load(&path, dir.clone())?,
+            Settings::defaults(dir.clone())
+        );
+        fs::remove_file(backup)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_refuses_conflicting_or_linked_backups() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-backup-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let backup = dir.join(output::SETTINGS_BACKUP);
+        let old = original_profile(&dir);
+        fs::write(&path, &old)?;
+        let next = Settings::load(&path, dir.clone())?;
+        let conflict = format!("{old}extra");
+        fs::write(&backup, &conflict)?;
+        assert!(next.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&backup)?, conflict);
+        assert_eq!(fs::read_to_string(&path)?, old);
+        fs::remove_file(&backup)?;
+        let unrelated = dir.join("other");
+        fs::write(&unrelated, &old)?;
+        fs::hard_link(&unrelated, &backup)?;
+        assert!(next.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&unrelated)?, old);
+        assert_eq!(fs::read_to_string(&path)?, old);
+        fs::remove_file(backup)?;
+        fs::remove_file(unrelated)?;
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_clips_folder_can_be_replaced_without_upgrading_a_current_profile()
+    -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-new-folder-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let previous = dir.join("old");
+        fs::create_dir(&previous)?;
+        Settings::defaults(previous.clone()).save(&path)?;
+        fs::remove_dir(previous)?;
+        assert!(Settings::load(&path, dir.clone()).is_err());
+        let next = Settings::defaults(dir.clone());
+        next.save(&path)?;
+        assert_eq!(Settings::load(&path, dir.clone())?, next);
+        assert!(!dir.join(output::SETTINGS_BACKUP).try_exists()?);
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         Ok(())
@@ -1520,8 +1650,12 @@ mod tests {
                 Settings::load(&path, dir.clone()),
                 Err(Error::Settings(_))
             ));
+            // The desktop can open safe defaults after a failed load. Any
+            // save path, including rule changes, must still protect the file.
+            assert!(Settings::defaults(dir.clone()).save(&path).is_err());
             assert_eq!(fs::read(&path)?, bytes);
         }
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         Ok(())

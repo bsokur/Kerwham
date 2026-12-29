@@ -61,6 +61,12 @@ pub(crate) fn open_settings(path: &Path) -> Result<Option<File>, Error> {
         return Err(Error::Destination);
     }
     local(dir)?;
+    open_regular(path)
+}
+
+/// Call only for a fixed sibling under a checked local directory. Deny writes
+/// and deletion until the reader drops the handle.
+pub(super) fn open_regular(path: &Path) -> Result<Option<File>, Error> {
     let file = match OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)

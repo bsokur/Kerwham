@@ -6,7 +6,7 @@ use local::{FileId, identity};
 pub(crate) use local::{drive, local, open_settings, wide};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -18,24 +18,65 @@ use windows::{
     core::{HRESULT, PCWSTR},
 };
 
-/// Keep replacement separate from every media publication path.
-pub(crate) fn replace_settings(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) const SETTINGS_BACKUP: &str = "settings.pre-v5.bak";
+
+/// Keep replacement separate from every media publication path. Recheck the
+/// actual file on disk, including saves from a session using safe defaults.
+pub(crate) fn replace_settings(
+    path: &Path,
+    bytes: &[u8],
+    check: fn(&File) -> Result<Option<Vec<u8>>, Error>,
+) -> Result<(), Error> {
     let dir = path.parent().ok_or(Error::Destination)?;
-    let (mut temp, file) = Temp::create(dir)?;
-    {
-        // Close before cleanup, including on a short write or failed flush.
-        let mut file = file;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    drop(temp.reopen()?);
-    if open_settings(path)?.is_some() {
+    let mut temp = settings_temp(dir, bytes)?;
+    if let Some(current) = open_settings(path)? {
+        // Keep the previous file locked throughout validation and backup.
+        // Keep the verified backup locked through the final replacement.
+        let _backup = check(&current)?
+            .map(|old| preserve_settings(dir, &old))
+            .transpose()?;
+        drop(temp.reopen()?);
+        drop(current);
         fs::rename(&temp.path, path)?;
         temp.moved = true;
         Ok(())
     } else {
         temp.move_to("settings.v1", || false)
     }
+}
+
+fn settings_temp(dir: &Path, bytes: &[u8]) -> Result<Temp, Error> {
+    let (temp, file) = Temp::create(dir)?;
+    {
+        // Close before cleanup, including on a short write or failed flush.
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    Ok(temp)
+}
+
+fn preserve_settings(dir: &Path, original: &[u8]) -> Result<File, Error> {
+    let path = dir.join(SETTINGS_BACKUP);
+    let backup = match local::open_regular(&path)? {
+        Some(file) => file,
+        None => {
+            settings_temp(dir, original)?.move_to(SETTINGS_BACKUP, || false)?;
+            local::open_regular(&path)?.ok_or(Error::Destination)?
+        }
+    };
+    // A failed final rename can leave a complete backup. Allow a retry
+    // only if it already protects exactly these bytes. Never replace it.
+    let mut bytes = Vec::new();
+    (&backup)
+        .take(original.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes != original {
+        return Err(Error::Settings(
+            "Different settings.pre-v5.bak found. Move it to a safe place before retrying.",
+        ));
+    }
+    Ok(backup)
 }
 
 pub(crate) struct Temp {

@@ -16,6 +16,17 @@ If you received the private Windows 11 x64 beta, you can try Kerwham without com
 
 Keep the folder together. Run setup again to verify the media files or restore missing ones. Settings stay in the current Windows profile, and clips default to `Videos\Clips`. Disable sign-in startup and quit from the tray before moving or deleting the app. See [the tester guide](../templates/beta/START-HERE.txt) for rollback and troubleshooting.
 
+## Updates and rollback
+
+1. Let saves finish. Turn off sign-in startup, choose **Manual**, quit from the tray and close the editor. Keep the earlier installer or ZIP and its checksum. Keep clips outside the app folder.
+2. Copy `%LOCALAPPDATA%\Kerwham\settings.v1` to a private backup if it exists. It can include device identifiers, application paths and recording permissions. Never attach it to a report.
+3. For an installed beta, uninstall the previous version in Windows Settings before installing another one. A nonempty app folder blocks installation. Review leftover files before moving them. For a portable beta, extract into a new folder and keep the old folder.
+4. Open Kerwham and check the audio sources, game rules and clips folder. Test a short clip before re-enabling automatic recording or sign-in startup.
+
+The first save over a valid settings file from versions 1–4 preserves the old bytes as `settings.pre-v5.bak` beside `settings.v1`. A different backup, corrupt settings or a newer format blocks replacement. Quit the app and move the conflicting file to private storage before retrying. Opening Kerwham never restores permissions from the backup.
+
+To roll back, quit both apps, keep the new settings separately and return to the earlier package. Start with no `settings.v1` for a fresh profile. If you restore a compatible backup instead, check it first. **A backup can re-enable permissions that you later revoked.** The automatic backup protects the first format upgrade only. Keep your own copy for updates within the same format.
+
 ## Desktop controls
 
 If you [built from source](build-and-test.md#windows-diagnostic), launch `target\release\kerwham.exe` or run the following in PowerShell.
