@@ -330,6 +330,11 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
     if (ret < 0) goto done;
     ctx->pkt_timebase = tb;
     ctx->thread_count = 1;
+    // The sequential replay check consumes frame metadata and errors, never
+    // pixels. Omit deblocking only here. This changes reference pixels in
+    // this decoder, not the remuxed file. Keep all slices, decode every frame
+    // and use normal filtering for both seeks and the capture probe.
+    if (control->job && !target) ctx->skip_loop_filter = AVDISCARD_ALL;
     // The decoder can align its backing planes beyond a single macroblock
     // (e.g. 3440 -> 3456). Keep allocation bounded and check visible size
     // independently on every decoded frame below.

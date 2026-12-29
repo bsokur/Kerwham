@@ -679,10 +679,20 @@ mod tests {
     }
 
     fn generated_video(replay: &mut Replay, quality: Quality, source: [u32; 2]) -> Test {
+        generated_video_with(replay, quality, source, |_, _| {})
+    }
+
+    fn generated_video_with(
+        replay: &mut Replay,
+        quality: Quality,
+        source: [u32; 2],
+        mut edit: impl FnMut(i64, &mut Vec<u8>),
+    ) -> Test {
         let mut avc = Avc::default();
         let mut bytes = Vec::new();
         let mut frame = 0_i64;
-        hardware::synthetic_profile(quality, source, 2, None, |packet| {
+        hardware::synthetic_profile(quality, source, 2, None, |mut packet| {
+            edit(frame, &mut packet.bytes);
             avc.convert(&packet.bytes, &mut bytes)?;
             if frame == 0 {
                 replay.configure_video(KEY, &avc.config()?)?;
@@ -694,6 +704,55 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(frame, 2 * i64::from(quality.fps()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 on the capture adapter"]
+    fn damaged_slice_fails_sequential_decode_before_publication() -> Test {
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], [None; 3])?,
+            Policy::new(15, 0)?,
+        )?;
+        // Damage a predicted picture before the second GOP. Preserve its
+        // header and let Avc write a valid length for the shortened NAL.
+        let mut damaged = false;
+        generated_video_with(&mut replay, Quality::Standard, [1920, 1080], |i, unit| {
+            if !damaged
+                && (5..30).contains(&i)
+                && let Some(start) = unit
+                    .windows(4)
+                    .position(|b| matches!(b, [0, 0, 1, n] if n & 31 == 1))
+                && unit.len() > start + 3 + 32
+            {
+                unit.truncate(start + 3 + 16);
+                damaged = true;
+            }
+        })?;
+        assert!(damaged);
+        let id = replay.request(Save::Video, Time(2 * SECOND), Duration::ZERO)?;
+        let mut job = replay.seal(Duration::ZERO)?;
+        let dir = std::env::temp_dir().join(format!("kerwham-damaged-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = save(&dir, &mut job);
+        drop(job);
+        assert!(
+            matches!(
+                result,
+                Err(Error::Mux(mux::Error::Native(
+                    "full H.264 decode or timing",
+                    _
+                )))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            replay.take_receipt().map(|r| (r.id(), r.outcome())),
+            Some((id, Outcome::Failed))
+        );
+        assert_eq!(replay.pinned_bytes(), 0);
+        fs::remove_dir(dir)?;
         Ok(())
     }
 
