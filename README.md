@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1">Download beta</a> ·
+  <a href="https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.2">Download beta</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#choose-an-audio-mode">Audio</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -39,12 +39,12 @@ Save a play **after it happens**. Kerwham keeps a rolling replay of your game in
 
 You’ll need **Windows 11 x64**, Windows media features, a GPU with hardware H.264 encoding and a visible SDR game window. Recording and editing work offline.
 
-**[Download Kerwham 0.1.0-beta.1 for Windows](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1)** · [What changed](CHANGELOG.md) · [Tested hardware](docs/compatibility.md) · [Update or roll back](docs/player-guide.md#updates-and-rollback)
+**[Download Kerwham 0.1.0-beta.2 for Windows](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.2)** · [What changed](CHANGELOG.md) · [Tested hardware](docs/compatibility.md) · [Update or roll back](docs/player-guide.md#updates-and-rollback)
 
 This beta is unsigned. [Check your download](docs/player-guide.md#check-your-download) before running it. Setup downloads and verifies about 60 MiB of media tools once.
 
-- **[Windows installer](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.1/KerwhamSetup.exe)** — Run `KerwhamSetup.exe` and open Kerwham from Start.
-- **[Portable ZIP](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.1/Kerwham-0.1.0-beta.1-x64-72d62acd79.zip)** — Extract the whole folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
+- **[Windows installer](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.2/KerwhamSetup.exe)** — Uninstall the previous beta first. Run `KerwhamSetup.exe` and open Kerwham from Start.
+- **[Portable ZIP](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.2/Kerwham-0.1.0-beta.2-x64-5dc79aaf86.zip)** — Extract everything into a new folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
 - **Source code** — [Build the Windows app](#build) with Rust.
 
 **Trying the beta?** The [tester guide](docs/beta-feedback.md) walks you through a first replay and an optional performance check. [Report a bug, slowdown or suggestion](https://github.com/bsokur/Kerwham/issues/new/choose). Successful tests on new hardware help too. Keep sensitive details out of public issues and follow the [security guide](SECURITY.md).

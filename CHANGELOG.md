@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-beta.2 · 29 December 2026
+
+- **Automatic recording resumes after Alt+Tab.** If your game minimizes, Kerwham stops all inputs and clears unsaved history. Bring the same game window back to start a fresh replay. This works in **Approved games** and **All detected games**. Manually selected windows still require the picker.
+- **Manual pauses stay paused.** Either pause control cancels a pending restart. Choose **Games → Resume automatic detection** when you're ready.
+- [Beta feedback and issue forms](docs/beta-feedback.md) now cover bugs, performance and hardware compatibility.
+
+[Download beta.2](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.2) and read the [update instructions](docs/player-guide.md#updates-and-rollback). Uninstall an installed beta before running the new installer. Extract the portable ZIP to a fresh folder. Both downloads are unsigned.
+
 ## 0.1.0-beta.1 · 29 December 2026
 
 The [first public beta](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1) is available for Windows 11 x64. The installer and portable ZIP are unsigned. See the [download checks](docs/player-guide.md#check-your-download) and [open verification work](evidence/M5.md#remaining-release-checks).
