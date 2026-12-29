@@ -10,6 +10,7 @@ use std::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
+mod f8;
 mod standard;
 
 fn decode(
@@ -85,6 +86,7 @@ enum Workload {
     Quick,
     Automatic,
     FullBuffer,
+    F8(u16),
 }
 
 fn preset(
@@ -98,8 +100,13 @@ fn preset(
     let source = child.source()?;
     let automatic = matches!(workload, Workload::Automatic);
     let full = matches!(workload, Workload::FullBuffer);
-    let history = if full { "120" } else { "15" };
-    let mut options = Options::parse(["--history", history].into_iter().map(Into::into))?;
+    let video_only_requests = matches!(workload, Workload::F8(_));
+    let (history, timeout) = match workload {
+        Workload::Quick | Workload::Automatic => (15, 60),
+        Workload::FullBuffer => (120, 2400),
+        Workload::F8(seconds) => (seconds, 420),
+    };
+    let mut options = Options::parse(["--history".into(), history.to_string().into()].into_iter())?;
     options.quality = quality;
     options.automatic = automatic;
     assert_eq!(options.enabled, [true, false, false]);
@@ -116,7 +123,8 @@ fn preset(
     let mut peak_pinned = 0;
     let mut trace = Trace::default();
     let mut standard = standard::Trace::default();
-    let audio = |i: usize| (i % 2 == 1) ^ (quality == Quality::Economy);
+    let mut video = f8::Trace::default();
+    let audio = |i: usize| !video_only_requests && ((i % 2 == 1) ^ (quality == Quality::Economy));
     let run = session.record(&source, None, |s| {
         let elapsed = started.get_or_insert_with(Instant::now).elapsed();
         if automatic {
@@ -125,8 +133,11 @@ fn preset(
         if full {
             standard.sample(elapsed, s)?;
         }
+        if video_only_requests {
+            video.sample(elapsed, s)?;
+        }
         peak_pinned = peak_pinned.max(s.replay.pinned_bytes());
-        if elapsed > Duration::from_secs(if full { 2400 } else { 60 }) {
+        if elapsed > Duration::from_secs(timeout) {
             return Err(Error::Clock);
         }
         if let Some(posted) = sent {
@@ -138,12 +149,17 @@ fn preset(
                 if full {
                     standard.receipt(elapsed, completed, latency)?;
                 }
+                if video_only_requests {
+                    video.receipt(elapsed, s, latency)?;
+                }
                 completed += 1;
                 sent = None;
                 if completed == count {
                     return Err(Error::Cancelled);
                 }
-            } else if posted.elapsed() > Duration::from_secs(if full { 90 } else { 6 }) {
+            } else if posted.elapsed()
+                > Duration::from_secs(if full || video_only_requests { 90 } else { 6 })
+            {
                 return Err(Error::Writer);
             }
         }
@@ -151,6 +167,7 @@ fn preset(
         if sent.is_none()
             && elapsed.as_secs() >= warmup + completed as u64
             && (!full || standard.ready(elapsed, s)?)
+            && (!video_only_requests || video.ready(elapsed, s)?)
         {
             let posted = Instant::now();
             if bridge.save(audio(completed), false, options.quality.fps()) {
