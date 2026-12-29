@@ -21,7 +21,12 @@ unsafe extern "C" {
         mbps: u32,
         out: *mut *mut c_void,
     ) -> i32;
-    fn kw_display_acquire(enc: *mut c_void, slot: *mut u32, texture: *mut *mut c_void) -> i32;
+    fn kw_display_acquire(
+        enc: *mut c_void,
+        requested: u32,
+        slot: *mut u32,
+        texture: *mut *mut c_void,
+    ) -> i32;
     fn kw_display_submit(enc: *mut c_void, slot: u32, pts: i64, idr: i32) -> i32;
     fn kw_display_poll(
         enc: *mut c_void,
@@ -52,6 +57,10 @@ pub(crate) struct Input {
 }
 
 impl Input {
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
     pub(crate) fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
     }
@@ -114,6 +123,15 @@ impl Encoder {
     }
 
     pub(crate) fn acquire(&mut self) -> Result<Option<Input>> {
+        self.acquire_slot(None)
+    }
+
+    /// Heartbeats can reuse a converted image only after the exact slot is
+    /// released by the encoder and its GPU completion fence has advanced.
+    pub(crate) fn acquire_slot(&mut self, requested: Option<u32>) -> Result<Option<Input>> {
+        if requested.is_some_and(|i| i >= SLOTS) {
+            return Err(Error::Invalid("Invalid display cache index"));
+        }
         if self.state != State::Encoding {
             return Err(Error::Invalid("Acquisition after end of stream"));
         }
@@ -124,7 +142,14 @@ impl Encoder {
         let mut raw = ptr::null_mut();
         // SAFETY: one live MTA owner and exclusive scratch outputs. Only
         // readiness transfers an AddRef. No native slot is reserved until submit.
-        match unsafe { kw_display_acquire(self.owner.0.as_ptr(), &mut slot, &mut raw) } {
+        match unsafe {
+            kw_display_acquire(
+                self.owner.0.as_ptr(),
+                requested.unwrap_or(SLOTS),
+                &mut slot,
+                &mut raw,
+            )
+        } {
             0 => return Ok(None),
             1 if !raw.is_null() => {}
             code if code < 0 => return Err(Error::DisplayGpu("input", code)),
@@ -133,7 +158,7 @@ impl Encoder {
         // SAFETY: exactly one transferred ID3D11Texture2D reference, including
         // when slot validation fails and this local immediately releases it.
         let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
-        if slot >= SLOTS {
+        if slot >= SLOTS || requested.is_some_and(|i| i != slot) {
             return Err(Error::Invalid("Invalid display texture slot"));
         }
         self.peak = self.peak.max(self.queued() as u32 + 1);

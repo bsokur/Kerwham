@@ -188,8 +188,12 @@ extern "C" int kw_display_open(ID3D11Device *device, uint32_t w, uint32_t h,
     return 0;
 }
 
-extern "C" int kw_display_acquire(Display *e, uint32_t *index, ID3D11Texture2D **image) noexcept {
+// requested == slots selects any free input. A heartbeat must reacquire
+// its own slot and pass the identical ownership and fence checks.
+extern "C" int kw_display_acquire(Display *e, uint32_t requested,
+        uint32_t *index, ID3D11Texture2D **image) noexcept {
     for (uint32_t i = 0; i < slots; ++i) {
+        if (requested != slots && requested != i) continue;
         auto& slot = e->inputs[i];
         if (slot.ready->GetCompletedValue() == UINT64_MAX) return -13;
         if (!slot.available()) continue;

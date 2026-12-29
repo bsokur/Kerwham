@@ -42,6 +42,17 @@ fn presentation_delay(pts: i64, now: i64, fps: u32) -> Result<Option<Duration>, 
     ))
 }
 
+// Direct conversion already queued the GPU work and released the WGC frame.
+// In the 60 Hz display path, let presentation finish before waking the
+// encode queue. Derive one deadline from the original PTS so retries cannot
+// accumulate delays. Late frames, static refreshes and BGRA stay immediate.
+fn display_delay(pts: i64, now: i64, prepared: bool, fps: u32) -> Option<Duration> {
+    const OFFSET: i64 = 4 * SECOND / 1000;
+    let elapsed = now.saturating_sub(pts);
+    (prepared && fps == 60 && (0..OFFSET).contains(&elapsed))
+        .then(|| Duration::from_nanos((OFFSET - elapsed) as u64 * 100))
+}
+
 // Count eligible raw updates only. Pacing drops and static heartbeats
 // are not failed attempts to submit a new image.
 #[derive(Default)]
@@ -131,17 +142,21 @@ impl Cadence {
         self.stale_since = None;
         self.arrival = Some(now);
         self.observed = Some(pts);
+        Ok(self.eligible(pts))
+    }
+
+    fn eligible(&self, pts: i64) -> bool {
         // An initial WGC snapshot can predate the session. Keep the owned
         // pixels for a validated static heartbeat but never backdate capture.
         // A real update in flight across a heartbeat can also predate it.
         if pts < self.started || self.last.is_some_and(|last| pts <= last) {
-            return Ok(false);
+            return false;
         }
         // Preserve the original half-60 Hz jitter allowance at either rate.
         // Half a 30 Hz period could admit two adjacent 60 Hz source frames.
         // Round down to whole QPC ticks and never bank unused credit.
         let earliest = i128::from(pts) + i128::from(SECOND / 120);
-        Ok(earliest * i128::from(self.fps) >= self.due)
+        earliest * i128::from(self.fps) >= self.due
     }
 
     fn heartbeat(&self, now: i64, request: Option<i64>) -> bool {
@@ -213,6 +228,7 @@ pub(crate) fn run(
         let mut clock = Cadence::new(crate::qpc()?, quality.fps());
         let mut sent: Option<Instant> = None;
         let mut deferred = None;
+        let mut picture = capture::Picture::default();
         #[cfg(test)]
         let mut next_sample = 0;
         #[cfg(test)]
@@ -270,13 +286,16 @@ pub(crate) fn run(
             let update = match deferred.take() {
                 Some(pts) => Some(pts),
                 None => capture::remember_next(
-                    source, pool, gate, capture.size, &mut converter, clock.observed,
+                    source, pool, gate, capture.size,
+                    |pts, texture| picture.remember(&mut encoder, &mut converter, texture, clock.eligible(pts)),
+                    clock.observed,
                 )?,
             };
             let now = crate::qpc()?;
             clock.check_progress(now)?;
             if let Some(pts) = update {
-                if let Some(delay) = presentation_delay(pts, now, clock.fps)? {
+                if let Some(delay) = presentation_delay(pts, now, clock.fps)?
+                    .or_else(|| display_delay(pts, now, picture.prepared(), clock.fps)) {
                     deferred = Some(pts);
                     // A new image cannot replace this one until presentation.
                     std::thread::sleep(delay);
@@ -301,14 +320,13 @@ pub(crate) fn run(
                     return Err(Error::Size);
                 }
             }
-            let Some(input) = encoder.acquire()? else {
+            let Some(input) = picture.input(&mut encoder, &mut converter)? else {
                 if update.is_some() {
                     stats.skips += 1;
                 }
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             };
-            converter.convert(input.texture(), input.subresource())?;
             source.check()?;
             capture::check(gate)?;
             let pts = if let Some(pts) = update {
@@ -355,6 +373,33 @@ mod tests {
         assert!(!load.advance(5 * step - 1, 377, 23));
         assert!(load.advance(5 * step, 377, 23));
         assert!(!load.advance(6 * step, 471, 29));
+    }
+
+    #[test]
+    fn display_submission_uses_one_deadline_and_keeps_source_time() -> Result<(), Error> {
+        let pts = SECOND;
+        let mut clock = Cadence::new(pts, 60);
+        assert_eq!(
+            display_delay(pts, pts, true, 60),
+            Some(Duration::from_millis(4))
+        );
+        assert_eq!(
+            display_delay(pts, pts + 35_000, true, 60),
+            Some(Duration::from_micros(500))
+        );
+        for now in [pts + 40_000, pts + SECOND, i64::MAX] {
+            assert_eq!(display_delay(pts, now, true, 60), None);
+        }
+        assert_eq!(display_delay(pts, pts, true, 30), None);
+        assert_eq!(display_delay(pts, pts, false, 60), None);
+        assert!(!clock.eligible(pts - 1));
+        assert!(clock.eligible(pts));
+        assert!(clock.update(pts, pts + 40_000)?);
+        let encoded = clock.submit(pts)?;
+        assert_eq!(clock.absolute(encoded)?, pts);
+        assert!(!clock.eligible(pts + 10_000));
+        assert!(clock.eligible(pts + SECOND / 60));
+        Ok(())
     }
 
     #[test]

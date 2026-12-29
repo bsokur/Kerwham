@@ -138,3 +138,80 @@ impl Encoder {
         }
     }
 }
+
+/// The most recent valid image is either the converter's BGRA snapshot or
+/// one of the three display encoder slots. The initial input lease can span
+/// a scheduled presentation wait. No capture frame or input view escapes.
+#[derive(Default)]
+pub(crate) enum Picture {
+    #[default]
+    Bgra,
+    Display {
+        slot: u32,
+        prepared: Option<display::Input>,
+    },
+}
+
+impl Picture {
+    pub(crate) fn prepared(&self) -> bool {
+        matches!(
+            self,
+            Self::Display {
+                prepared: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn remember(
+        &mut self,
+        encoder: &mut Encoder,
+        converter: &mut crate::gpu::Converter,
+        texture: &ID3D11Texture2D,
+        eligible: bool,
+    ) -> Result<(), crate::Error> {
+        *self = Self::Bgra;
+        if eligible
+            && let Encoder::Display(display) = encoder
+            && let Some(input) = display.acquire()?
+        {
+            if converter.direct_or_remember(texture, input.texture())? {
+                *self = Self::Display {
+                    slot: input.slot(),
+                    prepared: Some(input),
+                };
+            }
+            return Ok(());
+        }
+        // Preserve a paced image for a future heartbeat even if no encoder
+        // input was available.
+        converter.remember(texture)
+    }
+
+    pub(crate) fn input(
+        &mut self,
+        encoder: &mut Encoder,
+        converter: &mut crate::gpu::Converter,
+    ) -> Result<Option<Input>, crate::Error> {
+        match self {
+            Self::Bgra => {
+                let Some(input) = encoder.acquire()? else {
+                    return Ok(None);
+                };
+                converter.convert(input.texture(), input.subresource())?;
+                Ok(Some(input))
+            }
+            Self::Display { slot, prepared } => {
+                if let Some(input) = prepared.take() {
+                    return Ok(Some(Input::Display(input)));
+                }
+                // The slot is immutable until FFmpeg and its fence both
+                // release it. A different slot could contain an older frame.
+                let Encoder::Display(display) = encoder else {
+                    return Err(crate::Error::Device);
+                };
+                Ok(display.acquire_slot(Some(*slot))?.map(Input::Display))
+            }
+        }
+    }
+}

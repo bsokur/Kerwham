@@ -2,7 +2,7 @@
 //! Callbacks only signal the gate. They never enter D3D or retain a frame.
 mod retire;
 mod video;
-pub(crate) use video::Encoder;
+pub(crate) use video::{Encoder, Picture};
 
 use crate::{
     Error, encoder,
@@ -140,7 +140,7 @@ pub(crate) fn remember_next(
     pool: &Direct3D11CaptureFramePool,
     gate: &Gate,
     size: SizeInt32,
-    converter: &mut Converter,
+    remember: impl FnOnce(i64, &ID3D11Texture2D) -> Result<(), Error>,
     observed: Option<i64>,
 ) -> Result<Option<i64>, Error> {
     let Some(frame) = Frame::next(pool)? else {
@@ -150,7 +150,7 @@ pub(crate) fn remember_next(
     check(gate)?;
     let timestamp = frame.0.SystemRelativeTime()?.Duration;
     if crate::timing::newer_frame(timestamp, observed) {
-        converter.remember(&surface(&frame, size)?)?;
+        remember(timestamp, &surface(&frame, size)?)?;
     } else if frame.0.ContentSize()? != size {
         return Err(Error::Size);
     }

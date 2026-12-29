@@ -44,15 +44,15 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
-**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, moving replay to the integrated GPU that drives the screen recovered **5.2 game FPS** in two short rounds. Video-only replay targeted 1080p60 at 10 Mb/s throughout.
+**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, the updated [display GPU path](#recording-quality) reduced the extra time taken by the slowest frames. In three short rounds the median increase in p99 frame time fell from **13.41% to 1.85%**. Both versions used the integrated Radeon for video-only replay at 1080p60 and 10 Mb/s.
 
 | Replay | Game FPS | FPS loss vs off | p99 frame time increase | Fresh recording frames/s |
 | :--- | ---: | ---: | ---: | ---: |
-| Off | 71.68 | — | — | — |
-| Default · RX 6800M | 64.66 | 9.65% | 12.16% | 59.94 |
-| [Use display GPU](#recording-quality) · integrated Radeon | **69.87** | **2.33%** | 11.31% | 59.91 |
+| Off | 87.47 | — | — | — |
+| Display GPU · before | 84.93 | 3.28% | 13.41% | 59.96 |
+| Display GPU · now | **86.65** | **0.61%** | **1.85%** | 59.93 |
 
-Game FPS counts submissions. Percentages are medians of paired changes. The display GPU used more memory and still missed the 5% p99 target. See the [Squad report](evidence/Squad.md) for individual runs, recording quality and limits.
+Game FPS counts submissions. Percentages are medians of changes against capture off in each round. The optimized path met both game-impact targets in this short test. Full-buffer play with audio remains unverified. See the [Squad report](evidence/Squad.md) for individual results, quality checks and the [earlier GPU comparison](evidence/Squad.md#full-video-replay).
 
 **F8 saves with the current writer.** On a Ryzen 9 5900HX and Radeon RX 6800M, Kerwham recorded a generated 2560 × 1440 window at 1080p60 and 10 Mb/s with silent game audio. Save time includes writing, verifying and publishing the MP4 while recording continues.
 

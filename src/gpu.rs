@@ -153,8 +153,8 @@ impl Converter {
                 return Err(Error::Device);
             }
             let processor = video.CreateVideoProcessor(&formats, 0)?;
-            // The source view always addresses our own BGRA target. Only
-            // the pixels change between capture updates and heartbeats.
+            // The reusable input view serves the BGRA path. Direct replay
+            // creates a temporary view valid only inside one WGC lease.
             let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 ..Default::default()
@@ -210,6 +210,12 @@ impl Converter {
     /// A new frame replaces the cache, including on a paced update.
     pub(crate) fn remember(&mut self, src: &ID3D11Texture2D) -> Result<(), Error> {
         self.initialized = false;
+        self.validate_source(src)?;
+        self.copy_source(src);
+        Ok(())
+    }
+
+    fn validate_source(&self, src: &ID3D11Texture2D) -> Result<D3D11_TEXTURE2D_DESC, Error> {
         let mut a = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: exclusive descriptor and live source on the media MTA.
         // GetDevice returns an owned COM reference released here.
@@ -226,6 +232,10 @@ impl Converter {
         {
             return Err(Error::Size);
         }
+        Ok(a)
+    }
+
+    fn copy_source(&mut self, src: &ID3D11Texture2D) {
         let rect = D3D11_BOX {
             right: self.input.0,
             bottom: self.input.1,
@@ -240,15 +250,67 @@ impl Converter {
                 .CopySubresourceRegion(&self.bgra, 0, 0, 0, 0, src, 0, Some(&rect));
         }
         self.initialized = true;
-        Ok(())
     }
 
-    /// Convert the latest owned image into a newly leased NV12 slice.
-    /// A static heartbeat never borrows a previously submitted encoder input.
+    /// Convert an eligible capture frame into a free display-encoder slot
+    /// while its WGC lease is live. False means we cached BGRA instead.
+    pub(crate) fn direct_or_remember(
+        &mut self,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+    ) -> Result<bool, Error> {
+        self.initialized = false;
+        let desc = self.validate_source(src)?;
+        if desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32 == 0
+            || desc.ArraySize != 1
+            || desc.MipLevels != 1
+            || desc.Usage != D3D11_USAGE_DEFAULT
+            || (desc.Width, desc.Height) != self.input
+        {
+            self.copy_source(src);
+            return Ok(false);
+        }
+        let read = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut view = None;
+        // SAFETY: the validated source is on this processor's device and
+        // stays checked out until the view is released below.
+        if let Err(err) = unsafe {
+            self.video
+                .CreateVideoProcessorInputView(src, &self.formats, &read, Some(&mut view))
+        } {
+            if err.code() == windows::Win32::Foundation::E_INVALIDARG {
+                self.copy_source(src);
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(view.ok_or(Error::Device)?)),
+            ..Default::default()
+        };
+        let result = self.process(dst, 0, &stream);
+        drop(stream.pInputSurface.take());
+        result.map(|()| true)
+    }
+
+    /// Convert the latest owned BGRA image into a newly leased NV12 slice.
     pub(crate) fn convert(&mut self, dst: &ID3D11Texture2D, slice: u32) -> Result<(), Error> {
         if !self.initialized {
             return Err(Error::Device);
         }
+        self.process(dst, slice, &self.stream)
+    }
+
+    fn process(
+        &self,
+        dst: &ID3D11Texture2D,
+        slice: u32,
+        stream: &D3D11_VIDEO_PROCESSOR_STREAM,
+    ) -> Result<(), Error> {
         let mut b = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: the caller owns the output lease through the blit.
         // The local descriptor and returned device references do not escape.
@@ -299,7 +361,7 @@ impl Converter {
                 &self.processor,
                 &output,
                 0,
-                std::slice::from_ref(&self.stream),
+                std::slice::from_ref(stream),
             )?;
         }
         Ok(())
@@ -341,6 +403,19 @@ mod tests {
             },
             Profile::DIAGNOSTIC,
         )?;
+        let texture = fixture_texture(device, D3D11_BIND_SHADER_RESOURCE)?;
+        assert!(matches!(
+            converter.convert(&target(device)?, 0),
+            Err(Error::Device)
+        ));
+        converter.blit(&texture, &target(device)?, 0)?;
+        Ok(converter)
+    }
+
+    fn fixture_texture(
+        device: &ID3D11Device,
+        bind: D3D11_BIND_FLAG,
+    ) -> Result<ID3D11Texture2D, Error> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 640,
             Height: 480,
@@ -351,7 +426,7 @@ mod tests {
                 Count: 1,
                 Quality: 0,
             },
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: bind.0 as u32,
             ..Default::default()
         };
         let mut texture = None;
@@ -363,12 +438,7 @@ mod tests {
         };
         // SAFETY: single initialized BGRA plane with matching dimensions and pitch.
         unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
-        assert!(matches!(
-            converter.convert(&target(device)?, 0),
-            Err(Error::Device)
-        ));
-        converter.blit(&texture.ok_or(Error::Device)?, &target(device)?, 0)?;
-        Ok(converter)
+        texture.ok_or(Error::Device)
     }
 
     #[test]
@@ -412,11 +482,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "generated window selects the SDR display adapter for hardware D3D12 AVC"]
+    fn display_adapter_releases_the_cached_slot_for_heartbeats() -> Result<(), Error> {
+        let _mta = crate::initialize()?;
+        let child = crate::fixture_window::Window::silent_motion()?;
+        let source = child.source()?;
+        let (_capture, converter, encoder) =
+            crate::capture::setup(&source, Profile::DIAGNOSTIC, true)?;
+        check_heartbeats(&converter.device, encoder)
+    }
+
+    #[test]
     #[ignore = "requires D3D12 hardware AVC on the high-performance adapter"]
     fn shared_inputs_survive_heartbeats_and_drain() -> Result<(), Error> {
         let _mta = crate::initialize()?;
         let device = crate::capture::device()?;
         let mut encoder = crate::encoder::display::Encoder::new(&device, Profile::DIAGNOSTIC)?;
+        assert!(encoder.acquire_slot(Some(3)).is_err());
+        let last = encoder.acquire_slot(Some(2))?.ok_or(Error::Device)?;
+        assert_eq!(last.slot(), 2);
+        drop(last);
         let unused = encoder.acquire()?.ok_or(Error::Device)?;
         assert!(encoder.acquire()?.is_none());
         assert!(encoder.begin_drain().is_err());
@@ -432,6 +517,26 @@ mod tests {
         use std::time::{Duration, Instant};
         let mut converter = cached_fixture(device)?;
         let result = (|| {
+            let mut picture = crate::capture::Picture::default();
+            if matches!(encoder, crate::capture::Encoder::Display(_)) {
+                let src = fixture_texture(device, D3D11_BIND_RENDER_TARGET)?;
+                picture.remember(&mut encoder, &mut converter, &src, true)?;
+                assert!(picture.prepared());
+                // Replacing an unsubmitted direct image must release its lease.
+                picture.remember(&mut encoder, &mut converter, &src, false)?;
+                assert!(!picture.prepared() && encoder.has_input_credit());
+                let shader = fixture_texture(device, D3D11_BIND_SHADER_RESOURCE)?;
+                picture.remember(&mut encoder, &mut converter, &shader, true)?;
+                assert!(!picture.prepared() && encoder.has_input_credit());
+                drop(
+                    picture
+                        .input(&mut encoder, &mut converter)?
+                        .ok_or(Error::Device)?,
+                );
+                picture.remember(&mut encoder, &mut converter, &src, true)?;
+                assert!(picture.prepared());
+                // Both temporary source textures die before the first submit.
+            }
             let mut avc = Avc::default();
             let mut scratch = Vec::new();
             let mut compressed = crate::encoder::Packet::default();
@@ -462,9 +567,9 @@ mod tests {
                     received += 1;
                 }
                 if sent < 182
-                    && let Some(input) = encoder.acquire()?
+                    && let Some(input) = picture.input(&mut encoder, &mut converter)?
                 {
-                    converter.convert(input.texture(), input.subresource())?;
+                    assert!(!picture.prepared());
                     encoder.heartbeat(input, pts(sent))?;
                     sent += 1;
                     if sent == 182 {

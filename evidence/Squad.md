@@ -1,6 +1,57 @@
 # Squad game impact
 
-**Improved · 29 December 2026 · p99 target missed.** Keeping capture, conversion and encoding on the GPU driving the laptop screen recovered 5.21 submitted FPS. The [game-impact targets](../docs/10-budgets.md) are below 3% median FPS loss and at most 5% higher p99 frame time. Two short rounds met the first target. Tail latency varied too much to claim smoother play. The new path is opt-in.
+**Short test passed · 29 December 2026.** On this hybrid laptop, the updated display GPU recorder stayed below the [game-impact limits](../docs/10-budgets.md) in all three paired Squad training rounds. The slowest 1% of submissions still vary. These short, video-only tests leave the full Standard workload open.
+
+## Frame-time investigation
+
+The baseline for this comparison is `250159d` with **Use display GPU** already enabled. Both versions captured the same 1920 × 1080 SDR window on the integrated Radeon. Both used D3D12 H.264 Main at 60 fps, 10 Mb/s, a one-second GOP, limited Rec.709 NV12 and no B-frames. Squad ran on the RX 6800M. See [method and limits](#method-and-limits) for the machine and timing method.
+
+| Path | Game FPS | FPS loss | p99 by round (ms) | Median p99 increase | Fresh inputs/s |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Capture off | 87.47 | — | 13.24 / 12.86 / 13.13 | — | — |
+| Previous display GPU | 84.93 | 3.28% | 15.01 / 15.39 / 13.89 | 13.41% | 59.96 |
+| Delayed submission alone | 83.86 | 2.20% | 15.04 / 13.32 / 17.99 | 13.63% | 59.94 |
+| Direct conversion alone | 86.00 | 0.83% | 13.39 / 13.06 / 15.61 | 1.60% | 59.94 |
+| **Direct conversion with offset** | **86.65** | **0.61%** | **13.48 / 12.72 / 13.72** | **1.85%** | **59.93** |
+
+**Why this change.** The original path copied a full BGRA image and then converted it at presentation time. The direct path asks the video processor to read the WGC texture while the frame is still valid. This avoids one 8,294,400-byte copy per eligible 1080p frame and lets conversion start earlier. The byte count describes the image size. DRAM traffic was unmeasured. The display encoder gets the same NV12 format and original timestamps. On 60 fps direct input the scheduler targets four milliseconds after presentation for the encoder submission. Late frames continue immediately. The [GPU lifetime rules](../docs/05-windows.md#display-gpu-for-live-replay) cover slot reuse and fallback.
+
+Direct conversion alone produced the lowest median p99 increase, but missed the 5% target in the third round (+18.86%). Direct conversion with the offset stayed within it in all three (+1.85%, −1.09%, +4.50%). Its p99 improved by 10.19%, 17.40% and 1.22% against the previous recorder. Two baseline intervals exceeded 20 ms and none did with the selected change. The observed maximum went from 22.09 to 17.00 ms. This supports reducing copy and scheduling contention. The traces cannot identify which GPU queue caused each slow frame.
+
+**Tradeoffs.** Both paths accepted 1,620 fresh inputs in the three samples, with no capacity skips, repeats or replay drops. Mean process CPU share was 0.90% before and 0.84% after. CPU rose from 0.80% to 0.96% in round three. End-of-window private working set samples ranged from 113–169 MiB before and 114–158 MiB after. Process reuse and driver allocations limit memory comparisons. For 1,617 completed packets per mode, median source timestamp to packet availability rose from 13.06 to 15.57 ms and p99 rose from 24.71 to 26.63 ms. This measures recorder latency. It does not measure input lag.
+
+**Other experiments.** In an initial forward/reverse screen (three seconds warmup and 13 measured per mode), delaying submission by three milliseconds for frames arriving less than 5.5 ms late reduced the p99 increase from 11.16% to 6.16%. Its results varied on retest. Setting WGC's minimum update interval to three milliseconds cut fresh inputs from 59.94 to 51.68/s despite zero capacity skips. The shipping path keeps the zero minimum. In the second test, the median baseline encoder call took 11.95 ms and the 27 submissions crossing whole-second timestamps took a median 22.77 ms. The presentation interval containing the start of each refresh reached at most 13.94 ms. Those periodic calls alone did not explain the long frames.
+
+**Collection.** Two disposable release builds recorded timing counters on the capture thread. The second rotated five modes in three rounds, with two seconds of warmup and nine measured per mode. See the chronological [windows](Squad.csv) under `Pacing` and `Blit`. Current denotes the previous display path in these two studies. Direct4 is the selected change. The comparison build applied the four-millisecond deadline to updates on that path. The final code limits it to directly prepared 60 fps pictures. A separate process collected only real-time DXGI Present start timestamps for the foreground game. The two traces each had one chain and no reported loss. An independent calculation reproduced the interval counts, spans and nearest-rank p99 values in all 23 windows. No game clips or audio were saved. There were no concurrent builds. Each replay had a 15-second history limit and was still filling. The [offline calculation](#recalculate-the-results) is reproducible. Repeating the live run requires the same scene and equivalent instrumentation.
+
+### Quality and focused checks
+
+A temporary harness fed the live display GPU path from the [numbered D3D11 scene](../tools/motion.cpp). One run forced the old BGRA path. The second used direct conversion on every submitted picture. The fixture omitted the first packet at or beyond the 30-second cutoff. [MP4 verification](../tools/Verify-M0.ps1) and [marker checks](../tools/M0-Motion.ps1) gave the following results.
+
+| Check | BGRA copy | Direct with offset |
+| --- | ---: | ---: |
+| Duration | 30.000 s | 30.000 s |
+| Decoded frames | 1,799 | 1,799 |
+| Missing / duplicate IDs / unmatched steps | 0 / 0 / 0 | 0 / 0 / 0 |
+| Measured bitrate | 9.983 Mb/s | 9.980 Mb/s |
+| IDRs / maximum gap | 30 / 1.00105 s | 30 / 1.00104 s |
+| Longest frame step | 16.687 ms | 16.687 ms |
+
+Both streams started with IDR, had equal PTS and DTS, decoded without errors and passed seeks at 15 and 29 seconds. The fixture had a visible 32-pixel strip and produced no per-ID DXGI frame statistics. The marker check compares successfully submitted IDs.
+
+On 60 evenly spaced matches among 1,788 common frame IDs, aggregate PSNR was 42.85 → 42.94 dB and mean SSIM was 0.99049 → 0.99062. The reference was the same shader rendered offscreen and converted to limited Rec.709 4:2:0. Fourteen individual frames scored lower on PSNR and 32 on SSIM. The runs started on different IDs, placing the same scenes at different points in their GOPs. The small differences suggest similar quality on this pattern. They cannot establish identical pixels or equivalent quality for every game.
+
+The release test source tree was `0001bfe8b7a0bb93241b09106a4dd9f73927ce5f` (verify with `git rev-parse HEAD:src` at this change). The temporary numbered-video build preceded the final fallback cleanup and regression tests. On the integrated source, 154 regular recorder tests, five native GPU/shutdown checks and the display GPU replay check passed. The native checks included reacquiring the last slot for 182 independent heartbeats on both Radeon adapters, releasing an unsubmitted lease, and switching between renderable, paced and shader-only inputs. The replay check decoded a generated 15.983 s F8 MP4 and 14.976 s F9 M4A with silent process audio. Its 1,488 video inputs had zero capacity skips. Run from the repository root on an SDR desktop with the [pinned SDK](../README.md).
+
+```powershell
+cargo test --locked --offline --release --bin kerwham -- --test-threads=1
+cargo test --locked --offline --release --bin kerwham -- --ignored --test-threads=1 gpu::tests:: capture::retire::tests::synchronous_send_during_close_cannot_block_the_owner
+cargo test --locked --offline --release --bin kerwham -- --ignored --exact live::m3_tests::display_gpu_preserves_video_and_sound_replays --nocapture --test-threads=1
+```
+
+## Earlier adapter investigation
+
+The original display GPU experiment recovered 5.21 submitted FPS but missed the p99 target. The following results are from that earlier comparison and use different control runs.
 
 ## Isolating the adapter cost
 
@@ -49,7 +100,7 @@ A temporary fixture used the [numbered D3D11 scene](../tools/motion.cpp) with a 
 
 **Final encoder recheck.** A disposable copy enabled the integrated Display path in the numbered fixture after the lifetime and format checks. All 1,798 admitted frames decoded in 30.000 s at 9.972 Mb/s. There were zero missing IDs, duplicates, capacity skips or decode errors, one unmatched timing step and a 33.368 ms longest step. Both seeks passed. PTS equaled DTS, the first slice was IDR and the 30 IDRs had a maximum gap of 1.00105 s. Resampling 60 of 1,753 IDs shared with Current gave 39.91 → 42.92 dB PSNR and 0.9864 → 0.9906 mean SSIM. One frame had lower SSIM.
 
-## Integrated checks
+## Earlier integrated checks
 
 The game trial preceded the final Settings wiring, native lifetime and format checks. The source tree for the integrated tests is `4212a453e1093be0f5a249f55e6191935159b6ed` (`git rev-parse HEAD:src` at this change). The live harness and image comparison helpers were temporary. The following checks are in the repository.
 
@@ -122,7 +173,7 @@ From the repository root in PowerShell 7, run the [offline comparison](../tools/
 
 All tick fields use 100 ns. Span runs from first to last Present start. Wall covers the entire sampling window. P99 uses the nearest rank of the individual intervals. Pooled FPS divides total intervals by total span. Take the median of within-round percentage changes for each comparison, including the direct change vs Current. A ratio of the pooled rates gives a different statistic. Fresh inputs/s is the median of the per-window rates.
 
-An independent PowerShell calculation from the raw timestamps matched all 20 earlier interval counts, spans and p99 values. With the new display GPU and build overlap rows the script reproduced all 14 aggregate rows and a synthetic repeat/skip case. It rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts.
+The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 52 windows and 23 aggregate rows across six studies.
 
 ## Earlier focused checks on `6595fb3`
 
