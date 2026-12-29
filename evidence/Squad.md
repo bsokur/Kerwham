@@ -1,6 +1,79 @@
 # Squad game impact
 
-**29 December 2026 · recording cadence improved · game frame-time target missed.** The longest gap between fresh recording timestamps fell from 50.05 to 16.69 ms. The new build held 120 seconds throughout the full-buffer minute at 239.71 MB p95. Squad had fewer long frames overall, but its median paired p99 increase was 11.47%, above the [5% limit](../docs/10-budgets.md).
+**29 December 2026 · Both Squad targets missed.** The scheduling experiment cut the number of encoder polls by 18%, but game FPS still fell 2.87% and p99 frame time rose 6.16% in the available pairs. We dropped the scheduling change. The retained encoder changes passed generated hardware tests. Their effect in Squad remains unverified.
+
+## Squad performance targets
+
+This investigation aimed for **less than 2% median FPS loss and less than 5% median p99 increase** with the replay buffer full. The FPS goal is stricter than the [project budget](../docs/10-budgets.md). We kept the [same recording profile](#how-the-comparison-worked) as the previous run at `61064fd`. The RX 6800M ran Squad and the integrated Radeon recorded 1080p60 H.264 Main at 10 Mb/s, with one-second IDRs, no B-frames and limited-range Rec.709 NV12. The 120-second buffer held game audio, microphone and playback mix. Both new sessions kept media in RAM and saved counters only.
+
+### Choosing when to submit each frame
+
+The first live test used `61064fd` with a temporary switch for the delay between the Windows presentation timestamp and the target encoder submission. Capture stayed on and the same replay kept filling. After five seconds of warm-up, we used twelve 15-second blocks, omitting the first second of each from the comparison. The [raw windows](Squad-offsets.csv) give the exact order, spans and counters. These short blocks rank candidates within the run. They do not replace full-buffer verification.
+
+| Target delay | Pooled Squad FPS | Median window p99 | Longest recording gap | Fresh inputs in three windows |
+| --- | ---: | ---: | ---: | ---: |
+| 0 ms | 86.52 | 14.89 ms | 33.37 ms | 2,517 |
+| 2 ms | 85.88 | 14.06 ms | 16.69 ms | 2,517 |
+| **4 ms, existing** | **87.27** | **13.42 ms** | **16.69 ms** | **2,518** |
+| 7 ms | 85.89 | 14.75 ms | 16.69 ms | 2,517 |
+
+The original offset ranked first in both game metrics. No other offset went into the recorder. The first control contained 33 intervals longer than 20 ms with a p99 of 86.86 ms, compared with one such interval and 13.33 ms in the closing control. Both were capture-off windows. Comparing the timing variants against the slower control would overstate the benefit. No game, driver or power settings were changed.
+
+
+### Full replay experiment
+
+The second trial combined batched D3D12 transitions and a cached encoder type with a change to the live loop. That change serviced the coordinator once per poll and skipped the immediate extra iteration after receiving the only pending packet. It reduced poll calls from 61,368 to 50,183 in 185 seconds. Total time inside poll actually rose from 368 to 376 ms. Fewer calls did not establish a reduction in recorder CPU or game load.
+
+| Paired game impact | Previous run · TimingAfter | Experiment · Impact |
+| --- | ---: | ---: |
+| Seconds per window | 20 | 9 |
+| Pooled FPS, off / full | 89.42 / 86.83 | 88.93 / 86.38 |
+| Off p99 by window | 12.45 / 13.31 ms | 13.76 / 12.74 ms |
+| Full p99 by window | 14.01 / 14.70 ms | 14.12 / 13.97 ms |
+| Median FPS loss | 2.89% | 2.87% |
+| Median p99 rise | 11.47% | 6.16% |
+
+**The closing control was incomplete.** The recorder finished all 185 seconds, released its history and verified that no clips were saved. The original window then failed the foreground/identity guard after 12 of the planned 23 seconds with capture off. The harness exited with `Error::Identity`. The DXGI trace closed with 19,287 events, one swap chain and no reported loss. The final per-callback history summary was never printed.
+
+After the usual three-second settling period, nine seconds remained. For the [paired calculation](#recalculate-the-results) we shortened **all** six windows to nine seconds. Both controls use seconds 3–12. Filling uses 5–14 and 106–115. Full uses 125–134 and 176–185. The two full pairs lost 3.42% and 2.33% FPS. Their p99 changes were +2.64% and +9.67%. One longer pair was available as a cross-check. Over seconds 3–23 off and 125–145 full, FPS fell from 88.63 to 86.10 (2.86%) and p99 rose from 13.54 to 13.99 ms (3.38%). That pair alone cannot replace the missing closing comparison.
+
+### Recording continuity
+
+| Entire minute at seconds 125–185 | Previous run | Experiment |
+| --- | ---: | ---: |
+| Squad submissions/s | 87.08 | 86.43 |
+| Game p99 / maximum | 14.01 / 22.26 ms | 14.08 / 22.27 ms |
+| Game intervals over 20 ms | 2 | 3 |
+| Fresh video inputs / rate | 3,596 / 59.94 fps | 3,597 / 59.95 fps |
+| Longest recording timestamp step | 16.69 ms | 16.69 ms |
+| Skips / repeats / paced drops | 0 / 0 / 0 | 0 / 0 / 0 |
+| H.264 payload | 9.989 Mb/s | 9.990 Mb/s |
+| AAC packets per stream | 2,812 | 2,813 |
+| Private working set p95 / peak | 239.71 / 239.72 MB | 239.89 / 239.89 MB |
+| Private commit p95 | 285.81 MB | 285.84 MB |
+| Recorder CPU | 1.024% | 1.055% |
+
+The [60 one-second samples](Squad-full.csv) showed at least 120.877 s of coverage in the experiment. Every audio stream advanced in every sample. Maximum common lag was 94.08 ms. Shorter dips between readings are unknown. See [sample calculations](#sample-calculations). The full minute includes the middle of the run regardless of the shortened control. Absolute game p99 was slightly worse. A smaller percentage change across different-length pairs is weak evidence of a benefit.
+
+**At seconds 44–45, while filling**, the [stage counters](Squad-cadence.csv) show 87 game submissions, 80 capture notifications and 55 fresh recording inputs. The longest game interval was only 13.37 ms, but the capture loop went 111.49 ms between iterations. The oldest incoming timestamp was 99.44 ms old. Fresh recording timestamps jumped 100.10 ms. The longest encoder submission in that second was 0.95 ms. No capacity skip or intentional pacing explains the gap. The experiment moved empty coordinator calls outside the `PeakCoordinatorTicks` timer, leaving part of the loop unmeasured. The data cannot distinguish a delay there from thread scheduling or another stall. We rejected the live-loop change given the recording risk and the missed game targets.
+
+The full trace is one run per version, with different-length controls. The [offline data](Squad.csv) label the rejected combination `Impact`. The [stage data](Squad-cadence.csv) include both the intended 20-second replay windows and the shorter paired windows. The previous `TimingAfter` run and the new `Impact` run are separate from the offset trial. All game FPS figures measure application submissions. Neither visible gameplay latency nor perceptual quality can be established from these counters.
+
+### Retained changes and verification
+
+The retained code keeps the original coordinator order, polling schedule and 4 ms offset. The [display encoder](../src/encoder/display.rs) caches its backend at open and skips calls into native code when the single-output encoder is idle. It still polls pending work and native EOF during drain. The [D3D12 command list](../src/encoder/compact.h) records the same 17 transitions in three API calls per frame instead of 17. See [ownership rules](../docs/05-windows.md#display-gpu-for-live-replay). Media Foundation and the general FFmpeg path retain their polling behavior.
+
+We compared the previous build (A) and retained changes (B) using the [two-GOP hardware test](../src/gpu.rs) in release mode. Temporary instrumentation timed only `encoder.submit` with `Instant` and concatenated returned access units. Every run used the same fixed-color 640 × 480 BGRA fixture converted to 1080p. The [raw submission times](Squad-encoder.csv) are nanoseconds, one column per run in execution order. Exclude frame zero of every run for startup and pool the remaining 720 observations per version.
+
+| Generated fixture | A · 61064fd | B · retained |
+| --- | ---: | ---: |
+| Median submission | 132.6 µs | 130.0 µs |
+| Nearest-rank p95 | 207.6 µs | 199.3 µs |
+| Median whole loop, including waits | 580.04 ms | 580.40 ms |
+
+All 12 H.264 streams were byte-identical, 9,899 bytes each, SHA-256 `3ea1324b741bc1284f147936a8d5016a472db1ce1ce2cf2d97a969b3107d6f6a`. FFmpeg fully decoded the common stream and ffprobe counted 121 Main-profile 1920 × 1080 pictures with no B-frames. The small difference in CPU-side submission time does not demonstrate faster encoding or a Squad improvement. A full paired Squad run of B is still required.
+
+The [release checks below](#focused-checks) passed on staged source tree `901bcd756c50677c301ef59ed5e7e1d481736ea5`. They covered 154 regular recorder tests, 69 device-independent checks including doctests, six GPU tests and one generated moving-window replay test. The extended test checks the pending state before and after every output, including the final IDR and drain. The replay accepted 1,247 fresh inputs with zero capacity skips, repeats, stale updates or paced drops. F8 (15.971 s MP4) and F9 (14.976 s M4A) passed verification and full decoding. Formatting, release Clippy with warnings denied and the release build passed.
 
 ## Recording cadence and game frame times
 
@@ -410,7 +483,7 @@ From the repository root in PowerShell 7, run the [offline comparison](../tools/
 
 All tick fields use 100 ns. Span runs from first to last Present start. Wall covers the entire sampling window. P99 uses the nearest rank of the individual intervals. Pooled FPS divides total intervals by total span. Take the median of within-round percentage changes for each comparison, including the direct change vs Current. A ratio of the pooled rates gives a different statistic. Fresh inputs/s is the median of the per-window rates.
 
-The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 88 windows and 41 aggregate rows across twelve studies.
+The original script checks reproduced the first 14 aggregate rows and a synthetic repeat/skip case. They rejected a duplicate window, an incomplete round, each missing control, repeats exceeding inputs and zero or empty interval counts. The updated dataset contains 94 windows and 44 aggregate rows across thirteen studies. The [offset trial](Squad-offsets.csv) compares different submission times within one continuous session and is separate from the paired studies.
 
 ## Earlier focused checks on `6595fb3`
 

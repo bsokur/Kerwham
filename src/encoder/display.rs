@@ -21,7 +21,7 @@ unsafe extern "C" {
         mbps: u32,
         out: *mut *mut c_void,
     ) -> i32;
-    fn kw_display_pending(enc: *mut c_void) -> i32;
+    fn kw_display_compact(enc: *mut c_void) -> i32;
     fn kw_display_acquire(
         enc: *mut c_void,
         requested: u32,
@@ -73,6 +73,7 @@ impl Input {
 
 pub(crate) struct Encoder {
     owner: Rc<Native>,
+    compact: bool,
     pending: VecDeque<(i64, bool)>,
     last: Option<i64>,
     peak: u32,
@@ -100,6 +101,9 @@ impl Encoder {
         }
         let native = Native(NonNull::new(raw).ok_or(Error::Invalid("Null display encoder"))?);
         Ok(Self {
+            // SAFETY: open returned a live encoder on this MTA. The backend
+            // cannot change during the lifetime of this generation.
+            compact: unsafe { kw_display_compact(native.0.as_ptr()) != 0 },
             owner: Rc::new(native),
             pending: VecDeque::with_capacity(SLOTS as usize),
             last: None,
@@ -137,9 +141,7 @@ impl Encoder {
     }
 
     pub(crate) fn waiting_for_output(&self) -> bool {
-        // SAFETY: the sole MTA retains the encoder and inspects only the
-        // presence of its unconsumed compact output. No COM reference escapes.
-        !self.pending.is_empty() && unsafe { kw_display_pending(self.owner.0.as_ptr()) != 0 }
+        self.compact && !self.pending.is_empty()
     }
 
     /// Only the live pump can prepare the next conversion ahead of the
@@ -227,7 +229,12 @@ impl Encoder {
         &mut self,
         packet: &'a mut Packet,
     ) -> Result<Option<&'a mut Packet>> {
-        if self.drained() {
+        // The compact backend can produce exactly one packet per submission.
+        // An idle poll cannot return a packet. Drain must still observe native
+        // EOF, including the poll immediately after the last packet.
+        if self.drained()
+            || (self.compact && self.state == State::Encoding && self.pending.is_empty())
+        {
             return Ok(None);
         }
         let mut data = ptr::null();

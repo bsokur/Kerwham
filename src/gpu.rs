@@ -534,6 +534,11 @@ mod tests {
             let pts = frame * SECOND / 60;
             encoder.submit(input, pts)?;
             // One output buffer. A second submit must not overwrite it.
+            assert_eq!(encoder.queued(), 1);
+            assert!(matches!(
+                &encoder,
+                crate::capture::Encoder::Display(display) if display.waiting_for_output()
+            ));
             assert!(encoder.acquire()?.is_none());
             if frame == 120 {
                 encoder.begin_drain()?;
@@ -549,6 +554,11 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             };
             assert_eq!(ready.pts, pts);
+            assert_eq!(encoder.queued(), 0);
+            assert!(matches!(
+                &encoder,
+                crate::capture::Encoder::Display(display) if !display.waiting_for_output()
+            ));
             assert_eq!(avc.convert(&ready.bytes, &mut scratch)?, frame % 60 == 0);
             assert!(encoder.poll_into(&mut packet)?.is_none());
             assert_eq!(encoder.drained(), frame == 120);

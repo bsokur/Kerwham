@@ -46,17 +46,19 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 **Squad training with two minutes of replay.** A Radeon RX 6800M ran the game. [Use display GPU](#recording-quality) put capture and hardware H.264 on the Ryzen 9 5900HX’s integrated Radeon. Each test kept 1080p60 at 10 Mb/s, game audio, the microphone and a playback mix in memory.
 
-| Full-buffer result | Baseline | New build |
+| Full buffer | Previous build | Scheduling experiment |
 | :--- | ---: | ---: |
-| Longest gap between recording timestamps | 50.05 ms | **16.69 ms** |
-| Fresh recording frames/s | 59.89 | 59.94 |
-| Private working set, p95 | 249.14 MB | **239.71 MB** |
-| Recorder CPU | 0.96% | 1.02% |
-| Dips below 120 seconds | 0 | 0 |
-| Median game FPS loss vs capture off | 2.40% | 2.89% |
-| Median p99 frame-time increase vs off | 5.49% | 11.47% |
+| Median game FPS loss vs capture off | 2.89% | 2.87% |
+| Median p99 frame-time increase vs off | 11.47% | 6.16% |
+| Game p99 across the full minute | 14.01 ms | 14.08 ms |
+| Fresh recording frames/s | 59.94 | 59.95 |
+| Longest gap between recording timestamps in that minute | 16.69 ms | 16.69 ms |
+| Private working set, p95 | 239.71 MB | 239.89 MB |
+| Recorder CPU | 1.02% | 1.05% |
 
-The recorder can now prepare the next frame while the GPU encodes the previous one. Across 185 seconds of capture, Squad had nine frame intervals over 20 ms before the change and six afterward. **The 5% frame-time target is still missed.** The game ran faster with capture off in the second test, and the paired full-buffer comparison was worse. These are single runs on one laptop. The memory figures cover steady recording. Saving clips, the editor, other hardware and different profiles can use more. See the [recording and game timing results](evidence/Squad.md#recording-cadence-and-game-frame-times).
+**Squad still missed both goals** of under 2% FPS loss and under 5% p99 increase. The experiment used shorter pairs because the closing control ended early. The lower relative p99 increase didn’t translate into faster frames over the full minute. A 100 ms recording gap also appeared while filling the buffer. We dropped the scheduling change.
+
+The current build keeps the previous capture timing and reduces calls to the display GPU encoder. Twelve generated tests produced identical H.264 bytes. This narrower change still needs its own Squad measurement. The figures above cover one run per version on one laptop, with no clip saves or editor running. See the [Squad results and limitations](evidence/Squad.md#squad-performance-targets).
 
 **Earlier video-only test.** In three short training rounds, direct GPU conversion and a four-millisecond encoder offset reduced the median increase in p99 frame time from **13.41% to 1.85%**. Both versions used the integrated Radeon at 1080p60 and 10 Mb/s while the buffer was filling.
 

@@ -206,10 +206,9 @@ extern "C" int kw_display_open(ID3D11Device *device, uint32_t w, uint32_t h,
     return 0;
 }
 
-// The live pump may convert into another available slot while the
-// previous encode runs, but must poll its sole output before submission.
-extern "C" int kw_display_pending(Display *e) noexcept {
-    return e->compact && e->compact->completion ? 1 : 0;
+// Immutable for the lifetime of the encoder, queried once at open.
+extern "C" int kw_display_compact(Display *e) noexcept {
+    return e->compact ? 1 : 0;
 }
 
 // requested == slots selects any free input. A heartbeat must reacquire

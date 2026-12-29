@@ -134,36 +134,44 @@ struct Compact {
         out.ReconstructedPicture = {pictures.Get(), dst};
         out.EncoderOutputMetadata.pBuffer = metadata.Get();
 
-        auto barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from,
+        auto barrier = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from,
                            D3D12_RESOURCE_STATES to, UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition = {r, sub, from, to};
-            commands->ResourceBarrier(1, &b);
+            return b;
         };
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         constexpr auto read = D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ;
         constexpr auto write = D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE;
-        barrier(input, common, read);
-        barrier(bitstream.Get(), common, write);
-        barrier(metadata.Get(), common, write);
-        barrier(result.Get(), common, write);
+        // Batch independent transitions at each operation boundary. Only
+        // the metadata changes state between the encode and resolve.
+        D3D12_RESOURCE_BARRIER transitions[8] = {
+            barrier(input, common, read),
+            barrier(bitstream.Get(), common, write),
+            barrier(metadata.Get(), common, write),
+            barrier(result.Get(), common, write)
+        };
         // Two array slices, both luma (0,1) and chroma (2,3).
         for (UINT s = 0; s < 4; ++s)
-            barrier(pictures.Get(), common, (s % 2 == dst) ? write : read, s);
+            transitions[4 + s] = barrier(pictures.Get(), common, (s % 2 == dst) ? write : read, s);
+        commands->ResourceBarrier(8, transitions);
         commands->EncodeFrame(settings.encoder.Get(), settings.heap.Get(), &in, &out);
-        barrier(metadata.Get(), write, read);
+        const auto resolveInput = barrier(metadata.Get(), write, read);
+        commands->ResourceBarrier(1, &resolveInput);
         D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS resolve{
             D3D12_VIDEO_ENCODER_CODEC_H264, settings.profile, DXGI_FORMAT_NV12,
             settings.resolution, {metadata.Get(), 0}};
         D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS resolved{{result.Get(), 0}};
         commands->ResolveEncoderOutputMetadata(&resolve, &resolved);
-        barrier(metadata.Get(), read, common);
-        barrier(result.Get(), write, common);
-        barrier(input, read, common);
-        barrier(bitstream.Get(), write, common);
-        for (UINT s = 0; s < 4; ++s)
-            barrier(pictures.Get(), (s % 2 == dst) ? write : read, common, s);
+        // Resolve left the metadata readable. Restore all other resources
+        // from the exact states used above, including both NV12 planes.
+        transitions[2] = resolveInput;
+        for (auto& b : transitions) {
+            b.Transition.StateBefore = b.Transition.StateAfter;
+            b.Transition.StateAfter = common;
+        }
+        commands->ResourceBarrier(8, transitions);
         previous = dst;
         ++number;
         return commands->Close();
