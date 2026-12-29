@@ -44,6 +44,8 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
+**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, enabling video-only replay at 1080p60 and 10 Mb/s reduced the game's submitted FPS by **9.5%** and **7.9%** in two short trials. Most of the loss appeared when Windows started capturing the window. Longer capture intervals missed frames and lower GPU priorities gave inconsistent results. Kerwham keeps the original recording settings. See the [Squad measurements and limitations](evidence/Squad.md).
+
 **F8 saves with the current writer.** On a Ryzen 9 5900HX and Radeon RX 6800M, Kerwham recorded a generated 2560 × 1440 window at 1080p60 and 10 Mb/s with silent game audio. Save time includes writing, verifying and publishing the MP4 while recording continues.
 
 | Replay length | Median before | Median now | CPU time per save, before → now |
