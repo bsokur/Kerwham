@@ -1,4 +1,4 @@
-Kerwham  |  Private Windows beta
+Kerwham  |  Windows 11 x64 public beta
 
 First run
 1. Extract the entire ZIP to a new folder on your local Windows 11 x64 PC.
@@ -15,12 +15,16 @@ Try a clip
 - Review Recording and Audio mixer. On a new profile only game audio is on.
   It can include voice chat. Get permission before capturing anyone's voice.
 - Choose window, select the game, and wait for playable history. F8 saves video.
-  F9 saves the selected audio. Open gallery to trim, mix and export a copy.
+  F9 saves the same audio mix as an M4A. Open gallery to trim, mix and export.
+- If an automatically recorded game minimizes, Kerwham clears unsaved history.
+  Return to the same window to start a fresh replay. Pause and clear cancels
+  the restart. Choose Games > Resume automatic detection to watch again.
 - Pause and clear discards buffered history. Saved clips stay in Videos\Clips
   unless you choose another folder. Capture and editing work offline.
 
 If something goes wrong
-- This test build is unsigned. Check its origin and ZIP checksum with the sender.
+- This beta is unsigned. Compare the ZIP's SHA-256 with SHA256SUMS.txt on the
+  matching release at https://github.com/bsokur/Kerwham/releases.
   Leave Windows protections enabled. Stop if you cannot verify the download.
 - If the download fails, put this exact archive next to Kerwham-Setup.exe
   and run setup again. Leave it compressed.
