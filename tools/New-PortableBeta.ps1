@@ -39,7 +39,7 @@ $files = git ls-tree -r $tree -- src tests @inputs
 foreach ($file in $files) {
     if ($file -cnotmatch '^100644 blob [0-9a-f]+\t(.+)$') { throw 'Unexpected Git mode.' }
     $name = $Matches[1]
-    if ($name -cnotin $inputs -and $name -cnotmatch '^((src|tests)/[a-zA-Z0-9_/]+\.rs|src/mux\.c|src/wasapi\.cpp)$') {
+    if ($name -cnotin $inputs -and $name -cnotmatch '^((src|tests)/[a-zA-Z0-9_/]+\.rs|src/mux\.c|src/(wasapi|display)\.cpp)$') {
         throw "Review package input $name."
     }
 }

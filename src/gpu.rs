@@ -401,16 +401,36 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D11 processor and same-device hardware AVC"]
     fn cached_image_yields_independent_heartbeats() -> Result<(), Error> {
-        use crate::{avc::Avc, encoder::Encoder, timing::SECOND};
-        use std::time::{Duration, Instant};
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
         let device = crate::capture::device()?;
-        let mut converter = cached_fixture(&device)?;
         let dxgi = device.cast::<IDXGIDevice>()?;
         // SAFETY: the device and owned adapter references outlive the LUID query.
         let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
-        let mut encoder = Encoder::new(&device, luid, Profile::DIAGNOSTIC)?;
+        let encoder = crate::encoder::Encoder::new(&device, luid, Profile::DIAGNOSTIC)?;
+        check_heartbeats(&device, crate::capture::Encoder::Media(encoder))
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware AVC on the high-performance adapter"]
+    fn shared_inputs_survive_heartbeats_and_drain() -> Result<(), Error> {
+        let _mta = crate::initialize()?;
+        let device = crate::capture::device()?;
+        let mut encoder = crate::encoder::display::Encoder::new(&device, Profile::DIAGNOSTIC)?;
+        let unused = encoder.acquire()?.ok_or(Error::Device)?;
+        assert!(encoder.acquire()?.is_none());
+        assert!(encoder.begin_drain().is_err());
+        drop(unused);
+        check_heartbeats(&device, crate::capture::Encoder::Display(encoder))
+    }
+
+    fn check_heartbeats(
+        device: &ID3D11Device,
+        mut encoder: crate::capture::Encoder,
+    ) -> Result<(), Error> {
+        use crate::{avc::Avc, timing::SECOND};
+        use std::time::{Duration, Instant};
+        let mut converter = cached_fixture(device)?;
         let result = (|| {
             let mut avc = Avc::default();
             let mut scratch = Vec::new();

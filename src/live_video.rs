@@ -172,7 +172,8 @@ impl Cadence {
 /// Pacing drops never count toward the sustained overload signal.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Stats {
-    pub(crate) encoder: windows::core::GUID,
+    /// Only Media Foundation encoders have a registered transform CLSID.
+    pub(crate) encoder: Option<windows::core::GUID>,
     pub(crate) size: [u16; 2],
     pub(crate) mbps: u32,
     pub(crate) queue_peak: usize,
@@ -191,13 +192,14 @@ pub(crate) struct Stats {
 pub(crate) fn run(
     source: &Source,
     quality: Profile,
+    display_gpu: bool,
     step: impl FnMut(Option<&Packet>, Stats) -> Result<bool, Error>,
     heartbeat: &Cell<Option<i64>>,
     still: &Cell<bool>,
 ) -> Result<(), Error> {
-    let (capture, mut converter, mut encoder) = capture::setup(source, quality)?;
+    let (capture, mut converter, mut encoder) = capture::setup(source, quality, display_gpu)?;
     let mut stats = Stats {
-        encoder: encoder.clsid,
+        encoder: encoder.clsid(),
         size: quality.size(),
         mbps: quality.mbps(),
         ..Stats::default()
@@ -237,7 +239,7 @@ pub(crate) fn run(
             stats.peak = encoder.peak();
             stats.queue_peak = stats.queue_peak.max(encoder.queued());
             #[cfg(test)]
-            if time >= next_sample {
+            if !display_gpu && time >= next_sample {
                 LEASES.set(encoder.leased()?);
                 next_sample = time.saturating_add(SECOND);
             }

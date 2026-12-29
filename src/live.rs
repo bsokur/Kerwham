@@ -38,6 +38,7 @@ pub(crate) mod metrics;
 struct Options {
     quality: Quality,
     adaptive: bool,
+    display_gpu: bool,
     enabled: [bool; 3],
     // Stored only in the recorder configuration. Never include an endpoint
     // ID in replay packets, the save worker, diagnostics or a media file.
@@ -89,6 +90,7 @@ impl Options {
         Ok(Self {
             quality: Quality::Standard,
             adaptive: false,
+            display_gpu: false,
             enabled,
             system: None,
             automatic: false,
@@ -737,6 +739,7 @@ impl<'a> Session<'a> {
                 let video_result = live_video::run(
                     source,
                     profile,
+                    opts.display_gpu,
                     move |packet, stats| {
                         if session.controls.stopped() {
                             session.replay.pause();

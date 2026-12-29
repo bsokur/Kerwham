@@ -108,7 +108,7 @@ impl Form {
         row(BITRATE, "Video bitrate", left, 363)?;
         hint(148, "Native supports up to 4K. No upscaling.", left, 418)?;
         hint(PREVIEW, "", left, 461)?;
-        heading(149, "Encoder overload", right)?;
+        heading(149, "Encoder options", right)?;
         row(ADAPTIVE, "Auto 60 → 30 fps", right, 267)?;
         hint(
             151,
@@ -117,12 +117,8 @@ impl Form {
             322,
         )?;
         hint(150, "A rate change clears replay history.", right, 345)?;
-        hint(
-            152,
-            "Use Economy to fit a longer replay in memory.",
-            right,
-            418,
-        )?;
+        row(DISPLAY_GPU, "Use display GPU", right, 405)?;
+        hint(152, "For hybrid GPUs. Requires D3D12 H.264.", right, 461)?;
 
         heading(159, "Startup and capture", left)?;
         row(SIGN_IN, "Start at sign-in", left, 267)?;

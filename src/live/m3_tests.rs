@@ -84,6 +84,7 @@ struct Timings {
 
 enum Workload {
     Quick,
+    DisplayGpu,
     Automatic,
     FullBuffer,
     F8(u16),
@@ -102,12 +103,14 @@ fn preset(
     let full = matches!(workload, Workload::FullBuffer);
     let video_only_requests = matches!(workload, Workload::F8(_));
     let (history, timeout) = match workload {
-        Workload::Quick | Workload::Automatic => (15, 60),
+        Workload::Quick | Workload::Automatic | Workload::DisplayGpu => (15, 60),
         Workload::FullBuffer => (120, 2400),
         Workload::F8(seconds) => (seconds, 420),
     };
     let mut options = Options::parse(["--history".into(), history.to_string().into()].into_iter())?;
     options.quality = quality;
+    let display_gpu = matches!(workload, Workload::DisplayGpu);
+    options.display_gpu = display_gpu;
     options.automatic = automatic;
     assert_eq!(options.enabled, [true, false, false]);
     let dir = env::temp_dir().join(format!("kerwham-m3-saves-{}", std::process::id()));
@@ -158,12 +161,16 @@ fn preset(
                     return Err(Error::Cancelled);
                 }
             } else if posted.elapsed()
-                > Duration::from_secs(if full || video_only_requests { 90 } else { 6 })
+                > Duration::from_secs(if full || video_only_requests || display_gpu {
+                    90
+                } else {
+                    6
+                })
             {
                 return Err(Error::Writer);
             }
         }
-        let warmup = if automatic { 18 } else { 2 };
+        let warmup = if automatic || display_gpu { 18 } else { 2 };
         if sent.is_none()
             && elapsed.as_secs() >= warmup + completed as u64
             && (!full || standard.ready(elapsed, s)?)
@@ -171,6 +178,10 @@ fn preset(
         {
             let posted = Instant::now();
             if bridge.save(audio(completed), false, options.quality.fps()) {
+                if display_gpu {
+                    assert!(s.stats.encoder.is_none());
+                    assert!(metrics::Sample::read(s).retained >= 14 * SECOND);
+                }
                 let snapshot = bridge.status();
                 assert_eq!((snapshot.size, snapshot.mbps), expected);
                 s.posted.set(Some(posted));
@@ -309,6 +320,20 @@ fn larger_window_keeps_native_or_scales_to_the_default() -> Result<(), Error> {
         preset(child, quality, expected, 1, &mut all, Workload::Quick)?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "display GPU D3D12 H.264, generated QHD child, silent game loopback, F8 and F9"]
+fn display_gpu_preserves_video_and_sound_replays() -> Result<(), Error> {
+    let _mta = crate::initialize()?;
+    preset(
+        Window::silent_qhd()?,
+        Quality::Standard,
+        ([1920, 1080], 10),
+        2,
+        &mut Timings::default(),
+        Workload::DisplayGpu,
+    )
 }
 
 #[test]

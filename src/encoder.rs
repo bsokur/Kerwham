@@ -1,6 +1,7 @@
 //! Same-adapter, asynchronous H.264. One MTA owner polls events, with no Rust callbacks.
 //! The fixed MF allocator recycles each DXGI sample only after its final COM release.
 
+pub(crate) mod display;
 use crate::quality::Profile;
 use std::{
     collections::VecDeque,
@@ -37,6 +38,7 @@ const MAX_PENDING: usize = 32;
 #[derive(Debug)]
 pub(crate) enum Error {
     Native(&'static str, WinError),
+    DisplayGpu(&'static str, i32),
     Unsupported(&'static str),
     Invalid(&'static str),
 }
@@ -50,6 +52,10 @@ impl fmt::Display for Error {
                 e.code().0
             ),
             Self::Native(stage, e) => write!(f, "{stage} failed ({:#010X})", e.code().0),
+            Self::DisplayGpu(stage, code) => write!(
+                f,
+                "Display GPU {stage} failed ({code:#010X}). Turn off Use display GPU in Advanced."
+            ),
             Self::Unsupported(reason) => write!(f, "Hardware H.264 unavailable. {reason}"),
             Self::Invalid(reason) => write!(f, "H.264 encoder stopped. {reason}"),
         }
@@ -60,7 +66,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Native(_, cause) => Some(cause),
-            Self::Unsupported(_) | Self::Invalid(_) => None,
+            Self::DisplayGpu(_, _) | Self::Unsupported(_) | Self::Invalid(_) => None,
         }
     }
 }

@@ -44,7 +44,15 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
-**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, enabling video-only replay at 1080p60 and 10 Mb/s reduced the game's submitted FPS by **9.5%** and **7.9%** in two short trials. Most of the loss appeared when Windows started capturing the window. Longer capture intervals missed frames and lower GPU priorities gave inconsistent results. Kerwham keeps the original recording settings. See the [Squad measurements and limitations](evidence/Squad.md).
+**Squad training.** On a Ryzen 9 5900HX laptop with a Radeon RX 6800M, moving replay to the integrated GPU that drives the screen recovered **5.2 game FPS** in two short rounds. Video-only replay targeted 1080p60 at 10 Mb/s throughout.
+
+| Replay | Game FPS | FPS loss vs off | p99 frame time increase | Fresh recording frames/s |
+| :--- | ---: | ---: | ---: | ---: |
+| Off | 71.68 | — | — | — |
+| Default · RX 6800M | 64.66 | 9.65% | 12.16% | 59.94 |
+| [Use display GPU](#recording-quality) · integrated Radeon | **69.87** | **2.33%** | 11.31% | 59.91 |
+
+Game FPS counts submissions. Percentages are medians of paired changes. The display GPU used more memory and still missed the 5% p99 target. See the [Squad report](evidence/Squad.md) for individual runs, recording quality and limits.
 
 **F8 saves with the current writer.** On a Ryzen 9 5900HX and Radeon RX 6800M, Kerwham recorded a generated 2560 × 1440 window at 1080p60 and 10 Mb/s with silent game audio. Save time includes writing, verifying and publishing the MP4 while recording continues.
 
@@ -225,7 +233,9 @@ While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\setti
 
 ### Recording quality
 
-Open **Settings → Advanced → Size** while idle. **Standard** caps recordings at 1080p and 60 fps. **Economy** caps them at 720p and 30 fps. Both use **Auto** bitrate. Changing a video setting selects **Custom**. Click **Save settings** to keep your choices.
+Open **Settings → Advanced → Size** while idle. **Standard** caps recordings at 1080p and 60 fps. **Economy** caps them at 720p and 30 fps. Both use **Auto** bitrate. Changing size, frame rate or bitrate selects **Custom**. Click **Save settings** to keep your choices.
+
+**Use display GPU** is an optional setting for laptops where one GPU runs the game and another drives the screen. While idle, turn it on under **Advanced**, click **Save settings** and start a new capture. Check **Diagnostics** for **Display GPU · Direct3D 12 H.264**. Your size, frame rate, bitrate and audio settings stay the same. The display GPU must support hardware H.264 Main at the chosen size and rate. If capture fails, turn the switch off and save again. Do this before returning to an older build as well.
 
 | Size | Maximum output | Auto at 30 fps | Auto at 60 fps |
 | --- | --- | ---: | ---: |
@@ -431,7 +441,7 @@ Lock, sleep, a changed source or an ordinary exit ends the session and clears hi
 
 ## Record a test clip
 
-Use a standard Windows account, a local SDR display and a GPU that supports D3D11 video processing and hardware H.264 encoding through Media Foundation. Kerwham requires both operations on the capture adapter. There is no software encoder fallback.
+Use a standard Windows account and a local SDR display. The capture adapter must support D3D11 video processing and hardware H.264 encoding. The default recorder and M0 probe use Media Foundation. The optional [display GPU path](docs/05-windows.md#display-gpu-for-live-replay) requires Direct3D 12 video encoding on that same adapter. There is no software encoder fallback.
 
 From the same shell, start the included moving test pattern. It needs `ffplay.exe` in the SDK's `bin` directory.
 

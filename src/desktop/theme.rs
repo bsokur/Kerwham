@@ -422,7 +422,7 @@ impl Ink {
         if matches!(
             id,
             GAME | DISCORD | MIX_DISCORD | APP_GAME | APP_DISCORD | MIX_GAME
-                ..=MIX_TWO | SIGN_IN | CHIME | ADAPTIVE
+                ..=MIX_TWO | SIGN_IN | CHIME | ADAPTIVE | DISPLAY_GPU
         ) && !equals(name, "Output")
             && (equals(value, "On") || equals(value, "Off"))
         {

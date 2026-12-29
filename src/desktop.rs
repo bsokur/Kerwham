@@ -111,6 +111,7 @@ const HEIGHT_CHOICE: u16 = 142;
 const FPS: u16 = 143;
 const BITRATE: u16 = 144;
 const ADAPTIVE: u16 = 145;
+const DISPLAY_GPU: u16 = 224;
 const PREVIEW: u16 = 146;
 const LIMIT: u16 = 130;
 const CHIME: u16 = 131;
@@ -175,6 +176,7 @@ const PAGES: &[(u16, &[u16])] = &[
             FPS,
             BITRATE,
             ADAPTIVE,
+            DISPLAY_GPU,
             PREVIEW,
             147,
             148,
@@ -218,6 +220,7 @@ const EDITABLE: &[u16] = &[
     FPS,
     BITRATE,
     ADAPTIVE,
+    DISPLAY_GPU,
     LIMIT,
     CHIME,
     HISTORY,
@@ -236,6 +239,7 @@ const LIVE_EDITS: &[u16] = &[
     HEIGHT_CHOICE,
     FPS,
     BITRATE,
+    DISPLAY_GPU,
     GAME,
     DISCORD,
     MIC,
@@ -616,6 +620,10 @@ impl App {
             (FPS, format!("Rate    {} fps", q.fps())),
             (BITRATE, format!("Video bitrate    {bitrate}")),
             (ADAPTIVE, format!("Auto 60 → 30 fps    {}", on(s.adaptive))),
+            (
+                DISPLAY_GPU,
+                format!("Use display GPU    {}", on(s.display_gpu)),
+            ),
             (CHIME, format!("Success sound    {}", on(s.chime))),
             (VIDEO, format!("Save clip   F{}", s.video_key)),
             (AUDIO, sound),
@@ -975,7 +983,16 @@ impl App {
         }
         Ok(())
     }
+    fn display_gpu_editable(&self) -> Result<bool, Error> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let control = self.form.control(DISPLAY_GPU)?;
+        // SAFETY: query the live button on the form's owning STA.
+        Ok(unsafe { IsWindowVisible(control).as_bool() && IsWindowEnabled(control).as_bool() })
+    }
     fn command(&mut self, id: u16) -> Result<(), Error> {
+        if id == DISPLAY_GPU && !self.display_gpu_editable()? {
+            return Ok(());
+        }
         if !self.draft.individual() {
             match id {
                 DISCORD => return self.command(MIXER),
@@ -1104,6 +1121,10 @@ impl App {
                 self.draft.quality = choices[choice];
             }
             ADAPTIVE => self.draft.adaptive = !self.draft.adaptive,
+            // A confirmed live edit can finish after the user leaves Advanced.
+            DISPLAY_GPU if self.display_gpu_editable()? => {
+                self.draft.display_gpu = !self.draft.display_gpu;
+            }
             VKEY | AKEY => {
                 let names: Vec<_> = (1..=11).map(|i| format!("F{i}")).collect();
                 let current = if id == VKEY {

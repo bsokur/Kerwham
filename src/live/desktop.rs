@@ -198,6 +198,7 @@ pub(super) fn recording_options(settings: &Settings) -> Result<Options, Error> {
     Ok(Options {
         quality: settings.quality,
         adaptive: settings.adaptive,
+        display_gpu: settings.display_gpu,
         policy: Policy::new(settings.history, settings.grace)?,
         video_key: settings.video_key,
         audio_key: settings.audio_key,

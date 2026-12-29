@@ -138,6 +138,7 @@ pub(crate) struct Settings {
     pub(crate) chime: bool,
     pub(crate) quality: Quality,
     pub(crate) adaptive: bool,
+    pub(crate) display_gpu: bool,
     pub(crate) mode: CaptureMode,
     pub(crate) games: Vec<Game>,
     pub(crate) exclusions: Vec<Exclusion>,
@@ -173,6 +174,7 @@ impl Settings {
             chime: false,
             quality: Quality::default(),
             adaptive: false,
+            display_gpu: false,
             mode: CaptureMode::Manual,
             games: Vec::new(),
             exclusions: Vec::new(),
@@ -344,6 +346,9 @@ impl Settings {
         );
         let profile = encode_quality(self.quality);
         text.push_str(&format!("quality={profile}\nadaptive={}\n", self.adaptive));
+        if self.display_gpu {
+            text.push_str("display_gpu=true\n");
+        }
         match &self.system {
             Some(id) => text.push_str(&format!("system=endpoint:{id}\n")),
             None => text.push_str("system=off\n"),
@@ -464,11 +469,12 @@ impl Settings {
                 .map_err(|_| INVALID)?;
         }
         if version >= 3 {
-            settings.system = match lines
-                .next()
-                .and_then(|v| v.strip_prefix("system="))
-                .ok_or(INVALID)?
-            {
+            let mut system = lines.next().ok_or(INVALID)?;
+            if version == 5 && system == "display_gpu=true" {
+                settings.display_gpu = true;
+                system = lines.next().ok_or(INVALID)?;
+            }
+            settings.system = match system.strip_prefix("system=").ok_or(INVALID)? {
                 "off" => None,
                 value => Some(value.strip_prefix("endpoint:").ok_or(INVALID)?.to_owned()),
             };
@@ -635,6 +641,41 @@ mod tests {
         ] {
             assert!(decode_quality(bad).is_err(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn display_gpu_requires_an_explicit_v5_opt_in() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-display-gpu-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::defaults(dir.clone());
+        assert!(!s.display_gpu);
+        s.save(&path)?;
+        let default = fs::read_to_string(&path)?;
+        assert!(!default.contains("display_gpu="));
+        assert_eq!(Settings::load(&path, dir.clone())?, s);
+
+        s.display_gpu = true;
+        s.save(&path)?;
+        let opted_in = fs::read_to_string(&path)?;
+        assert!(opted_in.contains("adaptive=false\ndisplay_gpu=true\nsystem=off\n"));
+        assert_eq!(Settings::load(&path, dir.clone())?, s);
+        for bad in [
+            opted_in.replace("display_gpu=true", "display_gpu=1"),
+            opted_in.replace("display_gpu=true", "display_gpu=true\ndisplay_gpu=true"),
+            default.replace("mode=manual", "display_gpu=true\nmode=manual"),
+            original_profile(&dir)
+                + "limit=0\nchime=false\nquality=standard\nadaptive=false\ndisplay_gpu=true\n",
+        ] {
+            fs::write(&path, bad)?;
+            assert!(Settings::load(&path, dir.clone()).is_err());
+        }
+        s.display_gpu = false;
+        s.save(&path)?;
+        assert_eq!(fs::read_to_string(&path)?, default);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
         Ok(())
     }
 

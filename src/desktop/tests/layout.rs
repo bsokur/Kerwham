@@ -50,6 +50,7 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                         | MIX_DISCORD
                         | LIMIT..=RESCAN
                         | PRESET..=ADAPTIVE
+                        | DISPLAY_GPU
                         | SIGN_IN..=RESUME
                         | EXCLUDE | EXCLUSIONS
                         | EXPORT
@@ -260,7 +261,16 @@ fn video_menus_keep_auto_or_manual_bitrate_across_size_and_rate_changes() {
 #[ignore = "isolated native Settings controls with simulated video targets"]
 fn video_settings_show_the_ceiling_then_the_live_target() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;
+    app.command(DISPLAY_GPU)?;
+    assert!(!app.draft.display_gpu);
     app.command(ADVANCED)?;
+    assert_eq!(caption(&app.form, DISPLAY_GPU)?, "Use display GPU    Off");
+    app.form.enable(DISPLAY_GPU, false)?;
+    app.command(DISPLAY_GPU)?;
+    assert!(!app.draft.display_gpu);
+    app.form.enable(DISPLAY_GPU, true)?;
+    click(&mut app, DISPLAY_GPU)?;
+    assert_eq!(caption(&app.form, DISPLAY_GPU)?, "Use display GPU    On");
     assert_eq!(caption(&app.form, HEIGHT_CHOICE)?, "Size    1080p");
     assert!(caption(&app.form, BITRATE)?.contains("Auto"));
     app.draft.quality = video_choices(HEIGHT_CHOICE, app.draft.quality).1[0];
@@ -278,6 +288,7 @@ fn video_settings_show_the_ceiling_then_the_live_target() -> Result<(), Error> {
     app.command(APPLY)?;
     let restored = Settings::load(&app.file, root.clone())?;
     assert_eq!(restored.quality, app.draft.quality);
+    assert!(restored.display_gpu);
     fs::remove_file(&app.file)?;
     drop(app);
     fs::remove_dir(root)?;

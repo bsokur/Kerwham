@@ -77,7 +77,11 @@ impl View {
         };
         let stats = d.stats;
         self.rows[1] = format!("H.264 hardware   ·   {} s elapsed", d.elapsed.as_secs());
-        self.rows[2] = format!("{:?}", stats.encoder);
+        self.rows[2] = match stats.encoder {
+            Some(clsid) => format!("{clsid:?}"),
+            None if stats.size == [0, 0] => "Starting".into(),
+            None => "Display GPU · Direct3D 12 H.264".into(),
+        };
         self.rows[3] = format!(
             "Buffer   {:.2} MiB    ·    Save payload   {:.2} MiB",
             d.total as f64 / MIB,

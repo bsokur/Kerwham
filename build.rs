@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("cargo:rerun-if-changed=src/mux.c");
     println!("cargo:rerun-if-changed=src/wasapi.cpp");
+    println!("cargo:rerun-if-changed=src/display.cpp");
     println!("cargo:rerun-if-env-changed=KERWHAM_FFMPEG");
     if env::var("TARGET")? != "x86_64-pc-windows-msvc" {
         return Err("Kerwham M0 requires x64 Windows MSVC".into());
@@ -79,12 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cc::Build::new()
         .cpp(true)
         .file("src/wasapi.cpp")
+        .file("src/display.cpp")
+        .flag(format!("/external:I{}", sdk.join("include").display()))
+        .flag("/external:W2")
         .flag("/std:c++17")
         .flag("/utf-8")
         .flag("/EHsc")
         .warnings_into_errors(true)
         .try_compile("kerwham_wasapi")?;
-    for library in ["mmdevapi", "ole32", "uuid"] {
+    for library in ["mmdevapi", "ole32", "uuid", "d3d12"] {
         println!("cargo:rustc-link-lib={library}");
     }
     println!(

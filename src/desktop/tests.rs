@@ -285,7 +285,11 @@ fn tray_roundtrip_and_local_settings() -> Result<(), Error> {
     click(&mut app, ADVANCED)?;
     click(&mut app, ADAPTIVE)?;
     assert!(app.draft.adaptive);
+    click(&mut app, DISPLAY_GPU)?;
+    assert!(app.draft.display_gpu && !app.saved.display_gpu);
     click(&mut app, RECORDING)?;
+    app.change(DISPLAY_GPU)?;
+    assert!(app.draft.display_gpu);
     assert!(!app.draft.audio.discord.mix);
     click(&mut app, MIX_DISCORD)?;
     assert!(app.draft.audio.discord.mix);

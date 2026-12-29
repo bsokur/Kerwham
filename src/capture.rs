@@ -1,10 +1,11 @@
 //! Drain a three-frame free-threaded pool on the sole MTA media owner.
 //! Callbacks only signal the gate. They never enter D3D or retain a frame.
 mod retire;
+mod video;
+pub(crate) use video::Encoder;
 
 use crate::{
-    Error,
-    encoder::Encoder,
+    Error, encoder,
     gpu::Converter,
     picker::{self, Source},
     quality::Profile,
@@ -23,7 +24,11 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIDevice},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::*,
+            Dxgi::{IDXGIAdapter1, IDXGIDevice},
+        },
         System::WinRT::Direct3D11::{
             CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
         },
@@ -33,7 +38,7 @@ use windows::{
 
 pub(crate) fn device() -> Result<ID3D11Device, Error> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+        CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIFactory6,
     };
     // SAFETY: each typed query returns one owned reference. Never select WARP.
     let adapter: IDXGIAdapter1 = unsafe {
@@ -45,12 +50,16 @@ pub(crate) fn device() -> Result<ID3D11Device, Error> {
         }
         adapter
     };
+    device_for(&adapter)
+}
+
+fn device_for(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, Error> {
     let mut output = None;
     // SAFETY: factory supplied a live, non-software adapter. Explicit adapter
     // requires UNKNOWN. Only the local Option receives a new device reference.
     let desc = unsafe {
         D3D11CreateDevice(
-            &adapter,
+            adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             Default::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -470,12 +479,13 @@ pub(crate) struct Capture {
 pub(crate) fn setup(
     source: &Source,
     quality: Profile,
+    display_gpu: bool,
 ) -> Result<(Capture, Converter, Encoder), Error> {
     let size = source.item().Size()?;
     // Converter::new rechecks this snapshot against the resolved source
     // before allocating textures or starting the WGC pool.
-    // Hybrid desktops can be composed on a different GPU. Bind all three
-    // application stages to the same high-performance device from the start.
+    // Use the adapter of the validated SDR output only when requested.
+    // A generation never changes device or retries on a different adapter.
     let display = source.adapter()?;
     // SAFETY: source validation returned an owned adapter, no pointers escape.
     let display_id = unsafe { display.GetDesc1()? }.AdapterLuid;
@@ -483,12 +493,18 @@ pub(crate) fn setup(
         "SDR display LUID {:08x}:{:08x}",
         display_id.HighPart, display_id.LowPart
     );
+    if display_gpu {
+        let device = device_for(&display)?;
+        let converter = Converter::new(&device, size, quality)?;
+        let encoder = Encoder::Display(encoder::display::Encoder::new(&device, quality)?);
+        return Ok((Capture { device, size }, converter, encoder));
+    }
     let device = device()?;
     let dxgi = device.cast::<IDXGIDevice>()?;
     let converter = Converter::new(&device, size, quality)?;
     // SAFETY: the same owned D3D11 device backs WGC, processing and the manager.
     let luid = unsafe { dxgi.GetAdapter()?.GetDesc()? }.AdapterLuid;
-    let encoder = Encoder::new(&device, luid, quality)?;
+    let encoder = Encoder::Media(encoder::Encoder::new(&device, luid, quality)?);
     Ok((Capture { device, size }, converter, encoder))
 }
 
@@ -520,7 +536,7 @@ impl Capture {
 }
 
 pub(crate) fn record(source: &Source, writer: &crate::writer::Input) -> Result<(), Error> {
-    let (capture, converter, encoder) = setup(source, Profile::DIAGNOSTIC)?;
+    let (capture, converter, encoder) = setup(source, Profile::DIAGNOSTIC, false)?;
     let mut pipeline = Pipeline::new(converter, encoder, writer);
     let result = capture
         .stream(source, Mode::VideoOnly, |pool, gate| {
