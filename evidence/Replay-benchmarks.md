@@ -6,6 +6,8 @@ Kerwham recorded a [generated 60 Hz pattern](../src/fixture_window.rs) scaled fr
 
 ## Recording and saving
 
+These measurements predate the [F8 verifier change](M3.md#f8-before-and-after). The follow-up compares both builds at 1080p60 and 10 Mb/s using 15- and 120-second histories.
+
 | Output | Replay | Capture interval | Mean CPU | Mean resident RAM | Encoder inputs/s | F8 receipt |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1080p60 · 20 Mb/s | 60 s | 65–125 s | 0.69% | 236.3 MiB | 59.94 | 12.29 s |

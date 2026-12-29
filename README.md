@@ -44,7 +44,18 @@ Choose the replay length and audio sources in [Settings](#desktop-controls). Fin
 
 ## Benchmarks
 
-Kerwham recorded a moving test pattern on Windows 11 with a **Ryzen 9 5900HX** and **Radeon RX 6800M**. Each profile ran once using hardware H.264 and silent game audio. CPU and memory are averages for the recorder process over one minute with the replay buffer full.
+**F8 saves with the current writer.** On a Ryzen 9 5900HX and Radeon RX 6800M, Kerwham recorded a generated 2560 × 1440 window at 1080p60 and 10 Mb/s with silent game audio. Save time includes writing, verifying and publishing the MP4 while recording continues.
+
+| Replay length | Median before | Median now | CPU time per save, before → now |
+| :--- | ---: | ---: | ---: |
+| 15 seconds | 3.07 s | **2.89 s** | 3.47 → 3.29 CPU seconds |
+| 120 seconds | 21.36 s | **18.22 s** | 24.55 → 21.02 CPU seconds |
+
+For a two-minute replay the wait fell **14.7%**. One decoder thread still checks every frame and both seeks. The verifier skips a smoothing filter on discarded frames after writing the file. Recorded video and audio are unchanged.
+
+With three F8 requests over 30 seconds, average recorder CPU fell from **2.79% to 2.60%**. During the saves themselves it stayed around 7% on this 16-thread PC. The [F8 comparison](evidence/M3.md#f8-before-and-after) covers six short and two long saves per build. All 16 MP4s decoded independently. The three-second publication goal remains unmet.
+
+**Earlier recording profiles.** These Windows 11 runs predate the F8 change. CPU and memory are recorder averages over one minute with a full buffer. Each profile ran once on the same PC.
 
 | Metric | 1080p60 | 720p60 |
 | :--- | ---: | ---: |
@@ -55,9 +66,7 @@ Kerwham recorded a moving test pattern on Windows 11 with a **Ryzen 9 5900HX** a
 | Dedicated GPU memory | 100.0 MiB | 89.4 MiB |
 | F8 save time | 12.29 s | 3.85 s |
 
-Both runs submitted 59.94 frames per second to the encoder with zero capacity skips. FFmpeg decoded both clips without errors. **F8 save time includes writing and verifying the entire clip.** Both saves exceeded the three-second target.
-
-**With the default 120-second buffer**, a separate [30-save test](evidence/M3.md#standard-results) at 1080p60 and 10 Mb/s measured 0.78% CPU and 196.3 MB of private working set at p95 before saving. All 30 files decoded. Median save time was **23.20 seconds for F8** and **161 ms for F9**. Kerwham checks every video frame before publishing, using one decoder thread to limit CPU use during play. The three-second publication target remains unmet.
+Both earlier profiles submitted 59.94 frames per second with zero capacity skips. A separate [30-save benchmark](evidence/M3.md#standard-results) measured a median of 161 ms for F9 with the default 120-second buffer. F9 verification is unchanged.
 
 The idle tray app used **23.8 MiB** of resident memory with no measurable CPU time over 60 seconds. These tests did not measure game FPS or frame times.
 
