@@ -6,7 +6,7 @@ Kerwham is a Windows beta. Please identify the exact build or Git revision when 
 
 Please report unexpected recording, audio from an unapproved source, a file overwritten without permission or a media tool loaded from an unexpected location. A clip that exposes a voice you thought you had removed also deserves investigation.
 
-**Keep sensitive details private.** If your beta invitation included a private contact for the maintainer, use it. Otherwise ask the [repository owner](https://github.com/bsokur/Kerwham) for a private reporting channel. A public request should say only that you need a private way to report a problem. Wait for that channel before sharing details. The project still needs to confirm a standing private contact before public binary release.
+**Keep sensitive details private.** The beta has no standing private reporting channel yet. If you already have a private contact for the maintainer, use it. Otherwise ask the [repository owner](https://github.com/bsokur/Kerwham) for a private reporting channel. A public request should say only that you need a private way to report a problem. Wait for that channel before sharing details.
 
 For a private report, include the version, Windows build, affected feature, what you expected and what happened. Describe how to reproduce the problem using a generated clip or a harmless window. If useful, choose **Settings → Diagnostics → Save redacted report** and review the text before sharing it. Leave out personal clips, screenshots of conversations, settings files, memory dumps, account names and local paths.
 

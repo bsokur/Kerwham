@@ -2,10 +2,11 @@
 
 <p align="center">
   <strong>Keep the chaos.</strong><br>
-  Instant replay and clip editing for Windows 11 · Private beta
+  Instant replay and clip editing for Windows 11 · Public beta
 </p>
 
 <p align="center">
+  <a href="https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1">Download beta</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#choose-an-audio-mode">Audio</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -38,11 +39,15 @@ Save a play **after it happens**. Kerwham keeps a rolling replay of your game in
 
 You’ll need **Windows 11 x64**, Windows media features, a GPU with hardware H.264 encoding and a visible SDR game window. Recording and editing work offline.
 
-**0.1.0-beta.1 is a local release candidate.** Public downloads are pending review. See [what changed](CHANGELOG.md), [tested hardware](docs/compatibility.md) and [how to update or roll back](docs/player-guide.md#updates-and-rollback).
+**[Download Kerwham 0.1.0-beta.1 for Windows](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1)** · [What changed](CHANGELOG.md) · [Tested hardware](docs/compatibility.md) · [Update or roll back](docs/player-guide.md#updates-and-rollback)
 
-- **Beta installer** — Run `KerwhamSetup.exe` and open Kerwham from Start. [Setup](docs/player-guide.md#windows-installer) downloads and verifies about 60 MiB of media tools once.
-- **Portable ZIP** — Extract the whole folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
+This beta is unsigned. [Check your download](docs/player-guide.md#check-your-download) before running it. Setup downloads and verifies about 60 MiB of media tools once.
+
+- **[Windows installer](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.1/KerwhamSetup.exe)** — Run `KerwhamSetup.exe` and open Kerwham from Start.
+- **[Portable ZIP](https://github.com/bsokur/Kerwham/releases/download/v0.1.0-beta.1/Kerwham-0.1.0-beta.1-x64-72d62acd79.zip)** — Extract the whole folder and follow the [portable setup steps](docs/player-guide.md#portable-beta).
 - **Source code** — [Build the Windows app](#build) with Rust.
+
+Testing on another PC helps. Try saving a clip, playing it and exporting a short edit. [Report a bug](https://github.com/bsokur/Kerwham/issues/new) with your Windows build, GPU, driver and steps to reproduce. Keep clips and personal details private. For sensitive issues, follow the [security guide](SECURITY.md).
 
 <a name="desktop-controls"></a>
 

@@ -2,15 +2,26 @@
 
 [Overview](../README.md) · [First clip](../README.md#save-your-first-clip) · [Recording quality](#recording-quality) · [Game detection](#automatic-game-recording) · [Audio](#choose-an-audio-mode) · [Editor](#gallery-and-clip-editor)
 
+## Check your download
+
+Get the installer or portable ZIP from the [public beta release](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1). The files are unsigned. Keep Windows protections enabled. Before opening a download, run the matching command in PowerShell in your download folder.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\KerwhamSetup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Kerwham-0.1.0-beta.1-x64-72d62acd79.zip
+```
+
+Compare all 64 characters with the matching entry in the [M5 report](../evidence/M5.md#candidate-identity) or `SHA256SUMS.txt` on the release page. Stop if they differ. If you already use Kerwham, follow [Updates and rollback](#updates-and-rollback) first.
+
 ## Windows installer
 
-If you received **KerwhamSetup.exe**, close the editor and quit Kerwham from the tray before installing. Setup installs the recorder and editor for your Windows account. It downloads and verifies about 60 MiB of FFmpeg media tools once. Start **Kerwham** from the Start menu. Review your audio sources before selecting a game.
+Close the editor and quit Kerwham from the tray before running **KerwhamSetup.exe**. Setup installs the recorder and editor for your Windows account. It downloads and verifies about 60 MiB of FFmpeg media tools once. Start **Kerwham** from the Start menu. Review your audio sources before selecting a game.
 
 ## Portable beta
 
-If you received the private Windows 11 x64 beta, you can try Kerwham without compiling it. You need a GPU with hardware H.264 encoding and Windows media features.
+Choose the **Kerwham-0.1.0-beta.1-x64-72d62acd79.zip** asset. GitHub's source archives require compilation. The included guide still says “Private Windows beta” because the public beta uses the exact ZIP tested during the release rehearsal.
 
-1. Check the sender's ZIP checksum. Extract the entire ZIP into a new private folder on a local fixed drive. This beta is unsigned. Leave Windows security protections enabled.
+1. Extract the verified ZIP into a new private folder on a local fixed drive.
 2. Open **Kerwham-Setup.exe** once. Type **Y** and press **Enter** to download about 60 MiB from [Gyan](https://www.gyan.dev/ffmpeg/builds/). Setup checks the archive and [nine media files](../src/media_tools.rs) before use. For offline setup, put the exact [9.1 full shared archive](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z) beside setup first.
 3. When setup says **Ready**, open **kerwham.exe**. Review the audio sources, choose a visible SDR window and wait for playable history. Press **F8**, then **Open gallery** to edit the clip. Capture and editing run offline.
 

@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0-beta.1 · Unreleased
+## 0.1.0-beta.1 · 29 December 2026
 
-This is a local Windows 11 x64 candidate. Public binary distribution is pending review.
+The [first public beta](https://github.com/bsokur/Kerwham/releases/tag/v0.1.0-beta.1) is available for Windows 11 x64. The installer and portable ZIP are unsigned. See the [download checks](docs/player-guide.md#check-your-download) and [open verification work](evidence/M5.md#remaining-release-checks).
 
 ### Recording and replay
 
