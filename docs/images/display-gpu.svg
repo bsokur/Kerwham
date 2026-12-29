@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 350" width="880" height="350" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways to record Squad on the test laptop</title>
+  <desc id="desc">The RX 6800M renders Squad. The integrated Radeon drives the screen. In a short video-only test, the game ran at 64.66 FPS with capture and encoding back on the RX 6800M, or 69.87 FPS when that work stayed on the display GPU.</desc>
+  <style>
+    text { font-family: "Segoe UI", Arial, sans-serif; fill: #f5f7fa }
+    .name { font-size: 22px; font-weight: 600 }
+    .note { font-size: 18px; fill: #c2cbdb }
+    .value { font-size: 30px; font-weight: 700 }
+    .mint { fill: #58f5b5 }
+  </style>
+  <rect width="880" height="350" rx="22" fill="#15171c"/>
+  <g fill="#21242c">
+    <rect x="24" y="24" width="378" height="88" rx="14"/>
+    <rect x="478" y="24" width="378" height="88" rx="14"/>
+  </g>
+  <g fill="none" stroke="#c2cbdb" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round">
+    <!-- The game runs on the same GPU in both modes. -->
+    <path d="M49 78l4-18q2-7 8-7h22q6 0 8 7l4 18q1 10-7 6l-8-8H64l-8 8q-8 4-7-6Z M60 65h9m-4.5-4.5v9"/>
+    <circle cx="80" cy="67" r="1.2"/><circle cx="85" cy="62" r="1.2"/>
+    <rect x="502" y="50" width="43" height="29" rx="4"/>
+    <path d="M524 79v7m-11 0h22 M416 68h46m-9-9 9 9-9 9"/>
+    <!-- Alternative destinations for capture, starting at the display adapter. -->
+    <path d="M595 113v15q0 12-12 12H225q-12 0-12 12v19" stroke-dasharray="6 6"/>
+    <path d="m205 164 8 8 8-8"/>
+    <path stroke="#58f5b5" d="M667 113v59m-8-8 8 8 8-8"/>
+  </g>
+  <text class="name" x="116" y="61">Radeon RX 6800M</text>
+  <text class="note" x="116" y="88">Renders Squad</text>
+  <text class="name" x="566" y="61">Integrated Radeon</text>
+  <text class="note" x="566" y="88">Drives the screen</text>
+  <rect x="24" y="186" width="378" height="140" rx="14" fill="#21242c" stroke="#444b59"/>
+  <rect x="478" y="186" width="378" height="140" rx="14" fill="#192f2b" stroke="#58f5b5"/>
+  <g text-anchor="middle">
+    <text class="name" x="213" y="220">Default</text>
+    <text class="note" x="213" y="248">Capture and encode on RX 6800M</text>
+    <text class="value" x="213" y="297">64.66 FPS</text>
+    <text class="name mint" x="667" y="220">Use display GPU</text>
+    <text class="note" x="667" y="248">Capture and encode on the iGPU</text>
+    <text class="value mint" x="667" y="297">69.87 FPS</text>
+  </g>
+  <text class="note" text-anchor="middle" x="440" y="262">or</text>
+</svg>
