@@ -14,7 +14,7 @@ Use standard user privileges. The tray shows which game and audio sources are ac
 | Condition | User feedback | Internal response |
 | --- | --- | --- |
 | Unsupported GPU | Hardware unavailable. Retry. | Retire partial resources. Never silently encode on CPU. |
-| Audio unavailable | Choose another permitted track or disable audio. | Never widen capture. Reset timing on changed sources. |
+| Temporary audio loss | Reconnect the original devices to resume automatically. | Retire capture and clear live history. Retry only the authorized sources. Pause, lock or sleep cancels recovery. |
 | Key conflict | Rebind or use tray controls. | Keep other bindings usable. Never intercept keystrokes. |
 | Writer occupied | Busy. Wait for the current save. | Reject duplicates. Keep servicing privacy events. |
 | Storage limit or access failure | Save blocked. Review storage or change folder. | Preserve history where possible. Never delete clips automatically. |

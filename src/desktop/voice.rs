@@ -13,9 +13,14 @@ pub(super) enum Input {
     Discord,
 }
 
-const MISSING: Error = Error::Settings(
+const MISSING: Error = Error::MissingEndpoint(
     "Saved microphone unavailable. Reconnect it and retry, or click Microphone to forget it.",
 );
+
+pub(super) fn unavailable(error: &Error) -> bool {
+    matches!(error, Error::MissingEndpoint(_))
+        || matches!(error, Error::Input(cause) if cause.recoverable())
+}
 
 pub(super) fn microphones() -> Result<Vec<Endpoint>, Error> {
     // Enumerate metadata on a joined MTA. No capture handle leaves that thread.
@@ -32,7 +37,10 @@ fn exact_endpoint(id: &str, devices: Vec<Endpoint>) -> Result<Endpoint, Error> {
     let mut matching = devices.into_iter().filter(|(candidate, _)| candidate == id);
     match (matching.next(), matching.next()) {
         (Some(endpoint), None) => Ok(endpoint),
-        _ => Err(MISSING),
+        (None, _) => Err(MISSING),
+        _ => Err(Error::Settings(
+            "Several microphones have the same device ID. Check audio settings.",
+        )),
     }
 }
 
@@ -146,8 +154,13 @@ impl App {
         devices: impl FnOnce() -> Result<Vec<Endpoint>, Error>,
     ) -> Result<(), Error> {
         if self.draft.enabled[1] && self.mic.is_none() {
-            let id = self.draft.remembered.mic_id.as_deref().ok_or(MISSING)?;
-            self.mic = Some(exact_endpoint(id, devices().map_err(|_| MISSING)?)?);
+            let id = self
+                .draft
+                .remembered
+                .mic_id
+                .as_deref()
+                .ok_or(Error::NoAudio)?;
+            self.mic = Some(exact_endpoint(id, devices()?)?);
         }
         Ok(())
     }

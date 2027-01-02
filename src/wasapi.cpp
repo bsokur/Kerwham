@@ -78,6 +78,22 @@ HRESULT devices(IMMDeviceEnumerator** out) noexcept {
     return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                             IID_PPV_ARGS(out));
 }
+
+// The availability check and activation must enforce the same pinned ID,
+// direction and microphone eligibility, even after a device is reconnected.
+HRESULT selected_endpoint(LPCWSTR id, EDataFlow flow, ComPtr<IMMDevice>& device) noexcept {
+    ComPtr<IMMDeviceEnumerator> list;
+    HRESULT hr = devices(&list);
+    if (FAILED(hr)) return hr;
+    hr = list->GetDevice(id, &device);
+    // Only a missing device in this exact lookup means endpoint loss.
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (FAILED(hr)) return hr;
+    Endpoint selected{};
+    hr = describe(device.Get(), flow, &selected);
+    if (hr != S_OK) return hr;
+    return wcscmp(selected.id, id) == 0 ? S_OK : S_FALSE;
+}
 } // namespace
 
 // A named namespace keeps this callback's MSVC runtime type name stable
@@ -139,15 +155,9 @@ struct Input {
     bool running = false;
 
     HRESULT endpoint(LPCWSTR id, EDataFlow flow) noexcept {
-        ComPtr<IMMDeviceEnumerator> list;
-        HRESULT hr = devices(&list);
+        HRESULT hr = selected_endpoint(id, flow, device);
         if (FAILED(hr)) return hr;
-        hr = list->GetDevice(id, &device);
-        if (FAILED(hr)) return hr;
-        Endpoint selected{};
-        hr = describe(device.Get(), flow, &selected);
-        if (FAILED(hr)) return hr;
-        if (hr != S_OK || wcscmp(selected.id, id) != 0) return E_ACCESSDENIED;
+        if (hr != S_OK) return E_ACCESSDENIED;
         return device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
                                 nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
     }
@@ -213,6 +223,12 @@ extern "C" HRESULT kw_endpoints(Endpoint* results, UINT32 capacity, UINT32* coun
         if (hr == S_OK) ++*count;
     }
     return S_OK;
+}
+
+extern "C" HRESULT kw_endpoint_active(LPCWSTR id, bool output) noexcept {
+    if (!id || !*id) return E_INVALIDARG;
+    ComPtr<IMMDevice> device;
+    return selected_endpoint(id, output ? eRender : eCapture, device);
 }
 
 extern "C" HRESULT kw_audio_open(DWORD pid, LPCWSTR id, bool output, HANDLE ready, Input** out) noexcept {

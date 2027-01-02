@@ -9,7 +9,14 @@ use std::{
     ptr::{self, NonNull},
 };
 use windows::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_SUCH_DEVICE, ERROR_SERVICE_NOT_ACTIVE, HANDLE, S_OK,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Media::Audio::{
+        AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+        AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    },
     System::Threading::{CreateEventW, WaitForSingleObject},
 };
 use windows::core::{Error as Native, HRESULT};
@@ -21,7 +28,7 @@ thread_local! {
     pub(crate) static INVALIDATE_NEXT_POLL: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> = Default::default();
 }
 #[cfg(test)]
-pub(crate) const DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32; // AUDCLNT_E_DEVICE_INVALIDATED
+pub(crate) const DEVICE_INVALIDATED: i32 = AUDCLNT_E_DEVICE_INVALIDATED.0;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -29,6 +36,34 @@ pub(crate) enum Error {
     Invalid(&'static str),
     Discontinuity,
     Clock,
+}
+
+fn device_lost(code: HRESULT) -> bool {
+    code == AUDCLNT_E_DEVICE_INVALIDATED
+        || code == HRESULT::from_win32(ERROR_DEVICE_NOT_CONNECTED.0)
+        || code == HRESULT::from_win32(ERROR_NO_SUCH_DEVICE.0)
+}
+
+impl Error {
+    /// Only retry with a fresh stream after the caller revalidates its selection.
+    pub(crate) fn recoverable(&self) -> bool {
+        match self {
+            Self::Discontinuity => true,
+            Self::Native(_, error) => {
+                let code = error.code();
+                device_lost(code)
+                    || code == HRESULT::from_win32(ERROR_SERVICE_NOT_ACTIVE.0)
+                    || matches!(
+                        code,
+                        AUDCLNT_E_DEVICE_IN_USE
+                            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+                            | AUDCLNT_E_RESOURCES_INVALIDATED
+                            | AUDCLNT_E_SERVICE_NOT_RUNNING
+                    )
+            }
+            Self::Invalid(_) | Self::Clock => false,
+        }
+    }
 }
 
 impl std::error::Error for Error {
@@ -73,6 +108,7 @@ unsafe extern "C" {
         only_default: bool,
         output: bool,
     ) -> i32;
+    fn kw_endpoint_active(id: *const u16, output: bool) -> i32;
     fn kw_audio_open(
         pid: u32,
         id: *const u16,
@@ -102,9 +138,30 @@ fn text(data: &[u16]) -> Result<String, Error> {
 }
 
 #[derive(Clone, Copy)]
-enum Direction {
+pub(crate) enum Direction {
     Microphone,
     Output,
+}
+
+fn endpoint_id(id: &str) -> Result<Vec<u16>, Error> {
+    if id.is_empty() || id.contains('\0') || id.encode_utf16().count() >= 1024 {
+        return Err(Error::Invalid("endpoint ID"));
+    }
+    Ok(id.encode_utf16().chain([0]).collect())
+}
+
+/// Check the exact selected endpoint on an initialized MTA. This reads only
+/// device metadata. Activation repeats the checks because the device can change.
+pub(crate) fn endpoint_active(id: &str, direction: Direction) -> Result<bool, Error> {
+    let wide = endpoint_id(id)?;
+    // SAFETY: The terminated ID is borrowed only during this synchronous lookup.
+    let status =
+        unsafe { kw_endpoint_active(wide.as_ptr(), matches!(direction, Direction::Output)) };
+    if device_lost(HRESULT(status)) {
+        return Ok(false);
+    }
+    check("endpoint availability", status)?;
+    Ok(HRESULT(status) == S_OK)
 }
 
 fn devices(direction: Direction, only_default: bool) -> Result<Vec<(String, String)>, Error> {
@@ -223,10 +280,7 @@ impl Input {
     }
 
     fn endpoint(id: &str, direction: Direction) -> Result<Self, Error> {
-        if id.is_empty() || id.contains('\0') || id.encode_utf16().count() >= 1024 {
-            return Err(Error::Invalid("endpoint ID"));
-        }
-        let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+        let wide = endpoint_id(id)?;
         Self::open(0, Some((&wide, direction)), None)
     }
 
@@ -372,10 +426,46 @@ mod tests {
     }
 
     #[test]
+    fn recovery_is_limited_to_discontinuities_and_transient_audio_failures() {
+        use windows::Win32::{
+            Foundation::{E_ACCESSDENIED, E_FAIL, E_INVALIDARG, ERROR_NOT_FOUND},
+            Media::Audio::{AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_E_WRONG_ENDPOINT_TYPE},
+        };
+        let recoverable = |code| Error::Native("capture", Native::from_hresult(code)).recoverable();
+        assert!(Error::Discontinuity.recoverable());
+        for code in [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_RESOURCES_INVALIDATED,
+            AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+            AUDCLNT_E_DEVICE_IN_USE,
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            HRESULT::from_win32(ERROR_SERVICE_NOT_ACTIVE.0),
+            HRESULT::from_win32(ERROR_DEVICE_NOT_CONNECTED.0),
+            HRESULT::from_win32(ERROR_NO_SUCH_DEVICE.0),
+        ] {
+            assert!(recoverable(code), "{code:?}");
+        }
+        assert!(!Error::Clock.recoverable());
+        assert!(!Error::Invalid("endpoint ID").recoverable());
+        for code in [
+            E_ACCESSDENIED,
+            E_FAIL,
+            E_INVALIDARG,
+            HRESULT::from_win32(ERROR_NOT_FOUND.0),
+            AUDCLNT_E_UNSUPPORTED_FORMAT,
+            AUDCLNT_E_WRONG_ENDPOINT_TYPE,
+        ] {
+            assert!(!recoverable(code), "{code:?}");
+        }
+    }
+
+    #[test]
     fn identity_and_clock_rejections_require_no_device() -> Result<(), Error> {
         for id in ["", "a\0b", &"x".repeat(1024)] {
             assert!(Input::microphone(id).is_err());
             assert!(Input::system(id).is_err());
+            assert!(endpoint_active(id, Direction::Microphone).is_err());
+            assert!(endpoint_active(id, Direction::Output).is_err());
         }
         assert!(Input::process(0).is_err());
         assert!(Input::process(std::process::id()).is_err());
@@ -405,11 +495,17 @@ mod tests {
         assert!(outputs.iter().any(|(id, _)| *id == default));
         for (id, name) in &outputs {
             assert!(!id.is_empty() && !name.is_empty());
+            assert!(endpoint_active(id, Direction::Output)?);
+            assert!(!endpoint_active(id, Direction::Microphone)?);
             assert!(Input::microphone(id).is_err());
         }
         for (id, _) in microphones()? {
+            assert!(endpoint_active(&id, Direction::Microphone)?);
+            assert!(!endpoint_active(&id, Direction::Output)?);
             assert!(Input::system(&id).is_err());
         }
+        let missing = "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}";
+        assert!(!endpoint_active(missing, Direction::Output)?);
         assert!(Input::system("missing-playback-device").is_err());
         Ok(())
     }

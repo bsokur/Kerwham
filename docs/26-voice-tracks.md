@@ -44,7 +44,7 @@ The System audio original uses the first audio slot in place of Game. Its volume
 
 Turning off a saved app revokes permission and keeps the disabled preset. Removal also forgets its identity and mix settings. Saving the game list or mix settings cannot authorize a new app. The Discord preset retains its publisher check.
 
-On loss of a required input, stop intake and invalidate pending work and live history. Require an explicit retry or source change. Never substitute system audio, another endpoint or a different process. A confirmed unexpected game exit may preserve existing packets under crash grace.
+On loss of a required input, stop intake and invalidate pending work and live history. The desktop recorder retries temporary WASAPI failures, discontinuities and packet stalls on the existing selection. Check all pinned endpoint IDs and directions before reopening, and revalidate the original window, game and required processes. Never substitute system audio, another endpoint or a different process. An access denial or identity failure requires user action. A confirmed unexpected game exit may preserve existing packets under crash grace.
 
 ## F9 saves one stereo track
 

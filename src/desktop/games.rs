@@ -15,6 +15,11 @@ const MODES: [(CaptureMode, &str); 3] = [
 
 pub(super) enum GameWatch {
     Windows(Watch),
+    // No game hooks or capture clients while a remembered device is absent.
+    Audio {
+        output: Option<String>,
+        mic: Option<String>,
+    },
     // No window hooks. Only a verified clean process exit can release us.
     Exit,
 }
@@ -34,6 +39,9 @@ impl App {
     }
 
     pub(super) fn detection(&self) -> &'static str {
+        if self.waiting_for_audio() {
+            return "Waiting for saved audio devices";
+        }
         if matches!(self.watch, Some(GameWatch::Exit)) {
             return "Waiting for the game to close";
         }
@@ -51,6 +59,10 @@ impl App {
 
     pub(super) fn waiting_for_game(&self) -> bool {
         self.auto_target.is_some() && self.worker.is_none()
+    }
+
+    pub(super) fn waiting_for_audio(&self) -> bool {
+        matches!(self.watch, Some(GameWatch::Audio { .. }))
     }
 
     pub(super) fn next_action(&self) -> Result<Action, Error> {
@@ -172,6 +184,7 @@ impl App {
                 _ if self.rules_unsaved => "Rules unsaved. Save before restarting.",
                 Manual => "Choose a window to start each recording.",
                 _ if active => "One selection active. No automatic switching.",
+                _ if self.waiting_for_audio() => "Waiting for saved audio devices.",
                 _ if matches!(self.watch, Some(GameWatch::Exit)) => {
                     "Waiting for the game to close."
                 }
@@ -186,6 +199,19 @@ impl App {
 
     pub(super) fn arm(&mut self) -> Result<(), Error> {
         self.arm_for(None)
+    }
+
+    pub(super) fn wait_for_saved_audio(&mut self) -> Result<(), Error> {
+        self.form.settle_timer(true)?;
+        self.watch = Some(GameWatch::Audio {
+            output: self.draft.system.clone(),
+            mic: self.draft.remembered.mic_id.clone(),
+        });
+        self.games_status()?;
+        self.form.text(
+            NOTICE,
+            "Saved audio unavailable. Detection will resume when the original devices return.",
+        )
     }
 
     pub(super) fn wait_for_exit(
@@ -223,6 +249,9 @@ impl App {
         if self.watch.is_none() && self.worker.is_none() && !self.quitting && self.draft.can_watch()
         {
             if let Err(error) = self.check_voice_ready() {
+                if target.is_none() && voice::unavailable(&error) {
+                    return self.wait_for_saved_audio();
+                }
                 // The switch may already be saved. Show that detection
                 // remains paused and leave Resume available after repair.
                 self.games_status()?;
@@ -269,6 +298,9 @@ impl App {
     }
 
     pub(super) fn discover(&mut self) -> Result<(), Error> {
+        if self.waiting_for_audio() {
+            return Ok(());
+        }
         if self.worker.is_none()
             && let Some(target) = &self.auto_target
         {
@@ -307,7 +339,52 @@ impl App {
         self.inspect_game()
     }
 
+    pub(super) fn retry_saved_audio(
+        &mut self,
+        outputs: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
+        microphones: impl FnOnce() -> Result<Vec<voice::Endpoint>, Error>,
+    ) -> Result<(), Error> {
+        let Some(GameWatch::Audio { output, mic }) = &self.watch else {
+            return Ok(());
+        };
+        if !self.draft.can_watch()
+            || self.draft.system != *output
+            || self.draft.remembered.mic_id != *mic
+            || self.draft.enabled[1] != mic.is_some()
+            || self
+                .mic
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id) != mic.as_ref())
+            || !approvals::unlocked()
+        {
+            return self.suspend();
+        }
+        // Require both exact matches on this check. The output might have
+        // disconnected again while we were waiting for the microphone.
+        let ready = self.resolve_output(outputs).and_then(|()| {
+            self.mic = None;
+            self.resolve_microphone(microphones)
+        });
+        match ready {
+            Err(error) if voice::unavailable(&error) => Ok(()),
+            Err(error) => {
+                self.suspend()?;
+                Err(error)
+            }
+            Ok(()) => {
+                self.disarm();
+                self.preferences()?;
+                self.arm()?;
+                self.form
+                    .text(NOTICE, "Audio ready. Automatic detection is on.")
+            }
+        }
+    }
+
     pub(super) fn settled(&mut self) -> Result<(), Error> {
+        if self.waiting_for_audio() {
+            return self.retry_saved_audio(system::outputs, voice::microphones);
+        }
         self.form.settle_timer(false)?;
         let Some(id) = self.settling.take() else {
             return Ok(());
@@ -439,6 +516,9 @@ impl App {
         }
         self.permissions(mode, self.draft.games.clone())?;
         self.arm()?;
+        if self.waiting_for_audio() {
+            return Ok(());
+        }
         self.form.text(
             NOTICE,
             match mode {

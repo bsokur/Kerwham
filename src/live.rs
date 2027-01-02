@@ -34,6 +34,7 @@ pub(crate) const PAYLOAD: usize = 176 * MIB - 13 * MIB - replay_writer::RESERVE;
 pub(crate) mod desktop;
 mod inputs;
 pub(crate) mod metrics;
+mod recovery;
 
 struct Options {
     quality: Quality,
@@ -716,16 +717,26 @@ impl<'a> Session<'a> {
             u32::try_from(size.Height).map_err(|_| Error::Size)?,
         ];
         let mut last_live = self.start.elapsed();
+        let mut retry = Duration::ZERO;
         let result = loop {
             let profile = self.begin_generation(input)?;
+            if !retry.is_zero() {
+                #[cfg(test)]
+                drive(self)?;
+                if let Err(error) = self.wait_for_audio(retry, source, &peers, mic) {
+                    break Err(error);
+                }
+            }
+            let attempt = Instant::now();
             let heartbeat = Cell::new(None);
             let still = Cell::new(false);
-            let result = {
+            let mut audio_teardown = Ok(());
+            let result = (|| {
+                source.check()?;
                 peers.check(&game)?;
                 if self.controls.stopped() {
                     return Err(Error::Cancelled);
                 }
-                let mut audio_teardown = Ok(());
                 let mut audio =
                     inputs::Inputs::open(self, &game, &peers, mic, &mut audio_teardown)?;
                 source.check()?;
@@ -740,7 +751,7 @@ impl<'a> Session<'a> {
                     ..Default::default()
                 };
                 let drive = &mut drive;
-                let video_result = live_video::run(
+                live_video::run(
                     source,
                     profile,
                     opts.display_gpu,
@@ -765,6 +776,15 @@ impl<'a> Session<'a> {
                         }
                         if !started {
                             audio.start(&session.controls)?;
+                            if !retry.is_zero()
+                                && let Some(ui) = session.desktop
+                            {
+                                session.controls.discard_hotkeys();
+                                // Publish that inputs are running even if an
+                                // earlier sealed save delays normal refresh.
+                                // The new replay has no savable packets yet.
+                                ui.refresh(session, session.start.elapsed(), false)?;
+                            }
                             started = true;
                         }
                         if let Some(packet) = packet {
@@ -789,11 +809,22 @@ impl<'a> Session<'a> {
                     },
                     heartbeat,
                     still,
-                );
-                // The last audio poll can fail while video exits. A failed
-                // generation cannot restart at 30 fps or enter crash grace.
-                crate::capture::retired(video_result, audio_teardown)
-            }; // All media objects retire before any generation change.
+                )
+            })();
+            // Only retry a primary audio failure. A late join failure must
+            // never turn a failed video teardown or source loss into a retry.
+            if let Err(error) = audio_teardown {
+                break Err(error);
+            }
+            if let Err(error) = &result
+                && self.desktop.is_some()
+                && recovery::recoverable(error)
+                && !self.controls.stopped()
+            {
+                retry = recovery::next_delay(retry, attempt.elapsed());
+                self.restart_generation(true)?;
+                continue;
+            }
             if result.is_err() || !self.should_reduce() || self.controls.stopped() {
                 break result;
             }
@@ -802,6 +833,7 @@ impl<'a> Session<'a> {
                 return Err(Error::Identity);
             }
             self.reduce_rate()?;
+            retry = Duration::ZERO;
         };
         if let Some(ui) = self.desktop {
             ui.end_live();
@@ -883,26 +915,36 @@ impl<'a> Session<'a> {
     }
 
     fn reduce_rate(&mut self) -> Result<(), Error> {
-        // This transition is one-way for this selection. Preserve the pool
-        // and any sealed writer while discarding unsealed requests and media.
         if !self.should_reduce() {
             return Err(Error::Device);
         }
+        self.restart_generation(false)?;
         if let Some(ui) = self.desktop {
-            ui.end_live();
-            ui.clear_apps();
             ui.notice("Encoder busy. Switched to 30 fps and cleared replay history.".into());
         }
-        self.controls.discard_hotkeys();
-        self.replay.pause();
-        self.pending = None;
-        self.notify(false)?;
-        self.key = Key::new(2, 2);
         self.quality = Quality::Custom {
             resolution: self.quality.resolution(),
             fps: 30,
             bitrate: self.quality.bitrate(),
         };
+        Ok(())
+    }
+
+    // Keep the allocation, replay duration and any sealed writer. No unsealed
+    // samples, requests or automatic track assignments can cross the gap.
+    fn restart_generation(&mut self, recovering_audio: bool) -> Result<(), Error> {
+        if let Some(ui) = self.desktop {
+            let seconds = ui.restart(recovering_audio);
+            if seconds != 0 {
+                self.history = seconds;
+            }
+        }
+        self.controls.discard_hotkeys();
+        self.replay.pause();
+        self.pending = None;
+        self.notify(false)?;
+        let next = self.key.generation().checked_add(1).ok_or(Error::Clock)?;
+        self.key = Key::new(next, next);
         self.stats = live_video::Stats::default();
         self.counters.restart();
         self.assigned = [false; 3];

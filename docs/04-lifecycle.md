@@ -12,10 +12,12 @@ One coordinator owns the session. The tray stays responsive while a separate wor
 | Buffering | First playable range | Ready. Show retained duration and enable available saves. |
 | Ready | Packet loss or timing gap | Buffering. Cancel unsealed requests, clear broken history and wait for a clean start. |
 | Active | Confirmed unexpected game exit | Frozen if enabled with playable history. Stop every input, reject late callbacks and retain only complete media. Otherwise clear. |
-| Active or Frozen | Pause, lock, sleep or source change | Paused. Stop intake, invalidate the generation, cancel pending saves and release history. Require explicit resume. |
+| Active | Temporary desktop audio failure | Waiting for audio. Retire all inputs, discard unsealed requests and history, and keep the original selection. |
+| Waiting for audio | All original audio devices available | Starting. Recheck the window and process identities and build fresh replay history. |
+| Active, Waiting for audio or Frozen | Pause, lock, sleep or source change | Paused. Stop intake, invalidate the generation, cancel pending saves and release history. Require explicit resume. |
 | Any | Quit | Stopping. Clear history, unregister hotkeys, retire callbacks, resolve jobs, join workers and release resources. |
 
-Normal exit, ambiguous window loss and Frozen expiry cancel pending saves, clear history and return to Idle. Frozen defaults to 30 seconds. Device loss, incompatible format or bad clocks clear capture and enter Faulted. Revoked approval clears history immediately.
+Normal exit, ambiguous window loss and Frozen expiry cancel pending saves, clear history and return to Idle. Frozen defaults to 30 seconds. Video device loss, incompatible format or bad clocks clear capture and enter Faulted. Revoked approval clears history immediately.
 
 ## Handoff rules
 

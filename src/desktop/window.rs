@@ -631,8 +631,8 @@ impl Form {
         Ok(())
     }
     pub(super) fn settle_timer(&self, active: bool) -> Result<(), Error> {
-        // SAFETY: owner-thread timer with no callback. Disarmed on the
-        // first tick or any stop. A queued stale tick conveys no authority.
+        // SAFETY: owner-thread timer with no callback. It repeats only while
+        // waiting for saved audio. Any stop disarms it. Stale ticks cannot arm.
         unsafe {
             if active {
                 if SetTimer(Some(self.hwnd), 3, 750, None) == 0 {

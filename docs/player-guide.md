@@ -117,6 +117,10 @@ To skip the window picker, open **Settings → Games → Recording mode**, choos
 
 **Waiting for the game to close** means the game window disappeared but the process is still running. In **All detected games**, Kerwham clears history and stops recording while it waits. Once the game exits cleanly, Kerwham checks the foreground again, even if the game was minimized or the next game is already open. You don’t need to switch windows or press **Resume**.
 
+**Waiting for audio** means Windows interrupted an audio stream or a selected device disconnected. Kerwham stops all inputs and clears the interrupted replay. Leave the game open and reconnect the original headphones, speakers or microphone. Once all selected devices are ready, recording restarts on the same window with fresh history. A brief glitch can recover on its own. Saved clips stay intact. Use **Pause and clear** to cancel the restart.
+
+**Waiting for saved audio devices** can appear if you launch Kerwham before a remembered device is available. In either automatic mode, detection resumes when the original devices return. Kerwham checks Windows device IDs, even when two devices have the same name. If Windows assigned a new ID, pause and select the device again.
+
 **Pause and clear** and **Games → Pause automatic detection** both cancel a pending restart. To watch for games again, choose **Games → Resume automatic detection**. If you originally used the window picker, use **Choose window** again after a minimize.
 
 **Exclude a game** lets you choose its actual game `.exe` before launch. A launcher and the game it starts can be different executables. During capture, **Stop and exclude this game** stops recording, clears live history and pauses detection. Use **Review exclusions** while idle to remove a rule. Exclusions block both automatic modes, including after an update at the same path. Add a new rule if the executable moves or changes name. Manual selection and separately enabled audio inputs remain available.
@@ -160,7 +164,7 @@ Choose **Save settings** and confirm to use Automatic tracks on future launches,
 - **F8** saves a video with the system track and a separate microphone track when enabled. Adjust **In mix** and **Volume %** for the default playback mix. You can edit the two originals independently. You cannot separate apps from the system track later.
 - **F9** uses the same system and microphone mix, with the same volume settings, in one stereo M4A.
 
-Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disappears, reconnect it or choose another before recording. Switching back to **Individual apps** forgets the saved output and restores your individual choices. See the [system audio tests and limitations](../evidence/M3.md#all-system-audio).
+Click **Save settings** and confirm the output to use it on future launches, including automatic recordings. Otherwise the choice lasts for this launch. Kerwham binds to that exact device. Changing the Windows default leaves the binding unchanged. If the device disconnects during recording, reconnect it to resume automatically. Switching back to **Individual apps** forgets the saved output and restores your individual choices. See the [system audio tests and limitations](../evidence/M3.md#all-system-audio).
 
 ### Remember your microphone and Discord
 
@@ -170,7 +174,7 @@ Click **Save settings** and confirm the output to use it on future launches, inc
 
 Saved inputs apply to manual recordings and both automatic modes, including after Windows sign-in. Saving an input leaves the recording mode unchanged. Recording can include nearby voices, Discord conversations and alerts. Share clips only with permission.
 
-Kerwham keeps the selected microphone's device ID locally. If that microphone is missing, recording stays off. Reconnect it and choose a window or resume automatic detection. **Forget mic** turns off the microphone and removes the saved permission. **Turn off mic** ends a selection made for this launch. To switch devices, turn off the current mic, then open **Microphone** again. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](../evidence/M3.md#saved-voice-settings).
+Kerwham keeps the selected microphone's device ID locally. If it disconnects during recording, reconnect the same microphone to resume automatically. **Forget mic** turns off the microphone and removes the saved permission. **Turn off mic** ends a selection made for this launch. To switch devices, turn off the current mic, then open **Microphone** again. Kerwham checks the desktop Discord process again before recording. Console sessions still require explicit input flags. See the [saved voice settings checks](../evidence/M3.md#saved-voice-settings).
 
 ### Record application audio
 

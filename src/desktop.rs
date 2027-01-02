@@ -563,10 +563,17 @@ impl App {
         app.form.text(NOTICE, &notice)?;
         app.preferences()?;
         app.sync()?;
-        if let Err(error) = restored.and_then(|()| app.arm()) {
+        let armed = match restored {
+            Err(error) if app.draft.can_watch() && voice::unavailable(&error) => {
+                app.wait_for_saved_audio()
+            }
+            Err(error) => Err(error),
+            Ok(()) => app.arm(),
+        };
+        if let Err(error) = armed {
             app.games_status()?;
             app.form.text(NOTICE, &error.to_string())?;
-        } else if app.watch.is_some() {
+        } else if app.watch.is_some() && !app.waiting_for_audio() {
             app.form.text(
                 NOTICE,
                 "Automatic detection is on. Review recording mode and exclusions in Games.",
@@ -866,7 +873,11 @@ impl App {
                 self.auto_target.is_none() && !current.frozen && current.game.is_some(),
             )?;
         }
-        if current.fps > 0 && self.status.fps == 0 && self.auto_target.is_some() {
+        if current.fps > 0
+            && self.status.fps == 0
+            && !self.status.recovering_audio
+            && self.auto_target.is_some()
+        {
             self.tray.notice(&format!(
                 "Recording {} · {}",
                 if self.draft.mode == CaptureMode::Detected {
@@ -958,7 +969,12 @@ impl App {
         let video_changed = current.fps != self.status.fps
             || current.size != self.status.size
             || current.mbps != self.status.mbps;
-        if current.frozen && !self.status.frozen {
+        if current.recovering_audio && !self.status.recovering_audio {
+            self.form.text(
+                INPUTS,
+                "Replay cleared. Recording will resume when the original audio devices are ready.",
+            )?;
+        } else if current.frozen && !self.status.frozen {
             self.form.text(
                 INPUTS,
                 "All inputs stopped. Only the frozen replay can be saved.",
@@ -1186,7 +1202,7 @@ impl App {
                 if !self
                     .worker
                     .as_ref()
-                    .is_some_and(|w| w.save(id == AUDIO, self.status.frozen, self.status.fps))
+                    .is_some_and(|w| w.save_from(id == AUDIO, &self.status))
                 {
                     self.form.text(
                         NOTICE,
@@ -1339,6 +1355,9 @@ impl App {
     fn run(mut self, sign_in: bool) -> Result<(), Error> {
         if !sign_in || !self.tray.available() {
             self.form.show();
+        } else if self.waiting_for_audio() {
+            self.tray
+                .notice("Waiting for saved audio devices. Detection will resume automatically.");
         } else if self.draft.system.is_some() && self.output_name.is_none() {
             self.tray
                 .notice("Saved audio output unavailable. Review Audio mixer.");

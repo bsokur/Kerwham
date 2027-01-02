@@ -2,7 +2,7 @@
 use super::*;
 use voice::Endpoint;
 
-const MISSING: Error = Error::Settings(
+const MISSING: Error = Error::MissingEndpoint(
     "Selected output unavailable. Reconnect it or choose another output in Audio mixer.",
 );
 const AUTOMATIC_SCOPE: &str = concat!(
@@ -35,15 +35,14 @@ impl App {
     ) -> Result<(), Error> {
         self.output_name = None;
         if let Some(id) = &self.draft.system {
-            let mut matching = devices()
-                .map_err(|_| MISSING)?
-                .into_iter()
-                .filter(|d| &d.0 == id);
+            let mut matching = devices()?.into_iter().filter(|d| &d.0 == id);
             let Some((_, name)) = matching.next() else {
                 return Err(MISSING);
             };
             if matching.next().is_some() {
-                return Err(MISSING);
+                return Err(Error::Settings(
+                    "Several outputs have the same device ID. Check audio settings.",
+                ));
             }
             self.output_name = Some(name);
         }

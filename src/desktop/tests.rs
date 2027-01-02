@@ -340,10 +340,12 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     let mut missing = App::open_profile(file.clone(), root.clone(), || {
         Ok(vec![("another-id".into(), mic.1.clone())])
     })?;
-    assert!(missing.worker.is_none() && missing.watch.is_none());
+    assert!(missing.worker.is_none() && missing.waiting_for_audio());
     assert!(missing.mic.is_none() && missing.draft.enabled[1]);
     assert!(!missing.draft.enabled[2] && missing.draft.audio.discord.mix);
-    missing.resolve_microphone(|| Ok(vec![mic.clone()]))?;
+    missing.retry_saved_audio(|| Err(Error::NoAudio), || Ok(vec![mic.clone()]))?;
+    assert!(matches!(missing.watch, Some(games::GameWatch::Windows(_))));
+    missing.suspend()?;
     assert_eq!(missing.mic, Some(mic));
     missing.command(MIC)?;
     missing.permissions(CaptureMode::Manual, Vec::new())?;
@@ -356,6 +358,54 @@ fn saved_voice_permissions_reopen_and_revoke_without_devices() -> Result<(), Err
     assert_eq!(lookups, 0);
     assert_eq!(last.draft.enabled, [true, false, false]);
     drop(last);
+    fs::remove_file(file)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "temporary profile, native timer and simulated output and mic IDs, no recording"]
+fn saved_audio_wait_rearms_detection_only_with_both_original_ids() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let file = app.file.clone();
+    let original = ("output-A".to_owned(), "Headset".to_owned());
+    let mic = ("mic-A".to_owned(), "Headset".to_owned());
+    let other = ("output-B".to_owned(), original.1.clone());
+    app.set_output(Some(original.clone()), |_, _, _| true)?;
+    app.mic = Some(mic.clone());
+    app.draft.enabled[1] = true;
+    app.save_preferences(|_, _, _| true)?;
+    app.permissions(CaptureMode::Detected, Vec::new())?;
+    drop(app);
+    for pause in [true, false] {
+        let mut app = App::open_with_outputs(
+            file.clone(),
+            root.clone(),
+            || Ok(vec![("mic-B".into(), mic.1.clone())]),
+            || Ok(vec![other.clone()]),
+        )?;
+        assert!(app.waiting_for_audio() && app.worker.is_none());
+        assert!(app.mic.is_none() && app.output_name.is_none());
+        app.discover()?;
+        assert!(app.settling.is_none());
+        app.retry_saved_audio(|| Ok(vec![other.clone(), original.clone()]), || Ok(vec![]))?;
+        assert!(app.waiting_for_audio() && app.mic.is_none());
+        app.retry_saved_audio(|| Ok(vec![other.clone()]), || Ok(vec![mic.clone()]))?;
+        assert!(app.waiting_for_audio() && app.output_name.is_none());
+        if pause {
+            app.command(RESUME)?;
+        }
+        app.retry_saved_audio(|| Ok(vec![original.clone()]), || Ok(vec![mic.clone()]))?;
+        if pause {
+            app.settled()?;
+        }
+        assert_eq!(
+            matches!(app.watch, Some(games::GameWatch::Windows(_))),
+            !pause
+        );
+        assert!(!app.waiting_for_audio() && app.worker.is_none());
+        app.suspend()?;
+    }
     fs::remove_file(file)?;
     fs::remove_dir(root)?;
     Ok(())

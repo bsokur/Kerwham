@@ -17,6 +17,8 @@ pub(crate) struct Status {
     pub(crate) video: bool,
     pub(crate) audio: bool,
     pub(crate) frozen: bool,
+    pub(crate) recovering_audio: bool,
+    pub(crate) generation: u64,
     pub(crate) published: u64,
     pub(crate) fps: u32,
     pub(crate) size: [u16; 2],
@@ -46,12 +48,6 @@ pub(super) struct Bridge {
 }
 
 impl Bridge {
-    pub(super) fn clear_apps(&self) {
-        let mut status = self.status();
-        status.automatic_apps.clear();
-        status.automatic_full = false;
-    }
-
     pub(super) fn sample_if_requested(&self, session: &Session<'_>) {
         if self.sample.swap(false, Ordering::Acquire) {
             let metrics = metrics::Sample::read(session);
@@ -79,11 +75,18 @@ impl Bridge {
         self.stop.load(Ordering::Acquire) || stop::cancelled()
     }
 
+    #[cfg(test)]
     pub(super) fn save(&self, audio: bool, frozen: bool, fps: u32) -> bool {
+        let generation = self.status().generation;
+        self.queue_save(audio, frozen, fps, generation)
+    }
+
+    fn queue_save(&self, audio: bool, frozen: bool, fps: u32, generation: u64) -> bool {
         let Ok(mut status) = self.snapshot.try_lock() else {
             return false;
         };
-        if status.fps != fps
+        if status.generation != generation
+            || status.fps != fps
             || status.frozen != frozen
             || self.cancelled()
             || !(if audio { status.audio } else { status.video })
@@ -156,6 +159,8 @@ impl Bridge {
         let mut status = self.status();
         if self.queued.load(Ordering::Acquire) == 0 && !self.cancelled() {
             status.line = line;
+            status.generation = session.key.generation();
+            status.recovering_audio = false;
             status.fps = session.quality.fps();
             status.size = session.stats.size;
             status.mbps = session.stats.mbps;
@@ -168,22 +173,40 @@ impl Bridge {
     }
 
     pub(super) fn end_live(&self) {
+        self.invalidate(&mut self.status());
+    }
+
+    pub(super) fn restart(&self, recovering_audio: bool) -> u16 {
+        let mut status = self.status();
+        let history = self.invalidate(&mut status);
+        status.automatic_apps.clear();
+        status.automatic_full = false;
+        status.metrics = None;
+        if recovering_audio {
+            status.recovering_audio = true;
+            status.line = "Waiting for audio…".into();
+        }
+        history
+    }
+
+    fn invalidate(&self, status: &mut Status) -> u16 {
         // Serialize the transition with UI admission. Recovery publishes
         // new readiness only after its own immutable cutoffs are known.
-        let mut status = self.status();
         status.line = "Inputs off".into();
+        status.recovering_audio = false;
         status.fps = 0;
         status.size = [0; 2];
         status.mbps = 0;
-        self.history.store(0, Ordering::Release);
         status.video = false;
         status.audio = false;
         self.queued.store(0, Ordering::Release);
+        self.take_history()
     }
 
     fn finish(&self) {
         let mut status = self.status();
         status.line = "Stopped".into();
+        status.recovering_audio = false;
         status.source.clear();
         status.automatic_apps.clear();
         status.automatic_full = false;
@@ -391,6 +414,12 @@ impl Recorder {
         Ok(())
     }
 
+    pub(crate) fn save_from(&self, audio: bool, seen: &Status) -> bool {
+        self.ui
+            .queue_save(audio, seen.frozen, seen.fps, seen.generation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn save(&self, audio: bool, frozen: bool, fps: u32) -> bool {
         self.ui.save(audio, frozen, fps)
     }
@@ -715,6 +744,34 @@ mod tests {
     }
 
     #[test]
+    fn audio_retry_preserves_duration_and_rejects_old_clicks_at_the_same_fps() {
+        let ui = Bridge::default();
+        {
+            let mut status = ui.status();
+            status.fps = 60;
+            status.generation = 1;
+            status.video = true;
+            status.automatic_apps.push("previous.exe".into());
+        }
+        assert!(ui.queue_save(false, false, 60, 1));
+        ui.history.store(45, Ordering::Release);
+        assert_eq!(ui.restart(true), 45);
+        assert_eq!(ui.take_history(), 0);
+        assert_eq!(ui.take(), None);
+        {
+            let mut status = ui.status();
+            assert!(status.recovering_audio && status.automatic_apps.is_empty());
+            assert!(!status.can_change_history(60));
+            status.recovering_audio = false;
+            status.fps = 60;
+            status.generation = 2;
+            status.video = true;
+        }
+        assert!(!ui.queue_save(false, false, 60, 1));
+        assert!(ui.queue_save(false, false, 60, 2));
+    }
+
+    #[test]
     fn privacy_bypasses_a_full_save_slot_and_a_new_selection_starts_empty() {
         let ui = Bridge::default();
         assert!(!ui.save(true, false, 0));
@@ -837,6 +894,41 @@ mod tests {
         worker.join()?;
         assert!(!status.video && !status.audio && status.game.is_none());
         assert!(status.check_game_exit && !process.exited()?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "generated window and nonexistent endpoint IDs, no recording or hotkeys"]
+    fn missing_audio_wait_ends_on_stop_or_game_exit() -> Result<(), Error> {
+        let _mta = crate::initialize()?;
+        for output in [true, false] {
+            let mut settings = Settings::defaults(std::env::temp_dir());
+            settings.mode = crate::settings::CaptureMode::Detected;
+            settings.grace = 0;
+            settings.enabled = [output, !output, false];
+            let missing = "{00000000-0000-0000-0000-000000000000}";
+            settings.system = output.then(|| format!("{{0.0.0.00000000}}.{missing}"));
+            let mic = (!output).then(|| format!("{{0.0.1.00000000}}.{missing}"));
+            let mut child = crate::fixture_window::Window::silent_motion()?;
+            let source = child.source()?;
+            let worker = Recorder::launch(settings, mic, false, move |_, _| Ok((source, ())))?;
+            wait(&worker, |status| status.recovering_audio)?;
+            thread::sleep(Duration::from_millis(1200));
+            let status = worker.status();
+            assert!(status.recovering_audio && !status.video && !status.audio);
+            assert_eq!(status.fps, 0);
+            assert!(!worker.save_from(false, &status) && !worker.save_from(true, &status));
+            if output {
+                child.stop()?;
+            } else {
+                worker.stop();
+            }
+            wait(&worker, |status| status.line == "Stopped")?;
+            let status = worker.status();
+            worker.join()?;
+            assert_eq!(status.check_game_exit, output);
+            assert!(!status.recovering_audio && !status.frozen);
+        }
         Ok(())
     }
 
