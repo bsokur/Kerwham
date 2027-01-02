@@ -175,6 +175,7 @@ pub(super) fn colors(dc: HDC, child: HWND, edit: bool) -> LRESULT {
             | 150..=152
             | 161..=164
             | 212..=218
+            | 226..=227
             | SYSTEM_SCOPE
             | SYSTEM_MIX => MUTED,
             _ => TEXT,
@@ -452,6 +453,7 @@ impl Ink {
                 | FPS
                 | BITRATE
                 | PRESET
+                | VERIFICATION
                 | REVIEW
                 | EXCLUSIONS
                 | AUTO

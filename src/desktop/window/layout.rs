@@ -102,23 +102,41 @@ impl Form {
         )?;
 
         heading(147, "Hardware H.264", left)?;
-        row(PRESET, "Preset", left, 267)?;
-        button(HEIGHT_CHOICE, "Size", left, 315, 187, 38)?;
-        button(FPS, "Frame rate", 245, 315, 187, 38)?;
-        row(BITRATE, "Video bitrate", left, 363)?;
-        hint(148, "Native supports up to 4K. No upscaling.", left, 418)?;
-        hint(PREVIEW, "", left, 461)?;
-        heading(149, "Encoder options", right)?;
-        row(ADAPTIVE, "Auto 60 → 30 fps", right, 267)?;
+        row(PRESET, "Preset", left, 259)?;
+        hint(
+            227,
+            "Changing size, rate or bitrate selects Custom.",
+            left,
+            302,
+        )?;
+        button(HEIGHT_CHOICE, "Size", left, 333, 187, 38)?;
+        button(FPS, "Frame rate", 245, 333, 187, 38)?;
+        hint(148, "Native supports up to 4K. No upscaling.", left, 376)?;
+        row(BITRATE, "Video bitrate", left, 407)?;
+        hint(PREVIEW, "", left, 450)?;
+        heading(149, "Recording and saving", right)?;
+        row(ADAPTIVE, "Auto 60 → 30 fps", right, 259)?;
         hint(
             151,
-            "After 10 s of sustained skips, restart at 30 fps.",
+            "Switching after 10 s of skips clears replay.",
             right,
-            322,
+            302,
         )?;
-        hint(150, "A rate change clears replay history.", right, 345)?;
-        row(DISPLAY_GPU, "Use display GPU", right, 405)?;
-        hint(152, "For hybrid GPUs. Requires D3D12 H.264.", right, 461)?;
+        row(DISPLAY_GPU, "Use display GPU", right, 333)?;
+        hint(152, "For hybrid GPUs. Requires D3D12 H.264.", right, 376)?;
+        row(VERIFICATION, "Clip verification    Fast", right, 407)?;
+        hint(
+            150,
+            "Fast checks keyframes and can miss damage.",
+            right,
+            450,
+        )?;
+        hint(
+            226,
+            "Full checks every frame on two CPU threads.",
+            right,
+            472,
+        )?;
 
         heading(159, "Startup and capture", left)?;
         row(SIGN_IN, "Start at sign-in", left, 267)?;

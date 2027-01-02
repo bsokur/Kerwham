@@ -27,7 +27,8 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
         GALLERY,
         APPLY,
     ]);
-    let mut buttons = Vec::<(u16, RECT)>::new();
+    let mut labels = Vec::new();
+    let mut bounds = Vec::<(u16, RECT)>::new();
     let mut origin = POINT::default();
     let mut client = RECT::default();
     // SAFETY: inspect only the test's live parent and its children. All
@@ -51,6 +52,7 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                         | LIMIT..=RESCAN
                         | PRESET..=ADAPTIVE
                         | DISPLAY_GPU
+                        | VERIFICATION
                         | SIGN_IN..=RESUME
                         | EXCLUDE | EXCLUSIONS
                         | EXPORT
@@ -58,6 +60,8 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                 );
                 if shown && interactive {
                     controls.push(id);
+                } else if shown {
+                    labels.push(id);
                 }
             }
         }
@@ -67,12 +71,18 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
             order.push(item);
             item = GetNextDlgTabItem(form.hwnd, Some(item), false)?;
         }
-        for id in controls {
+        if page == ADVANCED {
+            assert_eq!(
+                GetNextDlgTabItem(form.hwnd, Some(form.control(DISPLAY_GPU)?), false)?,
+                form.control(VERIFICATION)?
+            );
+        }
+        for id in controls.into_iter().chain(labels.iter().copied()) {
             let child = form.control(id)?;
             assert!(IsWindowVisible(child).as_bool(), "hidden {id} on {page}");
             assert_eq!(
                 order.contains(&child),
-                IsWindowEnabled(child).as_bool(),
+                !labels.contains(&id) && IsWindowEnabled(child).as_bool(),
                 "tab stop {id} on {page}"
             );
             let mut r = RECT::default();
@@ -86,7 +96,7 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                     && r.bottom <= origin.y + client.bottom,
                 "control {id} outside page {page}"
             );
-            for (other, s) in &buttons {
+            for (other, s) in &bounds {
                 assert!(
                     r.left >= s.right
                         || r.right <= s.left
@@ -95,7 +105,7 @@ fn check_page(form: &Form, page: u16, system: bool) -> Result<(), Error> {
                     "controls {other} and {id} overlap on {page}"
                 );
             }
-            buttons.push((id, r));
+            bounds.push((id, r));
         }
     }
     Ok(())

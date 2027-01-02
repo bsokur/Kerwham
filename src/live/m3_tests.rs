@@ -87,7 +87,7 @@ enum Workload {
     DisplayGpu,
     Automatic,
     FullBuffer,
-    F8(u16),
+    F8(u16, ClipVerification),
 }
 
 fn preset(
@@ -101,14 +101,17 @@ fn preset(
     let source = child.source()?;
     let automatic = matches!(workload, Workload::Automatic);
     let full = matches!(workload, Workload::FullBuffer);
-    let video_only_requests = matches!(workload, Workload::F8(_));
+    let video_only_requests = matches!(workload, Workload::F8(..));
     let (history, timeout) = match workload {
         Workload::Quick | Workload::Automatic | Workload::DisplayGpu => (15, 60),
         Workload::FullBuffer => (120, 2400),
-        Workload::F8(seconds) => (seconds, 420),
+        Workload::F8(seconds, _) => (seconds, 420),
     };
     let mut options = Options::parse(["--history".into(), history.to_string().into()].into_iter())?;
     options.quality = quality;
+    if let Workload::F8(_, verification) = workload {
+        options.verification = verification;
+    }
     let display_gpu = matches!(workload, Workload::DisplayGpu);
     options.display_gpu = display_gpu;
     options.automatic = automatic;

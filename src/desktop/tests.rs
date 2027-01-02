@@ -37,6 +37,84 @@ fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
 }
 
 #[test]
+#[ignore = "native Advanced dropdown with a disposable profile and local keyboard messages"]
+fn clip_verification_selects_saves_and_reopens() -> Result<(), Error> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_RETURN, VK_UP};
+
+    fn choose(app: &mut App, direction: VIRTUAL_KEY) -> Result<(), Error> {
+        let owner = app.form.hwnd.0 as isize;
+        std::thread::scope(|scope| {
+            let input = scope.spawn(move || -> Result<(), Error> {
+                let owner = HWND(owner as *mut _);
+                let start = Instant::now();
+                // SAFETY: the fixture owns the parent until this scope joins.
+                // Post only scalar messages to its own visible child list.
+                unsafe {
+                    loop {
+                        if let Ok(list) = GetDlgItem(Some(owner), i32::from(window::choices::ID))
+                            && IsWindowVisible(list).as_bool()
+                        {
+                            for key in [direction, VK_RETURN] {
+                                PostMessageW(
+                                    Some(list),
+                                    WM_KEYDOWN,
+                                    WPARAM(key.0.into()),
+                                    LPARAM(0),
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        if start.elapsed() > Duration::from_secs(3) {
+                            PostMessageW(Some(owner), window::REOPEN, WPARAM(0), LPARAM(0))?;
+                            return Err(Error::Clock);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            click(app, VERIFICATION)?;
+            input.join().map_err(|_| Error::Device)?
+        })
+    }
+
+    let (_sta, root, mut app) = fixture()?;
+    let file = app.file.clone();
+    click(&mut app, ADVANCED)?;
+    assert_eq!(
+        layout::caption(&app.form, VERIFICATION)?,
+        "Clip verification    Fast"
+    );
+    assert!(!enabled(&app.form, APPLY)?);
+    choose(&mut app, VK_DOWN)?;
+    assert_eq!(app.draft.verification, ClipVerification::Full);
+    assert!(enabled(&app.form, APPLY)?);
+    choose(&mut app, VK_UP)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    choose(&mut app, VK_DOWN)?;
+    click(&mut app, APPLY)?;
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Saved");
+    drop(app);
+    let mut app = App::create(file.clone(), root.clone())?;
+    app.form.show();
+    click(&mut app, ADVANCED)?;
+    assert_eq!(
+        layout::caption(&app.form, VERIFICATION)?,
+        "Clip verification    Full"
+    );
+    assert!(!enabled(&app.form, APPLY)?);
+    choose(&mut app, VK_UP)?;
+    click(&mut app, APPLY)?;
+    assert_eq!(
+        Settings::load(&file, root.clone())?.verification,
+        ClipVerification::Fast
+    );
+    drop(app);
+    fs::remove_file(file)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native Settings controls and a disposable local profile"]
 fn save_settings_tracks_edits_reverts_and_successful_writes() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;
@@ -522,6 +600,7 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     app.form.timer(true)?;
     app.sync()?;
     assert_eq!(layout::caption(&app.form, APPLY)?, "Save replay length");
+    assert!(!enabled(&app.form, VERIFICATION)?);
     assert!(!enabled(&app.form, APPLY)?);
     pump_until(&mut app, |a| a.status.video && a.status.audio)?;
     assert!(!app.status.source.is_empty());
@@ -576,15 +655,24 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     pump_until(&mut app, |a| a.status.metrics.is_some())?;
     pump_until(&mut app, |a| a.view.has_media())?;
     click(&mut app, EXPORT)?;
-    let report = fs::read_dir(&root)?.next().ok_or(Error::Writer)??.path();
-    let text = fs::read_to_string(&report)?;
+    let read_report = || -> Result<String, Error> {
+        let report = fs::read_dir(&root)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "txt"))
+            .ok_or(Error::Writer)?;
+        let text = fs::read_to_string(&report)?;
+        fs::remove_file(report)?;
+        Ok(text)
+    };
+    let text = read_report()?;
     assert!(text.contains("Encoder queue peak") && text.contains("Game − video"));
     assert!(
         !text.contains(&app.status.source)
             && !text.contains("ffplay")
             && !text.contains(&root.to_string_lossy().to_string())
     );
-    fs::remove_file(report)?;
     click(&mut app, RECORDING)?;
     assert!(!app.view.active);
     for (id, ext) in [(VIDEO, ".mp4"), (AUDIO, ".m4a")] {
@@ -595,11 +683,24 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
         assert!(app.status.notice.starts_with("Saved "));
         assert_eq!(app.status.published, if id == VIDEO { 1 } else { 2 });
     }
+    // These saves completed while the page was hidden. On reopening, the
+    // report must include the current recording's timings and no clip names.
+    click(&mut app, DIAGNOSTICS)?;
+    pump_until(&mut app, |a| {
+        a.status.metrics.is_some_and(|m| m.last_save.is_some())
+    })?;
+    click(&mut app, EXPORT)?;
+    let text = read_report()?;
+    assert!(text.contains("Last save (ms)") && text.contains("Slowest save (ms)"));
+    assert!(text.contains("sync=") && text.contains("verify="));
+    assert!(!text.contains(".mp4") && !text.contains(".m4a"));
+    click(&mut app, RECORDING)?;
     click(&mut app, START)?;
     pump_until(&mut app, |a| a.worker.is_none())?;
     assert!(!enabled(&app.form, VIDEO)? && !enabled(&app.form, AUDIO)?);
     assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
     assert!(enabled(&app.form, GAME)? && !enabled(&app.form, APPLY)?);
+    assert!(enabled(&app.form, VERIFICATION)?);
     assert!(enabled(&app.form, MIX_DISCORD)?);
     assert!(enabled(&app.form, MIX_GAME)? && enabled(&app.form, LEVEL_GAME)?);
     let mut buffer = [0_u16; 256];

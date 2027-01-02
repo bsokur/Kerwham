@@ -130,9 +130,9 @@ While idle, turn on **Advanced → Use display GPU**, save settings and start re
 
 - **While you play**, Windows Graphics Capture supplies one window. The GPU converts and encodes video without moving full frames through the CPU. The editor only runs when you open it.
 - **In memory**, compressed video and audio replace the oldest footage. This avoids writing a whole session to disk. The default is **120 seconds at up to 1080p60** with automatic bitrate. You can request 15–300 seconds. Higher bitrates leave room for less history, so check the estimate when changing [recording quality](docs/player-guide.md#recording-quality).
-- **When you save**, Kerwham reuses the encoded video and verifies the file before making it available. F8 checks every frame and two seeks. This takes time, but recording continues.
+- **When you save**, Kerwham reuses the encoded video and verifies the file while recording continues. Under [Advanced → Clip verification](docs/player-guide.md#clip-verification), **Fast** checks keyframes and seeks by default. It can miss damage between keyframes. **Full** checks every frame using two CPU threads.
 
-In [separate save tests](evidence/M3.md#f8-before-and-after), median F8 save time was **2.89 seconds** for a 15-second clip and **18.22 seconds** for two minutes. Saving [two minutes of audio with F9](evidence/M3.md#standard-results) took **161 ms** at the median.
+In [six local tests on generated 1080p60 footage](evidence/M3.md#slow-two-minute-saves), Fast saved two-minute clips in **0.97 seconds** at the median. A busy drive can add several seconds while Windows finishes writing. **Diagnostics → Save redacted report** includes the last and slowest save times for the current recording. Saving [two minutes of audio with F9](evidence/M3.md#standard-results) took **161 ms** at the median in a separate test.
 
 <a name="windows-diagnostic"></a>
 

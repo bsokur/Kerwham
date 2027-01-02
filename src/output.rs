@@ -86,6 +86,29 @@ pub(crate) struct Temp {
 }
 
 impl Temp {
+    /// Ask for space on a fresh file without changing EOF or writing padding.
+    /// If the filesystem declines the hint, ordinary checked writes still work.
+    pub(crate) fn create_replay(dir: &Path, payload: usize) -> Result<(Self, File), Error> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+
+        let (temp, file) = Self::create(dir)?;
+        let allocation = FILE_ALLOCATION_INFO {
+            AllocationSize: i64::try_from(payload).map_err(|_| Error::Storage)?,
+        };
+        // SAFETY: exclusive empty sibling and a correctly sized, initialized
+        // input remain alive for this synchronous allocation request.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileAllocationInfo,
+                (&raw const allocation).cast(),
+                size_of::<FILE_ALLOCATION_INFO>() as u32,
+            )
+        };
+        Ok((temp, file))
+    }
+
     pub(crate) fn create(dir: &Path) -> Result<(Self, File), Error> {
         local(dir)?;
         for n in 0..32 {
@@ -221,6 +244,20 @@ impl Drop for Temp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserving_replay_space_does_not_pad_the_file() -> Result<(), Error> {
+        let dir = std::env::temp_dir().join(format!("kerwham-allocation-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let (temp, mut file) = Temp::create_replay(&dir, 1024 * 1024)?;
+        assert_eq!(file.metadata()?.len(), 0);
+        file.write_all(b"payload")?;
+        drop(file);
+        assert_eq!(temp.reopen()?.metadata()?.len(), 7);
+        drop(temp);
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn sharing_violation_at_the_move_preserves_the_original() -> Result<(), Error> {

@@ -51,7 +51,6 @@ impl View {
     fn update(&mut self, data: Option<Sample>, estimate: Option<u16>) {
         let now = Instant::now();
         self.last = Some(now);
-        self.rows = std::array::from_fn(|_| String::new());
         self.rows[0] = "Process counters unavailable".into();
         if let Ok((ticks, ram)) = process() {
             let cpu = self
@@ -67,6 +66,11 @@ impl View {
             let cpu = cpu.map_or("—".into(), |v| format!("{v:.2}%"));
             self.rows[0] = format!("CPU   {cpu}    ·    Private   {:.1} MB", ram as f64 / MB);
         }
+        self.media(data, estimate);
+    }
+
+    fn media(&mut self, data: Option<Sample>, estimate: Option<u16>) {
+        self.rows[1..].fill_with(String::new);
         self.rows[1] = "Encoder idle or starting".into();
         self.rows[7] = "Waiting for a recording".into();
         self.rows[8] = estimate.map_or("Estimate unavailable".into(), |n| {
@@ -120,24 +124,43 @@ impl View {
             };
             self.rows[row] = format!("{label} − video    {value}");
         }
-        self.rows[12] = d.last_save.map_or("Last save    —".into(), |elapsed| {
-            format!("Last save    {} ms", elapsed.as_millis())
+        self.rows[12] = d.last_save.map_or("Last save    —".into(), |save| {
+            format!("Last save    {} ms", save.total.as_millis())
         });
         self.rows[13] = format!("Frames submitted    {}", stats.inputs);
     }
 
-    fn export(&self, folder: &std::path::Path) -> Result<(), Error> {
-        let (temp, mut file) = crate::output::Temp::create(folder)?;
-        writeln!(file, "Kerwham · Local diagnostics")?;
+    fn report(
+        &mut self,
+        mut out: impl Write,
+        data: Option<Sample>,
+        estimate: Option<u16>,
+    ) -> std::io::Result<()> {
+        self.media(data, estimate);
+        writeln!(out, "Kerwham · Local diagnostics")?;
         for row in &self.rows {
-            writeln!(file, "{row}")?;
+            writeln!(out, "{row}")?;
         }
-        file.sync_all()?;
-        drop(file);
-        let time = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| Error::Clock)?;
-        temp.publish_diagnostics(time.as_millis())
+        let Some(d) = data else { return Ok(()) };
+        for (label, save) in [("Last", d.last_save), ("Slowest", d.slowest_save)] {
+            let Some(save) = save else { continue };
+            let s = save.stages;
+            let overhead = save.total.saturating_sub(s.elapsed());
+            writeln!(
+                out,
+                "{label} save (ms)    total={} setup={} packets={} finish={} sync={} \
+                 verify={} publish={} overhead={}",
+                save.total.as_millis(),
+                s.setup.as_millis(),
+                s.packets.as_millis(),
+                s.finish.as_millis(),
+                s.sync.as_millis(),
+                s.verify.as_millis(),
+                s.publish.as_millis(),
+                overhead.as_millis(),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -179,12 +202,81 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn export_diagnostics(&self) -> Result<(), Error> {
+    pub(super) fn export_diagnostics(&mut self) -> Result<(), Error> {
         if self.page != DIAGNOSTICS || !self.view.active {
             return Ok(());
         }
-        self.view.export(&self.draft.folder)?;
+        // The recorder can change between page refreshes. Use its latest
+        // snapshot without requesting another sample or exporting old rows.
+        let data = self
+            .worker
+            .as_ref()
+            .filter(|w| !w.finished())
+            .and_then(|w| w.status().metrics);
+        let (temp, mut file) = crate::output::Temp::create(&self.draft.folder)?;
+        self.view
+            .report(&mut file, data, self.estimate_seconds().ok())?;
+        file.sync_all()?;
+        drop(file);
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::Clock)?;
+        temp.publish_diagnostics(time.as_millis())?;
         self.form
             .text(NOTICE, "Redacted diagnostics saved in the clips folder.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{live::metrics::SaveTiming, replay_writer::Stages};
+
+    #[test]
+    fn export_uses_only_current_save_timings() -> std::io::Result<()> {
+        let ms = Duration::from_millis;
+        let sample = Sample {
+            last_save: Some(SaveTiming {
+                total: ms(25),
+                stages: Stages {
+                    setup: ms(1),
+                    packets: ms(2),
+                    finish: ms(3),
+                    sync: ms(4),
+                    verify: ms(5),
+                    publish: ms(6),
+                },
+            }),
+            slowest_save: Some(SaveTiming {
+                total: ms(700),
+                stages: Stages {
+                    sync: ms(701),
+                    ..Stages::default()
+                },
+            }),
+            ..Sample::default()
+        };
+        let mut view = View::default();
+        view.rows[0] = "CPU   1.00%".into();
+        let mut out = Vec::new();
+        view.report(&mut out, Some(sample), None)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Last save    25 ms"));
+        assert!(text.contains(
+            "Last save (ms)    total=25 setup=1 packets=2 finish=3 sync=4 \
+             verify=5 publish=6 overhead=4"
+        ));
+        assert!(text.contains("Slowest save (ms)    total=700"));
+        assert!(text.contains("sync=701 verify=0 publish=0 overhead=0"));
+
+        for empty in [Some(Sample::default()), None] {
+            view.media(Some(sample), None);
+            out.clear();
+            view.report(&mut out, empty, None)?;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.contains("CPU   1.00%"));
+            assert!(!text.contains("25 ms") && !text.contains("save (ms)"));
+        }
+        Ok(())
     }
 }

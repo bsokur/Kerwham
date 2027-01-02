@@ -1,6 +1,7 @@
 //! Single-owner MP4/M4A writer and post-capture decoder for the pinned FFmpeg SDK.
 //! Only compressed bytes cross this boundary. AVIO borrows the local Windows
 //! file handle for synchronous calls and never interprets filenames as URLs.
+use crate::settings::ClipVerification;
 use std::{
     ffi::c_void,
     fmt,
@@ -8,6 +9,7 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, IntoRawHandle, RawHandle},
     ptr::{self, NonNull},
+    time::{Duration, Instant},
 };
 
 // Must agree with mux.c. The two derived tracks never share a file.
@@ -102,6 +104,7 @@ unsafe extern "C" {
         height: i32,
         job: *const c_void,
         cancelled: Option<unsafe extern "C" fn(*const c_void) -> i32>,
+        fast: i32,
     ) -> i32;
 }
 
@@ -271,14 +274,18 @@ impl Mux {
     }
 
     /// Finalize and flush, retire FFmpeg, sync and check the handle close.
-    pub(crate) fn finish(self) -> Result<(), Error> {
+    /// Report the time spent waiting for the OS to flush this file.
+    pub(crate) fn finish(self) -> Result<Duration, Error> {
         // SAFETY: self is consumed. The live context and file are exclusive,
         // and this is the sole trailer attempt before context destruction.
         let code = unsafe { kw_finish(self.context.0.as_ptr()) };
         drop(self.context);
         check("container trailer or flush", code)?;
+        let start = Instant::now();
         self.file.sync_all().map_err(|e| Error::File("sync", e))?;
-        close(self.file)
+        let sync = start.elapsed();
+        close(self.file)?;
+        Ok(sync)
     }
 }
 
@@ -289,15 +296,16 @@ pub(crate) fn verify(file: File, expected_packets: u32, audio: &[Audio]) -> Resu
     check_output(file, expected_packets, audio, None)
 }
 
-/// Reopen and check a variable-duration replay. The caller retains the job
-/// until all synchronous demuxing, decoding and seeks have completed.
+/// Both policies inspect every video packet, decode AAC and test seeking.
+/// Fast limits sequential video decoding to independently decodable frames.
 pub(crate) fn verify_replay(
     file: File,
     expected_packets: u32,
     audio: &[Audio],
     job: &kerwham::Job,
+    verification: ClipVerification,
 ) -> Result<(), Error> {
-    check_output(file, expected_packets, audio, Some(job))
+    check_output(file, expected_packets, audio, Some((job, verification)))
 }
 
 unsafe extern "C" fn cancelled(job: *const c_void) -> i32 {
@@ -311,10 +319,12 @@ fn check_output(
     file: File,
     expected_packets: u32,
     audio: &[Audio],
-    job: Option<&kerwham::Job>,
+    replay: Option<(&kerwham::Job, ClipVerification)>,
 ) -> Result<(), Error> {
     let n = track_count(audio)?;
     let mut stage = 0;
+    let fast = matches!(replay, Some((_, ClipVerification::Fast)));
+    let job = replay.map(|(job, _)| job);
     let [width, height] = job.map_or([1920, 1080], |j| j.format().size());
     // SAFETY: this thread owns the file and stage output. The audio
     // slice and optional job reference stay valid throughout this call.
@@ -332,9 +342,11 @@ fn check_output(
             height.into(),
             job.map_or(ptr::null(), |j| ptr::from_ref(j).cast()),
             job.map(|_| cancelled as unsafe extern "C" fn(*const c_void) -> i32),
+            fast.into(),
         )
     };
     let action = match stage {
+        1 if fast => "H.264 packet timing or keyframe decode",
         1 => "full H.264 decode or timing",
         2 => "middle seek and decode",
         3 => "end seek and decode",

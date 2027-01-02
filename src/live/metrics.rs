@@ -1,8 +1,15 @@
 //! Fixed counters for the current generation. No packet references or
 //! names are retained. Build the detailed view only on a desktop request.
 use super::{Session, live_video};
+use crate::replay_writer::Stages;
 use kerwham::{SECOND, Save, Track};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SaveTiming {
+    pub(crate) total: Duration,
+    pub(crate) stages: Stages,
+}
 
 #[derive(Default)]
 pub(super) struct Counters {
@@ -12,7 +19,8 @@ pub(super) struct Counters {
     frames: u64,
     bytes: u64,
     save: Option<Instant>,
-    published: Option<Duration>,
+    last_save: Option<SaveTiming>,
+    slowest_save: Option<SaveTiming>,
 }
 impl Counters {
     pub(super) fn observe(&mut self, track: Track, pts: i64, duration: i64, bytes: usize) {
@@ -31,18 +39,24 @@ impl Counters {
     pub(super) fn restart(&mut self) {
         *self = Self {
             save: self.save,
-            published: self.published,
+            last_save: self.last_save,
+            slowest_save: self.slowest_save,
             ..Self::default()
         };
     }
     pub(super) fn accepted(&mut self) {
         self.save = Some(Instant::now());
     }
-    pub(super) fn finished(&mut self, published: bool) {
-        if let Some(at) = self.save.take()
-            && published
-        {
-            self.published = Some(at.elapsed());
+    pub(super) fn finished(&mut self, stages: Option<Stages>) {
+        if let (Some(at), Some(stages)) = (self.save.take(), stages) {
+            let timing = SaveTiming {
+                total: at.elapsed(),
+                stages,
+            };
+            self.last_save = Some(timing);
+            if self.slowest_save.is_none_or(|old| timing.total > old.total) {
+                self.slowest_save = Some(timing);
+            }
         }
     }
     fn rates(&self) -> Option<(f64, f64)> {
@@ -61,7 +75,7 @@ impl Counters {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Sample {
     pub(crate) system_audio: bool,
     pub(crate) automatic_audio: bool,
@@ -72,7 +86,8 @@ pub(crate) struct Sample {
     pub(crate) pinned: usize,
     pub(crate) records: usize,
     pub(crate) retained: i64,
-    pub(crate) last_save: Option<Duration>,
+    pub(crate) last_save: Option<SaveTiming>,
+    pub(crate) slowest_save: Option<SaveTiming>,
     pub(crate) elapsed: Duration,
 }
 
@@ -100,7 +115,8 @@ impl Sample {
                 .replay
                 .coverage(Save::Video)
                 .map_or(0, |r| r.ticks()),
-            last_save: session.counters.published,
+            last_save: session.counters.last_save,
+            slowest_save: session.counters.slowest_save,
             elapsed: session.start.elapsed(),
         }
     }
@@ -125,12 +141,33 @@ mod tests {
         assert_eq!(c.offsets(), [Some(500), None, Some(-1000), None, Some(600)]);
         assert_eq!(c.rates(), Some((30., 6.)));
         c.accepted();
-        c.finished(false);
-        assert!(c.published.is_none());
+        c.finished(None);
+        assert!(c.last_save.is_none() && c.slowest_save.is_none());
         c.accepted();
         c.restart();
-        c.finished(true);
-        assert!(c.published.is_some() && c.rates().is_none());
+        c.finished(Some(Stages::default()));
+        assert!(c.last_save.is_some() && c.rates().is_none());
         assert_eq!(c.offsets(), [None; 5]);
+    }
+
+    #[test]
+    fn faster_saves_and_cancellation_preserve_the_slowest_breakdown() {
+        let mut c = Counters::default();
+        let sync = Duration::from_secs(5);
+        c.save = Some(Instant::now() - Duration::from_secs(6));
+        c.finished(Some(Stages {
+            sync,
+            ..Stages::default()
+        }));
+        c.restart();
+        c.accepted();
+        c.finished(Some(Stages::default()));
+        c.accepted();
+        c.finished(None);
+        assert_eq!(
+            c.last_save.map(|s| s.stages.elapsed()),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(c.slowest_save.map(|s| s.stages.sync), Some(sync));
     }
 }

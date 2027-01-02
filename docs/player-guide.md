@@ -64,9 +64,20 @@ Changing recording quality or audio inputs during capture asks before stopping a
 
 **Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. **Buffer** counts encoded bytes held in memory. **Save payload** counts the media bytes still to write, including each copy of repeated silence in the file. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
+If a save takes unusually long, open **Diagnostics** during the same recording. Once **Last save** shows a time, click **Save redacted report**. The report breaks down the last and slowest successful saves in milliseconds. A high **sync** time means Kerwham waited for Windows to finish writing the file. A high **verify** time means most of the delay came from checking the saved media.
+
 While idle, **Save settings** is greyed out until you make a change. Both **Save settings** and **Save replay length** briefly show **Saved** after a successful save. If a write fails, the button stays available so you can retry. Kerwham stores preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`.
 
 Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+
+### Clip verification
+
+While capture is off, open **Settings → Advanced → Clip verification** and choose a mode. Click **Save settings** to keep your choice. Existing profiles start on **Fast**.
+
+- **Fast** checks every video packet's structure and timing. It decodes the keyframes and tests playback near the middle and end. It saves sooner but can miss damage between those checks.
+- **Full** decodes every video frame using two CPU threads, then runs the same playback checks. It takes longer and can use more CPU while saving.
+
+Both modes keep the original video quality and check every audio track. **Save sound** is unchanged. If you plan to return to an older build, save **Fast** first so that build can read your settings.
 
 ### Recording quality
 

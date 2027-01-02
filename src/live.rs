@@ -10,7 +10,7 @@ use crate::{
     live_video, picker, qpc,
     quality::{Profile, Quality},
     replay_writer,
-    settings::AudioSettings,
+    settings::{AudioSettings, ClipVerification},
     stop,
     wasapi::{self, Input},
 };
@@ -39,6 +39,7 @@ struct Options {
     quality: Quality,
     adaptive: bool,
     display_gpu: bool,
+    verification: ClipVerification,
     enabled: [bool; 3],
     // Stored only in the recorder configuration. Never include an endpoint
     // ID in replay packets, the save worker, diagnostics or a media file.
@@ -91,6 +92,7 @@ impl Options {
             quality: Quality::Standard,
             adaptive: false,
             display_gpu: false,
+            verification: ClipVerification::default(),
             enabled,
             system: None,
             automatic: false,
@@ -351,7 +353,7 @@ struct Session<'a> {
     start: Instant,
     dir: PathBuf,
     storage: Option<u64>,
-    worker: Option<JoinHandle<Result<String, Error>>>,
+    worker: Option<JoinHandle<Result<replay_writer::Saved, Error>>>,
     pending: Option<Time>,
     last_status: Duration,
     drops: u64,
@@ -425,7 +427,7 @@ impl<'a> Session<'a> {
     }
 
     fn notify(&mut self, complete: bool) -> Result<(), Error> {
-        let mut file = None;
+        let mut saved = None;
         let mut failure = None;
         if let Some(worker) = &self.worker {
             if !complete && !worker.is_finished() {
@@ -438,7 +440,7 @@ impl<'a> Session<'a> {
                 .join()
                 .map_err(|_| Error::Writer)?;
             match result {
-                Ok(name) => file = Some(name),
+                Ok(result) => saved = Some(result),
                 Err(e) => {
                     eprintln!("Save failed. {e}");
                     failure = Some(e);
@@ -446,7 +448,8 @@ impl<'a> Session<'a> {
             }
         }
         if let Some(receipt) = self.replay.take_receipt() {
-            self.counters.finished(file.is_some());
+            self.counters.finished(saved.as_ref().map(|s| s.stages));
+            let file = saved.map(|s| s.name);
             self.pending = None;
             self.next_update = Duration::ZERO;
             if let Some(ui) = self.desktop {
@@ -513,6 +516,7 @@ impl<'a> Session<'a> {
         self.pending = None;
         let dir = self.dir.clone();
         let limit = self.storage;
+        let verification = self.options.verification;
         self.worker = Some(thread::Builder::new().name("replay-writer".into()).spawn(
             move || {
                 use windows::Win32::System::Threading::{
@@ -523,9 +527,9 @@ impl<'a> Session<'a> {
                 // Scheduling is a hint. Never skip validation if denied.
                 let _ =
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let name = replay_writer::save_limited(&dir, &mut job, limit)?;
+                let saved = replay_writer::save_limited(&dir, &mut job, limit, verification)?;
                 job.finish();
-                Ok(name)
+                Ok(saved)
             },
         )?);
         Ok(())

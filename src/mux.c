@@ -26,6 +26,7 @@ _Static_assert(AV_INPUT_BUFFER_PADDING_SIZE == 64, "replay writer reserve");
 typedef struct {
     const void *job;
     int (*cancelled)(const void *);
+    int fast;
 } Control;
 
 static int interrupted(const Control *control) {
@@ -232,6 +233,10 @@ int kw_open(HANDLE file, const uint8_t *avcc, int size, const Audio *audio,
     if (!m->io || !m->packet) goto fail;
     m->format->pb = m->io;
     m->format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    // No reader can see a replay before publication. Fill the bounded AVIO
+    // buffer instead of writing each tiny AAC packet separately. Trailer,
+    // avio_flush and the OS file sync must still succeed before verification.
+    if (replay) m->format->flush_packets = 0;
     ret = avformat_write_header(m->format, &options);
     if (ret >= 0 && options) ret = AVERROR(EINVAL);
     if (ret >= 0) ret = m->io->error;
@@ -303,7 +308,7 @@ static int is_idr(const AVPacket *p) {
         int type = p->data[at] & 31;
         if (type == 1 || type == 5) {
             int idr = type == 5;
-            if (vcl >= 0 && vcl != idr) return AVERROR_INVALIDDATA;
+            if (n < 2 || (vcl >= 0 && vcl != idr)) return AVERROR_INVALIDDATA;
             vcl = idr;
         } else if (type < 6 || type > 12) {
             return AVERROR_INVALIDDATA;
@@ -314,11 +319,25 @@ static int is_idr(const AVPacket *p) {
     return vcl;
 }
 
+// The sequential pass consumes interleaved AAC alongside video. Seek tests
+// use separate decoder state and never advance these packet counters.
+typedef struct {
+    const Audio *tracks;
+    uint32_t n;
+    uint32_t *stage;
+    AVCodecContext *ctx[AUDIO_LIMIT];
+    uint32_t seen[AUDIO_LIMIT];
+} AudioPass;
+
+static int audio_packet(AudioPass *pass, int video, AVPacket *p, AVFrame *frame);
+
 // Open a fresh decoder for each seek. Decode from the preceding IDR until
-// reaching the target. For the full pass also drain the decoder and check EOF.
-static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Control *control) {
+// reaching the target. Both sequential policies drain and check EOF.
+static int decode(AVFormatContext *fmt, uint32_t count, int64_t target,
+                  const Control *control, AudioPass *audio) {
     AVStream *s = fmt->streams[0];
     AVRational tb = s->time_base;
+    const int idr_only = control->fast && !target;
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec) return AVERROR_DECODER_NOT_FOUND;
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
@@ -330,11 +349,15 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
     if (ret < 0) goto done;
     ctx->pkt_timebase = tb;
     ctx->thread_count = 1;
-    // The sequential replay check consumes frame metadata and errors, never
-    // pixels. Omit deblocking only here. This changes reference pixels in
-    // this decoder, not the remuxed file. Keep all slices, decode every frame
-    // and use normal filtering for both seeks and the capture probe.
-    if (control->job && !target) ctx->skip_loop_filter = AVDISCARD_ALL;
+    // Only sequential replay validation discards pixels without deblocking.
+    // Full can drain delayed frames at EOF. Seeks need immediate output.
+    if (control->job && !target) {
+        ctx->skip_loop_filter = AVDISCARD_ALL;
+        if (!idr_only) {
+            ctx->thread_type = FF_THREAD_FRAME;
+            ctx->thread_count = 2;
+        }
+    }
     // The decoder can align its backing planes beyond a single macroblock
     // (e.g. 3440 -> 3456). Keep allocation bounded and check visible size
     // independently on every decoded frame below.
@@ -347,15 +370,22 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
         if (ret < 0) goto done;
     }
 
-    uint32_t packets = 0, frames = 0;
-    int64_t end = 0, last_idr = 0, last_frame = -1;
+    uint32_t packets = 0, submitted = 0, frames = 0;
+    int64_t end = 0, last_idr = 0, last_idr_pts = -1, last_frame = -1;
     for (;;) {
         if (interrupted(control)) { ret = AVERROR_EXIT; goto done; }
         ret = av_read_frame(fmt, p);
         int eof = ret == AVERROR_EOF;
         if (ret < 0 && !eof) goto done;
         if (!eof && p->stream_index != 0) {
-            av_packet_unref(p); // the independent audio pass validated these packets
+            if (audio) {
+                ret = audio_packet(audio, 1, p, frame);
+                if (ret < 0) {
+                    *audio->stage = 4;
+                    goto done;
+                }
+            }
+            av_packet_unref(p);
             continue;
         }
         if (!eof) {
@@ -368,8 +398,16 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
             if (packets == 1) {
                 if (!idr || now > target || target - now > MAX_GAP) goto invalid;
             } else if (p->pts != end || now - last_idr > MAX_GAP) goto invalid;
-            if (idr) last_idr = now;
             end = p->pts + p->duration;
+            if (idr) {
+                last_idr = now;
+                last_idr_pts = p->pts;
+            } else if (idr_only) {
+                // The packet still contributes to timing, count and GOP checks.
+                av_packet_unref(p);
+                continue;
+            }
+            ++submitted;
         }
         ret = avcodec_send_packet(ctx, eof ? NULL : p);
         av_packet_unref(p);
@@ -378,7 +416,7 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
             ret = avcodec_receive_frame(ctx, frame);
             if (ret == AVERROR(EAGAIN) && !eof) break;
             if (ret == AVERROR_EOF && eof) {
-                if (target || packets != count || frames != count || end != s->duration
+                if (target || packets != count || !submitted || frames != submitted || end != s->duration
                     || av_rescale_q(end, tb, clock_base) - last_idr > MAX_GAP)
                     goto invalid;
                 ret = 0;
@@ -394,8 +432,9 @@ static int decode(AVFormatContext *fmt, uint32_t count, int64_t target, const Co
                 || (frame->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != AVCOL_TRC_BT709)
                 || (frame->color_primaries != AVCOL_PRI_UNSPECIFIED && frame->color_primaries != AVCOL_PRI_BT709)
                 || frame->pict_type == AV_PICTURE_TYPE_B || ctx->has_b_frames
-                || frame->pts <= last_frame || ++frames > packets
-                || (frames == 1 && !(frame->flags & AV_FRAME_FLAG_KEY))) goto invalid;
+                || frame->pts <= last_frame || ++frames > submitted
+                || (idr_only && frame->pts != last_idr_pts)
+                || ((frames == 1 || idr_only) && !(frame->flags & AV_FRAME_FLAG_KEY))) goto invalid;
             last_frame = frame->pts;
             // A very short clip or a static tail can have no later PTS.
             // Accept the decoded frame containing the requested instant.
@@ -448,11 +487,36 @@ static int seek_audio(AVFormatContext *fmt, AVCodecContext *ctx, AVPacket *packe
     return ret;
 }
 
-// One decoder per audio stream. Check full decode before seeking.
-static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint32_t n,
-                       const Control *control) {
-    AVCodecContext *ctx[AUDIO_LIMIT] = {0};
-    uint32_t seen[AUDIO_LIMIT] = {0};
+static int audio_packet(AudioPass *pass, int video, AVPacket *p, AVFrame *frame) {
+    if (p->stream_index < video) return AVERROR_INVALIDDATA;
+    unsigned i = (unsigned)(p->stream_index - video);
+    if (i >= pass->n) return AVERROR_INVALIDDATA;
+    const Audio *a = &pass->tracks[i];
+    uint32_t seen = pass->seen[i];
+    if (seen >= a->units || p->pts != p->dts || p->duration != 1024
+        || p->pts != a->start_sample + 1024*seen || p->size <= 0 || p->size > 8192
+        || (p->flags & AV_PKT_FLAG_CORRUPT)) return AVERROR_INVALIDDATA;
+    size_t len = 0;
+    const uint8_t *skip = av_packet_get_side_data(p, AV_PKT_DATA_SKIP_SAMPLES, &len);
+    if (skip && (len != 10 || AV_RL32(skip) || !video || seen+1 != a->units
+        || !a->start_sample || a->start_sample >= 1024
+        || AV_RL32(skip+4) != a->start_sample)) return AVERROR_INVALIDDATA;
+    int ret = decode_unit(pass->ctx[i], p, frame);
+    if (ret >= 0) pass->seen[i]++;
+    return ret;
+}
+
+// Validate all streams in one sequential read, then exercise each AAC index.
+static int check_streams(AVFormatContext *fmt, uint32_t count, const Audio *audio, uint32_t n,
+                         const Control *control, uint32_t *stage) {
+    if (!n) {
+        *stage = 1;
+        return decode(fmt, count, 0, control, NULL);
+    }
+    *stage = 4;
+    const int video = count != 0;
+    AudioPass pass = {audio, n, stage, {0}, {0}};
+    AVCodecContext **ctx = pass.ctx;
     AVPacket *p = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
@@ -484,33 +548,25 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
         ret = avcodec_open2(ctx[i], codec, NULL);
         if (ret < 0) goto done;
     }
-    while ((ret = av_read_frame(fmt, p)) >= 0) {
-        if (interrupted(control)) { ret = AVERROR_EXIT; goto done; }
-        if (video && p->stream_index == 0) {
-            av_packet_unref(p);
-            continue;
-        }
-        if (p->stream_index < video || (uint32_t)p->stream_index >= fmt->nb_streams) goto invalid;
-        unsigned i = (unsigned)(p->stream_index - video);
-        if (seen[i] >= audio[i].units || p->pts != p->dts || p->duration != 1024
-            || p->pts != audio[i].start_sample + 1024*seen[i] || p->size <= 0 || p->size > 8192
-            || (p->flags & AV_PKT_FLAG_CORRUPT)) goto invalid;
-        size_t len = 0;
-        const uint8_t *skip = av_packet_get_side_data(p, AV_PKT_DATA_SKIP_SAMPLES, &len);
-        if (skip && (len != 10 || AV_RL32(skip) || !video || seen[i]+1 != audio[i].units
-            || !audio[i].start_sample || audio[i].start_sample >= 1024
-            || AV_RL32(skip+4) != audio[i].start_sample)) goto invalid;
-        ret = decode_unit(ctx[i], p, frame);
-        av_packet_unref(p);
+    if (video) {
+        *stage = 1;
+        ret = decode(fmt, count, 0, control, &pass);
         if (ret < 0) goto done;
-        seen[i]++;
+        *stage = 4;
+    } else {
+        while ((ret = av_read_frame(fmt, p)) >= 0) {
+            if (interrupted(control)) { ret = AVERROR_EXIT; goto done; }
+            ret = audio_packet(&pass, 0, p, frame);
+            av_packet_unref(p);
+            if (ret < 0) goto done;
+        }
+        if (ret != AVERROR_EOF) goto done;
     }
-    if (ret != AVERROR_EOF) goto done;
     for (uint32_t i = 0; i < n; ++i) {
-        if (seen[i] != audio[i].units || avcodec_send_packet(ctx[i], NULL) < 0
+        if (pass.seen[i] != audio[i].units || avcodec_send_packet(ctx[i], NULL) < 0
             || avcodec_receive_frame(ctx[i], frame) != AVERROR_EOF) goto invalid;
         if (control->job) {
-            const uint32_t units[] = {seen[i]/2, seen[i]-1};
+            const uint32_t units[] = {pass.seen[i]/2, pass.seen[i]-1};
             for (unsigned j = 0; j < 2; ++j) {
                 int64_t target = audio[i].start_sample + 1024*units[j];
                 ret = seek_audio(fmt, ctx[i], p, frame, video + (int)i, target, control);
@@ -518,7 +574,7 @@ static int check_audio(AVFormatContext *fmt, int video, const Audio *audio, uint
             }
         }
     }
-    ret = video ? av_seek_frame(fmt, 0, 0, AVSEEK_FLAG_BACKWARD) : 0;
+    ret = 0;
     goto done;
 invalid:
     ret = AVERROR_INVALIDDATA;
@@ -531,9 +587,11 @@ done:
 
 int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint32_t *stage,
               int64_t expected, int width, int height,
-              const void *job, int (*cancelled)(const void *)) {
+              const void *job, int (*cancelled)(const void *), int fast) {
     *stage = 0;
-    const Control control = {job, cancelled};
+    if ((fast && (!job || fast != 1)) || (job && !cancelled) || (!job && cancelled))
+        return AVERROR(EINVAL);
+    const Control control = {job, cancelled, fast};
     if (!sdk_matches()) return AVERROR(ENOSYS);
     int video = count != 0;
     if (!valid_audio(audio, n, video) || !supported_size(width, height)
@@ -562,12 +620,9 @@ int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint3
     if (ret < 0) goto done; // frees and nulls fmt on failure
     ret = AVERROR_INVALIDDATA;
     if (fmt->nb_streams != n + video) goto done;
-    if (n) {
-        *stage = 4;
-        ret = check_audio(fmt, video, audio, n, &control);
-        if (ret < 0 || !video) goto done;
-        *stage = 0;
-        ret = AVERROR_INVALIDDATA;
+    if (!video) {
+        ret = check_streams(fmt, count, audio, n, &control, stage);
+        goto done;
     }
     AVStream *s = fmt->streams[0];
     AVCodecParameters *p = s->codecpar;
@@ -583,10 +638,12 @@ int kw_verify(HANDLE file, uint32_t count, const Audio *audio, uint32_t n, uint3
     if (expected ? duration != expected : duration < TARGET - TOLERANCE || duration > TARGET + TOLERANCE)
         goto done;
     const int64_t targets[] = {0, expected ? duration/2 : 15*TICKS, expected ? duration-1 : 29*TICKS};
-    for (unsigned i = 0; i < 3; i++) {
-        if (i && targets[i] == targets[i-1]) continue;
+    ret = check_streams(fmt, count, audio, n, &control, stage);
+    if (ret < 0) goto done;
+    for (unsigned i = 1; i < 3; i++) {
+        if (targets[i] == targets[i-1]) continue;
         *stage = i + 1;
-        ret = decode(fmt, count, targets[i], &control);
+        ret = decode(fmt, count, targets[i], &control, NULL);
         if (ret < 0) break;
     }
 done:

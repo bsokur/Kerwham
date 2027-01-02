@@ -102,6 +102,13 @@ pub(crate) enum CaptureMode {
     Detected,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClipVerification {
+    #[default]
+    Fast,
+    Full,
+}
+
 /// Confirmed choices for future launches. The device name and Discord process
 /// identity are temporary and must be resolved afresh by the desktop.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -140,6 +147,7 @@ pub(crate) struct Settings {
     pub(crate) quality: Quality,
     pub(crate) adaptive: bool,
     pub(crate) display_gpu: bool,
+    pub(crate) verification: ClipVerification,
     pub(crate) mode: CaptureMode,
     pub(crate) games: Vec<Game>,
     pub(crate) exclusions: Vec<Exclusion>,
@@ -150,6 +158,7 @@ impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
             .field("mode", &self.mode)
+            .field("verification", &self.verification)
             .field("system", &self.system.is_some())
             .field("automatic", &self.automatic)
             .field("enabled", &self.enabled)
@@ -176,6 +185,7 @@ impl Settings {
             quality: Quality::default(),
             adaptive: false,
             display_gpu: false,
+            verification: ClipVerification::default(),
             mode: CaptureMode::Manual,
             games: Vec::new(),
             exclusions: Vec::new(),
@@ -359,6 +369,10 @@ impl Settings {
         if self.display_gpu {
             text.push_str("display_gpu=true\n");
         }
+        // Keep the original v5 layout for the default verification mode.
+        if self.verification == ClipVerification::Full {
+            text.push_str("verification=full\n");
+        }
         match &self.system {
             Some(id) => text.push_str(&format!("system=endpoint:{id}\n")),
             None => text.push_str("system=off\n"),
@@ -505,6 +519,10 @@ impl Settings {
             let mut system = lines.next().ok_or(INVALID)?;
             if version == 5 && system == "display_gpu=true" {
                 settings.display_gpu = true;
+                system = lines.next().ok_or(INVALID)?;
+            }
+            if version == 5 && system == "verification=full" {
+                settings.verification = ClipVerification::Full;
                 system = lines.next().ok_or(INVALID)?;
             }
             settings.system = match system.strip_prefix("system=").ok_or(INVALID)? {
@@ -710,6 +728,37 @@ mod tests {
         s.display_gpu = false;
         s.save(&path)?;
         assert_eq!(fs::read_to_string(&path)?, default);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn clip_verification_defaults_to_fast_and_round_trips_full() -> Result<(), Error> {
+        let dir = env::temp_dir().join(format!("kerwham-verification-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.v1");
+        let mut s = Settings::load(&path, dir.clone())?;
+        assert_eq!(s.verification, ClipVerification::Fast);
+        for display_gpu in [false, true] {
+            s.display_gpu = display_gpu;
+            s.save(&path)?;
+            let original = fs::read_to_string(&path)?;
+            assert!(!original.contains("verification="));
+            assert_eq!(Settings::load(&path, dir.clone())?, s);
+
+            s.verification = ClipVerification::Full;
+            s.save(&path)?;
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                original.replace("system=off", "verification=full\nsystem=off")
+            );
+            assert_eq!(Settings::load(&path, dir.clone())?, s);
+            s.verification = ClipVerification::Fast;
+            s.save(&path)?;
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+        assert!(!dir.join(output::SETTINGS_BACKUP).try_exists()?);
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         Ok(())
@@ -1350,6 +1399,7 @@ mod tests {
             let loaded = Settings::load(&file, dir.clone())?;
             assert_eq!(fs::read_to_string(&file)?, old);
             assert_eq!(loaded.history, 300);
+            assert_eq!(loaded.verification, ClipVerification::Fast);
             assert_eq!((loaded.video_key, loaded.audio_key), (5, 7));
             assert_eq!(loaded.mode, CaptureMode::Detected);
             assert_eq!(loaded.enabled, [true; 3]);
@@ -1376,6 +1426,7 @@ mod tests {
             fs::remove_file(backup)?;
             for bad in [
                 old.replace("choice=mix(game,discord)\n", ""),
+                old.replace("adaptive=false\n", "adaptive=false\nverification=full\n"),
                 old.replace("system_choice=mic", "system_choice=game"),
                 old.replace("system_choice=mic\n", ""),
                 old.replace("automatic_choice=mix(game,apps)\n", ""),
@@ -1519,6 +1570,8 @@ mod tests {
         fs::write(&path, &old)?;
         let mut next = Settings::load(&path, dir.clone())?;
         assert!(next.remembered.discord);
+        assert_eq!(next.verification, ClipVerification::Fast);
+        next.verification = ClipVerification::Full;
         assert!(!backup.try_exists()?);
         next.remembered.discord = false;
         next.enabled[2] = false;
@@ -1625,6 +1678,16 @@ mod tests {
                 .replace("quality=standard", "quality=720,30,1,1")
                 .into_bytes(),
             valid.replace("adaptive=false", "adaptive=1").into_bytes(),
+            valid
+                .replace("system=off", "verification=unknown\nsystem=off")
+                .into_bytes(),
+            valid
+                .replace(
+                    "system=off",
+                    "verification=full\nverification=full\nsystem=off",
+                )
+                .into_bytes(),
+            extra("verification=full"),
             valid
                 .replace("mix_discord=false", "mix_discord=1")
                 .into_bytes(),

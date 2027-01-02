@@ -4,11 +4,38 @@ use crate::{
     Error,
     mux::{self, AUDIO_LIMIT, Audio, Mux, PLAYBACK_MIX, SOUND_MIX},
     output::Temp,
+    settings::ClipVerification,
     stop,
     storage::Reservation,
 };
 use kerwham::{Job, SECOND, Save, Source, Time, Track};
-use std::{path::Path, time::SystemTime};
+use std::{
+    path::Path,
+    time::{Duration, Instant, SystemTime},
+};
+
+/// Successful writer timings only. No path, packet data or per-frame sampling.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stages {
+    pub(crate) setup: Duration,
+    pub(crate) packets: Duration,
+    pub(crate) finish: Duration,
+    pub(crate) sync: Duration,
+    pub(crate) verify: Duration,
+    pub(crate) publish: Duration,
+}
+
+impl Stages {
+    pub(crate) fn elapsed(self) -> Duration {
+        self.setup + self.packets + self.finish + self.sync + self.verify + self.publish
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Saved {
+    pub(crate) name: String,
+    pub(crate) stages: Stages,
+}
 
 /// Withhold one maximum padded AVC access unit and one AVIO buffer from the
 /// live M2 quota. Muxing and verification are sequential on this worker.
@@ -108,28 +135,50 @@ fn check_cancel(job: &Job) -> Result<(), Error> {
 
 #[cfg(test)]
 pub(crate) fn save(dir: &Path, job: &mut Job) -> Result<String, Error> {
-    save_limited(dir, job, None)
+    Ok(save_limited(dir, job, None, ClipVerification::default())?.name)
 }
 
 /// Return a generated basename only after successful no-replacement publication.
 /// The coordinator finishes the job on success and drops it on any error.
-pub(crate) fn save_limited(dir: &Path, job: &mut Job, limit: Option<u64>) -> Result<String, Error> {
+pub(crate) fn save_limited(
+    dir: &Path,
+    job: &mut Job,
+    limit: Option<u64>,
+    verification: ClipVerification,
+) -> Result<Saved, Error> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| Error::Clock)?
         .as_millis();
-    save_at(dir, job, stamp, limit)
+    save_at(dir, job, stamp, limit, verification)
 }
 
-fn save_at(dir: &Path, job: &mut Job, stamp: u128, limit: Option<u64>) -> Result<String, Error> {
+fn save_at(
+    dir: &Path,
+    job: &mut Job,
+    stamp: u128,
+    limit: Option<u64>,
+    verification: ClipVerification,
+) -> Result<Saved, Error> {
+    let started = Instant::now();
     check_cancel(job)?;
     let payload = u64::try_from(job.payload_bytes()).map_err(|_| Error::Storage)?;
     let slot = Reservation::acquire(dir, limit, payload)?;
     let output = prepare(dir, job)?;
-    let temp = write_and_verify(output, job)?;
-    let bytes = temp.reopen()?.metadata()?.len();
-    slot.check_final(bytes)?;
-    temp.publish_replay(stamp, job)
+    let setup = started.elapsed();
+    let verified = write_and_verify(output, job, verification)?;
+    let publishing = Instant::now();
+    slot.check_final(verified.bytes)?;
+    let name = verified.temp.publish_replay(stamp, job)?;
+    drop(slot);
+    Ok(Saved {
+        name,
+        stages: Stages {
+            setup,
+            publish: publishing.elapsed(),
+            ..verified.stages
+        },
+    })
 }
 
 struct Output {
@@ -145,7 +194,7 @@ fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
     check_cancel(job)?;
     let (video, tracks) = headers(job)?;
     let avcc = if video > 0 { job.format().avcc() } else { &[] };
-    let (temp, file) = Temp::create(dir)?;
+    let (temp, file) = Temp::create_replay(dir, job.payload_bytes())?;
     let mux = Mux::replay(file, avcc, &tracks, job.format().size())?;
     Ok(Output {
         mux,
@@ -155,7 +204,18 @@ fn prepare(dir: &Path, job: &Job) -> Result<Output, Error> {
     })
 }
 
-fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
+struct Verified {
+    temp: Temp,
+    bytes: u64,
+    stages: Stages,
+}
+
+fn write_and_verify(
+    mut output: Output,
+    job: &mut Job,
+    verification: ClipVerification,
+) -> Result<Verified, Error> {
+    let started = Instant::now();
     let origin = job.range().start();
     let mut sent = [0; AUDIO_LIMIT];
     while let Some(packet) = job.front() {
@@ -194,12 +254,28 @@ fn write_and_verify(mut output: Output, job: &mut Job) -> Result<Temp, Error> {
         job.advance();
     }
     check_cancel(job)?;
-    output.mux.finish()?;
+    let written = Instant::now();
+    let sync = output.mux.finish()?;
+    let closed = Instant::now();
     check_cancel(job)?;
-    let checked = mux::verify_replay(output.temp.reopen()?, output.video, &output.tracks, job);
+    // Use the same exclusive identity-checked handle for size and verification.
+    // Publication still checks the identity again before the final move.
+    let file = output.temp.reopen()?;
+    let bytes = file.metadata()?.len();
+    let checked = mux::verify_replay(file, output.video, &output.tracks, job, verification);
     check_cancel(job)?;
     checked?;
-    Ok(output.temp)
+    Ok(Verified {
+        temp: output.temp,
+        bytes,
+        stages: Stages {
+            packets: written - started,
+            finish: (closed - written).saturating_sub(sync),
+            sync,
+            verify: closed.elapsed(),
+            ..Stages::default()
+        },
+    })
 }
 
 #[cfg(test)]
@@ -210,6 +286,7 @@ mod tests {
         hardware,
         quality::{Bitrate, Quality, Resolution},
     };
+    use ClipVerification::{Fast, Full};
     use kerwham::{Format, Key, Limits, Outcome, Policy, Replay, Sample};
     use std::{fs, time::Duration};
 
@@ -423,7 +500,7 @@ mod tests {
         let mut job = replay.seal(now)?;
         let original = dir.join(format!("Kerwham-42-{id}-0.m4a"));
         fs::write(&original, b"existing")?;
-        let name = save_at(&dir, &mut job, 42, None)?;
+        let name = save_at(&dir, &mut job, 42, None, Fast)?.name;
         job.finish();
         assert_eq!(name, format!("Kerwham-42-{id}-1.m4a"));
         assert_eq!(
@@ -473,7 +550,7 @@ mod tests {
             replay.request(kind, Time(SECOND), now)?;
             let mut job = replay.seal(now)?;
             assert!(matches!(
-                save_limited(&dir, &mut job, Some(size + extra)),
+                save_limited(&dir, &mut job, Some(size + extra), Fast),
                 Err(Error::Storage)
             ));
             // Reject on admission before draining or after verification as appropriate.
@@ -487,7 +564,7 @@ mod tests {
         }
         replay.request(kind, Time(SECOND), now)?;
         let mut job = replay.seal(now)?;
-        let second = save_limited(&dir, &mut job, Some(size * 2))?;
+        let second = save_limited(&dir, &mut job, Some(size * 2), Fast)?.name;
         job.finish();
         assert_eq!(crate::storage::usage(&dir)?, size * 2);
         fs::remove_file(dir.join(second))?;
@@ -512,7 +589,7 @@ mod tests {
         let mut output = prepare(&dir, &job)?;
         output.mux.simulate_full_disk();
         assert!(matches!(
-            write_and_verify(output, &mut job),
+            write_and_verify(output, &mut job, Fast),
             Err(Error::Mux(_))
         ));
         drop(job);
@@ -528,10 +605,10 @@ mod tests {
         // the move, after the decoder and file handles have both closed.
         let id = replay.request(kind, Time(SECOND), now)?;
         let mut job = replay.seal(now)?;
-        let verified = write_and_verify(prepare(&dir, &job)?, &mut job)?;
+        let verified = write_and_verify(prepare(&dir, &job)?, &mut job, Full)?;
         replay.shutdown();
         assert!(matches!(
-            verified.publish_replay(37, &job),
+            verified.temp.publish_replay(37, &job),
             Err(Error::Cancelled)
         ));
         drop(job);
@@ -561,7 +638,7 @@ mod tests {
             fs::write(name(n), [n])?;
         }
         assert!(matches!(
-            save_at(&dir, &mut job, 37, None),
+            save_at(&dir, &mut job, 37, None, Fast),
             Err(Error::Move(_))
         ));
         drop(job);
@@ -605,8 +682,8 @@ mod tests {
             blocked
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| Error::Writer)?;
-            let temp = write_and_verify(output, &mut job)?;
-            temp.publish_replay(37, &job)?;
+            let verified = write_and_verify(output, &mut job, Fast)?;
+            verified.temp.publish_replay(37, &job)?;
             job.finish();
             Ok(())
         });
@@ -663,7 +740,7 @@ mod tests {
         );
         let mut job = replay.seal(now)?;
         let range = job.range();
-        let name = save(dir, &mut job)?;
+        let name = save_limited(dir, &mut job, None, Full)?.name;
         assert!(job.front().is_none());
         job.finish();
         assert_eq!(
@@ -709,21 +786,88 @@ mod tests {
 
     #[test]
     #[ignore = "requires hardware H.264 on the capture adapter"]
+    fn interleaved_aac_damage_fails_both_modes_before_publication() -> Test {
+        let mut replay = Replay::new(Limits::default());
+        replay.start(
+            Format::awaiting_video(KEY, [1920, 1080], [Some(ASC), Some(ASC), None])?,
+            Policy::new(15, 0)?,
+        )?;
+        generated_video(&mut replay, Quality::Standard, [1920, 1080])?;
+        two_seconds_of_silence(&mut replay, Track::Audio(Source::Game))?;
+        let tick = |i| i * UNIT * SECOND / RATE;
+        for i in 0..94_i64 {
+            let at = Time(tick(i));
+            // Truncate one AAC unit away from both audio seek targets.
+            let bytes = if i == 12 { &SILENCE[..1] } else { SILENCE };
+            replay.push(Sample::new(
+                KEY,
+                Track::Audio(Source::Microphone),
+                at,
+                at,
+                tick(i + 1) - at.0,
+                bytes,
+            ))?;
+        }
+        let dir = std::env::temp_dir().join(format!("kerwham-bad-aac-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        for mode in [Fast, Full] {
+            replay.request(Save::Video, Time(2 * SECOND), Duration::ZERO)?;
+            let mut job = replay.seal(Duration::ZERO)?;
+            let result = save_limited(&dir, &mut job, None, mode);
+            drop(job);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Mux(mux::Error::Native(
+                        "AAC metadata, timing or decode",
+                        _
+                    )))
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                replay.take_receipt().map(|r| r.outcome()),
+                Some(Outcome::Failed)
+            );
+            assert_eq!(replay.pinned_bytes(), 0);
+            assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 on the capture adapter"]
     fn damaged_slice_fails_sequential_decode_before_publication() -> Test {
+        // A predicted frame outside the seek ranges requires Full verification.
+        reject_damaged_slice(Full, 5..30, 1, "full H.264 decode or timing")
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 on the capture adapter"]
+    fn fast_verification_rejects_damaged_keyframes_before_publication() -> Test {
+        reject_damaged_slice(Fast, 0..1, 5, "H.264 packet timing or keyframe decode")
+    }
+
+    fn reject_damaged_slice(
+        verification: ClipVerification,
+        frames: std::ops::Range<i64>,
+        nal_type: u8,
+        stage: &str,
+    ) -> Test {
         let mut replay = Replay::new(Limits::default());
         replay.start(
             Format::awaiting_video(KEY, [1920, 1080], [None; 3])?,
             Policy::new(15, 0)?,
         )?;
-        // Damage a predicted picture before the second GOP. Preserve its
-        // header and let Avc write a valid length for the shortened NAL.
+        // Preserve the header and let Avc write a valid length for the shortened NAL.
         let mut damaged = false;
         generated_video_with(&mut replay, Quality::Standard, [1920, 1080], |i, unit| {
             if !damaged
-                && (5..30).contains(&i)
+                && frames.contains(&i)
                 && let Some(start) = unit
                     .windows(4)
-                    .position(|b| matches!(b, [0, 0, 1, n] if n & 31 == 1))
+                    .position(|b| matches!(b, [0, 0, 1, n] if n & 31 == nal_type))
                 && unit.len() > start + 3 + 32
             {
                 unit.truncate(start + 3 + 16);
@@ -733,17 +877,15 @@ mod tests {
         assert!(damaged);
         let id = replay.request(Save::Video, Time(2 * SECOND), Duration::ZERO)?;
         let mut job = replay.seal(Duration::ZERO)?;
-        let dir = std::env::temp_dir().join(format!("kerwham-damaged-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kerwham-damaged-{nal_type}-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let result = save(&dir, &mut job);
+        let result = save_limited(&dir, &mut job, None, verification);
         drop(job);
         assert!(
             matches!(
                 result,
-                Err(Error::Mux(mux::Error::Native(
-                    "full H.264 decode or timing",
-                    _
-                )))
+                Err(Error::Mux(mux::Error::Native(failed, _))) if failed == stage
             ),
             "{result:?}"
         );

@@ -21,7 +21,7 @@ use crate::{
     Error,
     live::desktop::{Recorder, Status},
     quality::{Bitrate, Quality, Resolution},
-    settings::{CaptureMode, Settings},
+    settings::{CaptureMode, ClipVerification, Settings},
 };
 use kerwham::Source;
 use std::{
@@ -112,6 +112,7 @@ const FPS: u16 = 143;
 const BITRATE: u16 = 144;
 const ADAPTIVE: u16 = 145;
 const DISPLAY_GPU: u16 = 224;
+const VERIFICATION: u16 = 225;
 const PREVIEW: u16 = 146;
 const LIMIT: u16 = 130;
 const CHIME: u16 = 131;
@@ -177,6 +178,7 @@ const PAGES: &[(u16, &[u16])] = &[
             BITRATE,
             ADAPTIVE,
             DISPLAY_GPU,
+            VERIFICATION,
             PREVIEW,
             147,
             148,
@@ -184,6 +186,8 @@ const PAGES: &[(u16, &[u16])] = &[
             150,
             151,
             152,
+            226,
+            227,
         ],
     ),
     (
@@ -221,6 +225,7 @@ const EDITABLE: &[u16] = &[
     BITRATE,
     ADAPTIVE,
     DISPLAY_GPU,
+    VERIFICATION,
     LIMIT,
     CHIME,
     HISTORY,
@@ -418,6 +423,15 @@ fn current_video_choice(id: u16, quality: Quality, choices: &[Quality]) -> Optio
 
 fn on(value: bool) -> &'static str {
     if value { "On" } else { "Off" }
+}
+
+impl ClipVerification {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Full => "Full",
+        }
+    }
 }
 
 struct App {
@@ -726,6 +740,10 @@ impl App {
             (
                 DISPLAY_GPU,
                 format!("Use display GPU    {}", on(s.display_gpu)),
+            ),
+            (
+                VERIFICATION,
+                format!("Clip verification    {}", s.verification.label()),
             ),
             (CHIME, format!("Success sound    {}", on(s.chime))),
             (VIDEO, format!("Save clip   F{}", s.video_key)),
@@ -1096,14 +1114,14 @@ impl App {
         }
         Ok(())
     }
-    fn display_gpu_editable(&self) -> Result<bool, Error> {
+    fn editable(&self, id: u16) -> Result<bool, Error> {
         use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        let control = self.form.control(DISPLAY_GPU)?;
+        let control = self.form.control(id)?;
         // SAFETY: query the live button on the form's owning STA.
         Ok(unsafe { IsWindowVisible(control).as_bool() && IsWindowEnabled(control).as_bool() })
     }
     fn command(&mut self, id: u16) -> Result<(), Error> {
-        if id == DISPLAY_GPU && !self.display_gpu_editable()? {
+        if matches!(id, DISPLAY_GPU | VERIFICATION) && !self.editable(id)? {
             return Ok(());
         }
         if !self.draft.individual() {
@@ -1226,8 +1244,19 @@ impl App {
                 self.draft.quality = choices[choice];
             }
             ADAPTIVE => self.draft.adaptive = !self.draft.adaptive,
+            VERIFICATION => {
+                let modes = [ClipVerification::Fast, ClipVerification::Full];
+                let labels = modes.map(|mode| mode.label().to_owned());
+                let current = modes
+                    .iter()
+                    .position(|&mode| mode == self.draft.verification);
+                let Some(index) = self.pick(id, &labels, current)? else {
+                    return Ok(());
+                };
+                self.draft.verification = modes[index];
+            }
             // A confirmed live edit can finish after the user leaves Advanced.
-            DISPLAY_GPU if self.display_gpu_editable()? => {
+            DISPLAY_GPU if self.editable(id)? => {
                 self.draft.display_gpu = !self.draft.display_gpu;
             }
             VKEY | AKEY => {

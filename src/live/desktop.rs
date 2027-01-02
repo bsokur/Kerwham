@@ -205,6 +205,7 @@ pub(super) fn recording_options(settings: &Settings) -> Result<Options, Error> {
         quality: settings.quality,
         adaptive: settings.adaptive,
         display_gpu: settings.display_gpu,
+        verification: settings.verification,
         policy: Policy::new(settings.history, settings.grace)?,
         video_key: settings.video_key,
         audio_key: settings.audio_key,
@@ -439,6 +440,18 @@ mod tests {
         identity::Application,
         settings::{AppTrack, Permission},
     };
+
+    #[test]
+    fn recording_uses_the_selected_clip_verification() -> Result<(), Error> {
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        let fast = recording_options(&settings)?;
+        settings.verification = ClipVerification::Full;
+        let full = recording_options(&settings)?;
+        assert_eq!(fast.verification, ClipVerification::Fast);
+        assert_eq!(full.verification, ClipVerification::Full);
+        assert_eq!(fast.sound_save(), full.sound_save());
+        Ok(())
+    }
 
     #[test]
     fn both_shortcuts_follow_playback_even_if_every_source_is_muted() -> Result<(), Error> {
