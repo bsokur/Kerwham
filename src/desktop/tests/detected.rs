@@ -49,10 +49,12 @@ fn mode_consent_and_exclusion_writes_are_independent_of_audio() -> Result<(), Er
     assert!(app.exclude(rule.clone()).is_err());
     assert!(app.watch.is_none() && app.worker.is_none());
     assert!(app.rules_unsaved && app.draft.exclusions.contains(&rule));
+    assert!(enabled(&app.form, APPLY)?);
     app.arm()?;
     assert!(app.watch.is_none());
     fs::remove_file(alias)?;
     app.save_preferences(|_, _, _| false)?;
+    assert!(!enabled(&app.form, APPLY)?);
     assert!(
         !app.rules_unsaved
             && Settings::load(&file, root.clone())?

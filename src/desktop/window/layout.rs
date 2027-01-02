@@ -152,7 +152,7 @@ impl Form {
         button(OPEN, "Open folder", 561, 538, 144, 38)?;
         button(GALLERY, "Open gallery", 715, 538, 159, 38)?;
         label(NOTICE, "", 26, 616, 660, 52, 1)?;
-        button(APPLY, "Save settings", 706, 608, 188, 40)?;
+        button(APPLY, "Save settings", 696, 608, 198, 40)?;
         Ok(())
     }
 }

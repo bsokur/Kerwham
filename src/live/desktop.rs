@@ -27,6 +27,12 @@ pub(crate) struct Status {
     pub(crate) check_game_exit: bool,
 }
 
+impl Status {
+    pub(crate) fn can_change_history(&self, seconds: u16) -> bool {
+        self.fps != 0 && !self.frozen && (15..=300).contains(&seconds)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Bridge {
     #[cfg(test)]
@@ -374,7 +380,7 @@ impl Recorder {
 
     pub(crate) fn history(&self, seconds: u16) -> Result<(), Error> {
         let state = self.ui.status();
-        if state.frozen || state.fps == 0 || self.ui.cancelled() || !(15..=300).contains(&seconds) {
+        if !state.can_change_history(seconds) || self.ui.cancelled() {
             return Err(Error::Settings(
                 "Choose 15–300 seconds during live recording.",
             ));

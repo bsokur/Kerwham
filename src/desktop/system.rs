@@ -143,7 +143,7 @@ impl App {
         let revoke = !self.saved.individual();
         self.saved.system = None;
         self.saved.automatic = false;
-        let failed = revoke && self.saved.save(&self.file).is_err();
+        let failed = revoke && self.save_audio_revocation().is_err();
         if failed {
             self.disarm();
         }

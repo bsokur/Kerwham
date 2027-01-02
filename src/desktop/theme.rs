@@ -537,13 +537,14 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
             skin.regular
         };
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+        let saved = id == APPLY && equals(label, "Saved");
         let ink = Ink {
             dc,
             font,
             icons: skin.icons,
             r,
             dpi: skin.dpi,
-            disabled,
+            disabled: disabled && !saved,
         };
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
@@ -579,6 +580,8 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) -> LRESULT {
             let hover = flags & 2 != 0;
             let (mut fill, mut edge, fg) = if caption {
                 (BASE, BASE, if hover || pressed { TEXT } else { MUTED })
+            } else if saved {
+                (CARD, LINE, MINT)
             } else if disabled {
                 (CARD, LINE, FAINT)
             } else if id == START && !equals(label, "Choose window") {

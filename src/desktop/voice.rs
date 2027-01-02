@@ -169,6 +169,12 @@ impl App {
         mut confirm: impl FnMut(&Self, &str, &str) -> bool,
     ) -> Result<(), Error> {
         self.read_numbers()?;
+        // Enter in a numeric field also dispatches Save, independently of
+        // the button's enabled state. Read the latest edit before deciding.
+        if !self.has_unsaved_settings() {
+            return self.form.enable(super::APPLY, false);
+        }
+        self.form.clear_saved()?;
         self.draft.validate()?;
         let mut next = self.draft.clone();
         next.remembered = grants(&self.draft, self.mic.as_ref(), |title, body| {
@@ -176,6 +182,10 @@ impl App {
         })?;
         self.remember_apps(&mut next, &mut confirm);
         self.remember_audio_mode(&mut next, confirm)?;
+        // Match what loading the saved profile will restore. Declining a
+        // grant leaves that selection available for this launch in draft.
+        next.enabled[1] = next.remembered.mic_id.is_some();
+        next.enabled[2] = next.remembered.discord;
         // Update both views only after successful atomic publication.
         next.save(&self.file)?;
         self.draft.remembered.clone_from(&next.remembered);
@@ -187,10 +197,12 @@ impl App {
                 d.permission = s.permission;
             }
         }
-        self.saved = next;
-        if self.rules_unsaved {
-            self.rules_unsaved = false;
-            self.games_status()?;
+        self.settings_saved(next)?;
+        if self.has_unsaved_settings() {
+            // A declined permission can leave a session-only selection in the draft.
+            self.form.enable(super::APPLY, true)?;
+        } else {
+            self.form.show_saved(false)?;
         }
         self.mixer_controls()?;
         self.form.text(NOTE, &self.voice_hint())?;
@@ -222,7 +234,7 @@ impl App {
         self.draft.enabled[slot] = false;
         self.saved.enabled[slot] = false;
         self.draft.remembered.clone_from(&self.saved.remembered);
-        if persisted && self.saved.save(&self.file).is_err() {
+        if persisted && self.save_audio_revocation().is_err() {
             self.disarm();
             self.preferences()?;
             self.games_status()?;

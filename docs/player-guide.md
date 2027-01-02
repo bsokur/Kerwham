@@ -58,11 +58,15 @@ Closing settings or pressing Escape hides the window. **Recording continues in t
 
 On **Storage**, check the folder's media usage or set a 1–999 GiB limit. Zero means unlimited. Kerwham counts completed MP4, M4A, WAV and MP3 files in that folder. It blocks saves over the limit and never deletes clips for you. Other apps can change usage independently. Choose **Open folder** to review files. The optional Windows sound plays only after a verified save reaches its final filename.
 
-**Apply history** changes the live replay length. Shortening releases complete old groups. Increasing the target keeps future footage. Changing recording quality or audio inputs during capture asks before stopping and clearing history. Choose a window again to resume.
+While recording, enter a different length from 15 to 300 seconds and click **Save replay length**. This changes the live replay and saves the length for future recordings. Other unsaved settings stay separate. The button turns grey again when you save the change or return to the current length. If saving fails, click it again to retry. A shorter replay drops older footage. A longer replay fills as you record.
+
+Changing recording quality or audio inputs during capture asks before stopping and clearing history. Choose a window again to resume.
 
 **Diagnostics** samples once per second while visible. It shows CPU share, private memory, encoder ID, video rate, frame skips, replay usage and save time. **Buffer** counts encoded bytes held in memory. **Save payload** counts the media bytes still to write, including each copy of repeated silence in the file. Audio offsets compare encoded track ends with the most recent finalized video frame. They do not measure perceived lip sync. **Save redacted report** writes a new text file in the clips folder without window titles, paths, device names or recordings.
 
-While idle, **Save settings** keeps preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`. Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
+While idle, **Save settings** is greyed out until you make a change. Both **Save settings** and **Save replay length** briefly show **Saved** after a successful save. If a write fails, the button stays available so you can retry. Kerwham stores preferences in `%LOCALAPPDATA%\Kerwham\settings.v1`.
+
+Clips default to the Windows Videos folder under `Clips`. Choose an existing folder on a fixed local drive. A sync client may upload files placed in a synced folder.
 
 ### Recording quality
 

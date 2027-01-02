@@ -27,6 +27,21 @@ fn click(form: &Form, id: u16) -> Result<(), Error> {
 }
 
 #[test]
+#[ignore = "hidden Settings form and local button notifications"]
+fn queued_replay_click_cannot_save_all_settings() -> Result<(), Error> {
+    let form = Form::new()?;
+    form.timer(true)?;
+    form.apply_mode(true)?;
+    click(&form, APPLY)?;
+    form.apply_mode(false)?;
+    click(&form, RECORDING)?;
+    click(&form, APPLY)?;
+    assert!(matches!(form.next()?, Action::Command(RECORDING)));
+    assert!(matches!(form.next()?, Action::Command(APPLY)));
+    Ok(())
+}
+
+#[test]
 #[ignore = "hidden native Settings form, synthetic lock and suspend signals"]
 fn privacy_stop_invalidates_pending_capture_commands_but_keeps_quit() -> Result<(), Error> {
     let form = Form::new()?;

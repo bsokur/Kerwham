@@ -452,8 +452,10 @@ fn automatic_track_revocation_disarms_even_when_disk_is_blocked() -> Result<(), 
     app.form.text(LEVEL_GAME, "")?;
     assert!(app.set_output(None, |_, _, _| unreachable!()).is_err());
     assert!(app.draft.individual() && app.saved.individual() && app.watch.is_none());
+    assert!(enabled(&app.form, APPLY)?);
     fs::remove_file(alias)?;
     app.command(APPLY)?;
+    assert!(!enabled(&app.form, APPLY)?);
     assert!(Settings::load(&path, root.clone())?.individual());
     drop(app);
     fs::remove_file(path)?;
@@ -529,6 +531,8 @@ fn system_mode_switching_preserves_app_scopes_and_mix_levels() -> Result<(), Err
     })?;
     let saved = Settings::load(&path, root.clone())?;
     assert_eq!(saved.system.as_ref(), Some(&output.0));
+    // A launch-only Discord and app selection are hidden in this mode.
+    assert!(!enabled(&app.form, APPLY)?);
     assert!(!saved.audio.system.mix && saved.audio.game.mix);
     assert_eq!(saved.audio.system.volume, 152);
     assert_eq!(saved.audio.game.volume, 62);
@@ -536,6 +540,7 @@ fn system_mode_switching_preserves_app_scopes_and_mix_levels() -> Result<(), Err
     assert_eq!(app.page, MIXER);
     app.set_output(None, |_, _, _| false)?;
     check_page(&app.form, MIXER, false)?;
+    assert!(enabled(&app.form, APPLY)?);
     assert_eq!(app.form.number(LEVEL_GAME)?, 62);
     assert_eq!(app.form.number(LEVEL_TWO)?, 82);
     assert_eq!(

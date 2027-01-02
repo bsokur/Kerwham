@@ -232,7 +232,6 @@ const EDITABLE: &[u16] = &[
     MIC,
     MIX_DISCORD,
     BROWSE,
-    APPLY,
 ];
 const LIVE_EDITS: &[u16] = &[
     PRESET,
@@ -244,7 +243,6 @@ const LIVE_EDITS: &[u16] = &[
     DISCORD,
     MIC,
     HISTORY,
-    APPLY,
 ];
 const TRACKS: [&str; 5] = ["Game", "Microphone", "Discord", "App 1", "App 2"];
 fn scale(value: i32, dpi: i32) -> i32 {
@@ -434,6 +432,7 @@ struct App {
     // Losing the window alone never authorizes a different game.
     auto_target: Option<std::sync::Arc<crate::approvals::ReturnTarget>>,
     rules_unsaved: bool,
+    audio_unsaved: bool,
     page: u16,
     scan: Option<std::thread::JoinHandle<(PathBuf, Result<u64, Error>)>>,
     worker: Option<Recorder>,
@@ -444,6 +443,8 @@ struct App {
     mic: Option<voice::Endpoint>,
     output_name: Option<String>,
     status: Status,
+    // The recorder's status can lag the most recent request during a save.
+    requested_history: Option<u16>,
     quitting: bool,
 }
 impl Drop for App {
@@ -511,6 +512,7 @@ impl App {
             saved: draft.clone(),
             auto_target: None,
             rules_unsaved: false,
+            audio_unsaved: false,
             page: RECORDING,
             scan: None,
             form,
@@ -521,6 +523,7 @@ impl App {
             mic: None,
             output_name: None,
             status: Status::default(),
+            requested_history: None,
             quitting: false,
         };
         // SAFETY: the form borrows an icon from its tray on this UI thread.
@@ -568,6 +571,50 @@ impl App {
             .map_err(|_| Error::Settings("Choose 0 to 60 seconds of recovery."))?;
         self.read_levels()
     }
+
+    // Revoking audio updates both in-memory copies immediately, even when
+    // the profile is unwritable. Keep Save available until the write succeeds.
+    fn save_audio_revocation(&mut self) -> Result<(), Error> {
+        let result = self.saved.save(&self.file);
+        self.audio_unsaved = result.is_err();
+        result
+    }
+
+    fn settings_saved(&mut self, next: Settings) -> Result<(), Error> {
+        self.saved = next;
+        self.audio_unsaved = false;
+        if self.rules_unsaved {
+            self.rules_unsaved = false;
+            self.games_status()?;
+        }
+        Ok(())
+    }
+
+    fn has_unsaved_settings(&self) -> bool {
+        if self.rules_unsaved || self.audio_unsaved {
+            return true;
+        }
+        if self.draft == self.saved {
+            return false;
+        }
+        if self.draft.individual() {
+            return true;
+        }
+        // In other audio modes, session-only Discord and app choices cannot
+        // be remembered. They become eligible again in Individual apps.
+        let mut next = self.draft.clone();
+        next.enabled[2] &= next.remembered.discord;
+        for (slot, saved) in next.audio.slots.iter_mut().zip(&self.saved.audio.slots) {
+            if slot
+                .as_ref()
+                .is_some_and(|a| a.permission == crate::settings::Permission::Session)
+            {
+                slot.clone_from(saved);
+            }
+        }
+        next != self.saved
+    }
+
     fn estimate_seconds(&self) -> Result<u16, Error> {
         if self.status.fps == 0 {
             self.draft.estimate_seconds()
@@ -575,13 +622,67 @@ impl App {
             self.draft.estimate_at(self.status.mbps, self.status.fps)
         }
     }
+
+    fn can_apply_replay_length(&self) -> bool {
+        let seconds = self.draft.history;
+        self.status.can_change_history(seconds)
+            && match self.requested_history {
+                // A failed write can be retried without resending the live change.
+                Some(requested) => seconds != requested || seconds != self.saved.history,
+                None => seconds != self.status.history,
+            }
+    }
+
+    fn apply_replay_length(&mut self) -> Result<(), Error> {
+        self.read_numbers()?;
+        if !self.can_apply_replay_length() {
+            return Ok(());
+        }
+        self.form.clear_saved()?;
+        let seconds = self.draft.history;
+        if self.requested_history != Some(seconds) {
+            self.worker
+                .as_ref()
+                .ok_or(Error::Device)?
+                .history(seconds)?;
+            self.requested_history = Some(seconds);
+        }
+        if self.saved.history != seconds {
+            // Leave unrelated edits and session-only audio permissions in the draft.
+            let mut next = self.saved.clone();
+            next.history = seconds;
+            next.save(&self.file).map_err(|_| {
+                Error::Settings(
+                    "Replay length changed for this recording only. Click Save replay length to try again.",
+                )
+            })?;
+            self.settings_saved(next)?;
+        }
+        self.form.show_saved(true)?;
+        self.form.text(
+            NOTICE,
+            &format!("Replay length saved at {seconds} seconds."),
+        )
+    }
+
     fn estimate(&mut self) -> Result<(), Error> {
         let mbps = if self.status.fps == 0 {
             self.draft.quality.mbps()
         } else {
             self.status.mbps
         };
-        let label = match self.read_numbers().and_then(|_| self.estimate_seconds()) {
+        let numbers = self.read_numbers();
+        let enabled = if self.worker.is_some() {
+            numbers.is_ok() && self.can_apply_replay_length()
+        } else {
+            // An incomplete edit still needs the normal validation feedback.
+            numbers.is_err() || self.has_unsaved_settings()
+        };
+        if enabled || numbers.is_err() || self.draft.history != self.saved.history {
+            self.form.clear_saved()?;
+        }
+        self.form.enable(APPLY, enabled)?;
+        let label = match numbers.and_then(|_| self.estimate_seconds()) {
             Ok(n) if n < self.draft.history => format!(
                 "Memory limit   ·   ~{n} of {} s at {mbps} Mb/s",
                 self.draft.history
@@ -656,25 +757,18 @@ impl App {
     }
     fn sync(&mut self) -> Result<(), Error> {
         let active = self.worker.is_some();
-        if !active {
-            let was_live = self.status.fps != 0;
+        self.form.apply_mode(active)?;
+        if active {
+            self.form.enable(APPLY, false)?;
+        } else {
             self.status = Status::default();
-            if was_live {
-                self.estimate()?;
-            }
+            self.requested_history = None;
+            self.estimate()?;
         }
         for &id in EDITABLE {
             self.form.enable(id, !active)?
         }
         self.mixer_controls()?;
-        self.form.text(
-            APPLY,
-            if active {
-                "Apply history"
-            } else {
-                "Save settings"
-            },
-        )?;
         self.form.text(
             START,
             if active || self.waiting_for_game() {
@@ -893,8 +987,9 @@ impl App {
         if current.audio != self.status.audio {
             self.form.enable(AUDIO, current.audio)?
         }
+        let frozen_changed = current.frozen != self.status.frozen;
         self.status = current;
-        if video_changed {
+        if video_changed || frozen_changed {
             self.estimate()?;
         }
         Ok(())
@@ -1041,17 +1136,7 @@ impl App {
                 self.game_control(id)
             }
             HISTORY => self.estimate(),
-            APPLY if self.worker.is_some() => {
-                self.read_numbers()?;
-                self.worker
-                    .as_ref()
-                    .ok_or(Error::Device)?
-                    .history(self.draft.history)?;
-                self.form.text(
-                    NOTICE,
-                    "History update requested. Save settings while idle to keep it.",
-                )
-            }
+            APPLY if self.worker.is_some() => self.apply_replay_length(),
             edit if self.worker.is_some()
                 && (LIVE_EDITS.contains(&edit) || matches!(edit, APP_ONE | APP_TWO)) =>
             {
@@ -1215,9 +1300,9 @@ impl App {
             } else if matches!(id, MIC | DISCORD) {
                 "This input is on for this launch. Choose Save settings to remember it."
             } else if id == MIX_DISCORD && self.draft.audio.discord.mix && !self.draft.enabled[2] {
-                "Turn on Discord separately to record it. Save settings to keep your mix choice."
+                "Turn on Discord separately to record it."
             } else {
-                "Changes apply to your next recording. Save settings to keep them."
+                "These settings apply to your next recording."
             },
         )
     }

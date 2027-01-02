@@ -367,6 +367,9 @@ impl App {
         // On failure retain only restrictions, so no later Save can
         // restore a revoked approval or drop a requested exclusion.
         self.rules_unsaved = next.save(&self.file).is_err();
+        if !self.rules_unsaved {
+            self.audio_unsaved = false;
+        }
         if self.rules_unsaved {
             self.disarm();
             next.mode = Manual;
@@ -379,6 +382,9 @@ impl App {
         self.draft.games.clone_from(&next.games);
         self.draft.exclusions.clone_from(&next.exclusions);
         self.saved = next;
+        if self.worker.is_none() {
+            self.estimate()?;
+        }
         if self.rules_unsaved {
             self.games_status()?;
             return Err(Error::Settings(UNSAVED));

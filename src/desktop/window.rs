@@ -63,6 +63,17 @@ pub(super) const REOPEN: u32 = WM_APP + 2;
 const POPUP: u32 = WM_APP + 4;
 const CHECK_TRAY: u32 = WM_APP + 5;
 pub(super) const INSPECT: u32 = WM_APP + 6;
+const SAVED_TIMER: usize = 4;
+const SAVED_MS: u32 = 1500;
+
+fn save_label(recording: bool) -> &'static str {
+    if recording {
+        "Save replay length"
+    } else {
+        "Save settings"
+    }
+}
+
 thread_local! {
     static EXPLORER:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     // Modal shell loops can dispatch these messages without Form::next.
@@ -71,6 +82,7 @@ thread_local! {
     static INSPECTION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static RESTORE_TRAY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static GENERATION:std::cell::Cell<isize>=const{std::cell::Cell::new(0)};
+    static APPLY_GENERATION:std::cell::Cell<isize>=const{std::cell::Cell::new(0)};
 }
 
 fn layout_dpi(hwnd: HWND) -> i32 {
@@ -202,7 +214,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 if lp.0 != 0 && (code == BN_CLICKED || (code == EN_CHANGE && number_field(id))) {
-                    let _ = GENERATION.try_with(|generation| {
+                    let counter = if id == APPLY {
+                        &APPLY_GENERATION
+                    } else {
+                        &GENERATION
+                    };
+                    let _ = counter.try_with(|generation| {
                         let _ = PostMessageW(
                             Some(hwnd),
                             COMMAND,
@@ -259,6 +276,7 @@ impl Drop for Class {
 pub(super) struct Form {
     pub(super) hwnd: HWND,
     stopped_at: std::cell::Cell<Option<u64>>,
+    saved: std::cell::Cell<Option<(u64, &'static str)>>,
     _class: Class,
     _icons: theme::Icons,
     fonts: palette::Fonts,
@@ -334,6 +352,7 @@ impl Form {
             let form = Self {
                 hwnd,
                 stopped_at: std::cell::Cell::new(None),
+                saved: std::cell::Cell::new(None),
                 _class: class,
                 fonts,
                 _icons: icons,
@@ -488,13 +507,50 @@ impl Form {
         // SAFETY: borrowed child valid until form destruction.
         Ok(unsafe { GetDlgItem(Some(self.hwnd), i32::from(id))? })
     }
+
+    pub(super) fn apply_mode(&self, recording: bool) -> Result<(), Error> {
+        // A replay length click must never become a full settings save if the
+        // recording ends between pressing the button and handling its command.
+        let button = self.control(APPLY)?;
+        // SAFETY: cancel a pending press on this thread's own button.
+        unsafe { SendMessageW(button, WM_CANCELMODE, None, None) };
+        APPLY_GENERATION.set(APPLY_GENERATION.get().wrapping_add(1));
+        self.clear_saved()?;
+        self.text(APPLY, save_label(recording))
+    }
+
+    pub(super) fn show_saved(&self, recording: bool) -> Result<(), Error> {
+        self.enable(APPLY, false)?;
+        // SAFETY: owner-thread timer independent of capture, scans and detection.
+        // If Windows cannot arm it, keep the normal label and the save notice.
+        unsafe {
+            let start = GetTickCount64();
+            if SetTimer(Some(self.hwnd), SAVED_TIMER, SAVED_MS, None) != 0 {
+                self.saved.set(Some((start, save_label(recording))));
+                self.text(APPLY, "Saved")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_saved(&self) -> Result<(), Error> {
+        if let Some((_, label)) = self.saved.take() {
+            // SAFETY: the form owns this timer until the window is destroyed.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SAVED_TIMER);
+            }
+            self.text(APPLY, label)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn text(&self, id: u16, text: &str) -> Result<(), Error> {
         let c = self.control(id)?;
         // SAFETY: the child copies the string synchronously. All controls
         // belong to this UI thread. No application borrow in the procedure.
         unsafe {
             SetWindowTextW(c, &HSTRING::from(text))?;
-            if matches!(id, STATUS | INPUTS | PATH_TEXT) {
+            if matches!(id, STATUS | INPUTS | PATH_TEXT | APPLY) {
                 let _ = InvalidateRect(Some(c), None, false);
             }
         }
@@ -624,6 +680,9 @@ impl Form {
     // Pause and Resume share a button. A pause queued before a lock must not
     // turn into a fresh resume when the owner disarms the watcher first.
     pub(super) fn command_allowed(&self, id: u16, posted: Option<isize>) -> bool {
+        if id == APPLY {
+            return posted.is_none_or(|generation| generation == APPLY_GENERATION.get());
+        }
         !capture_command(id)
             || (posted.is_none_or(|generation| generation == GENERATION.get())
                 && !self.privacy_pending())
@@ -763,6 +822,15 @@ impl Form {
                                 continue;
                             }
                             return Ok(Action::Settled);
+                        }
+                        WM_TIMER if msg.wParam.0 == SAVED_TIMER => {
+                            // KillTimer cannot withdraw a tick already in the queue.
+                            if let Some((start, _)) = self.saved.get()
+                                && !queued_at_or_before(msg.time, start, GetTickCount64())
+                            {
+                                self.clear_saved()?;
+                            }
+                            continue;
                         }
                         _ => {}
                     }

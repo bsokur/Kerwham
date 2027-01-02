@@ -37,6 +37,70 @@ fn enabled(form: &Form, id: u16) -> Result<bool, Error> {
 }
 
 #[test]
+#[ignore = "native Settings controls and a disposable local profile"]
+fn save_settings_tracks_edits_reverts_and_successful_writes() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    let file = app.file.clone();
+    assert!(!enabled(&app.form, APPLY)?);
+    // Enter in a numeric field can dispatch APPLY without clicking the button.
+    app.command(APPLY)?;
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
+    assert!(!file.exists());
+    click(&mut app, ADVANCED)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    click(&mut app, ADAPTIVE)?;
+    assert!(enabled(&app.form, APPLY)?);
+    click(&mut app, ADAPTIVE)?;
+    assert!(!enabled(&app.form, APPLY)?);
+
+    click(&mut app, RECORDING)?;
+    app.form.text(HISTORY, "45")?;
+    pump_until(&mut app, |a| a.draft.history == 45)?;
+    assert!(enabled(&app.form, APPLY)?);
+    click(&mut app, MIXER)?;
+    app.form.text(LEVEL_GAME, "70")?;
+    pump_until(&mut app, |a| a.draft.audio.game.volume == 70)?;
+    app.form.text(HISTORY, "120")?;
+    app.command(HISTORY)?;
+    assert!(enabled(&app.form, APPLY)?);
+    app.form.text(LEVEL_GAME, "100")?;
+    app.command(LEVEL_GAME)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert!(!file.exists());
+
+    click(&mut app, MIX_GAME)?;
+    click(&mut app, APPLY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Saved");
+    pump_until(&mut app, |a| {
+        layout::caption(&a.form, APPLY).is_ok_and(|label| label == "Save settings")
+    })?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(Settings::load(&file, root.clone())?, app.draft);
+    drop(app);
+    let mut app = App::create(file.clone(), root.clone())?;
+    assert!(!enabled(&app.form, APPLY)?);
+    let alias = root.join("blocked");
+    fs::hard_link(&file, &alias)?;
+    app.command(APPLY)?;
+    app.command(CHIME)?;
+    assert!(app.command(APPLY).is_err());
+    assert!(enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
+    fs::remove_file(alias)?;
+    app.command(APPLY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Saved");
+    app.command(CHIME)?;
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
+    assert!(enabled(&app.form, APPLY)?);
+    drop(app);
+    fs::remove_file(file)?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "native mixer controls with a disposable profile, no input devices"]
 fn audio_mixer_saves_exact_levels_without_granting_capture() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;
@@ -135,10 +199,12 @@ fn application_audio_can_be_saved_declined_turned_off_and_removed() -> Result<()
     let alias = root.join("blocked-write");
     fs::hard_link(&path, &alias)?;
     assert!(reopened.disable_app(0, false).is_err());
+    assert!(enabled(&reopened.form, APPLY)?);
     assert!(reopened.draft.audio.active(Source::App1).is_none());
     assert!(reopened.saved.audio.active(Source::App1).is_none() && reopened.watch.is_none());
     fs::remove_file(&alias)?;
     reopened.command(APPLY)?;
+    assert!(!enabled(&reopened.form, APPLY)?);
     let saved = Settings::load(&path, root.clone())?;
     let off = saved.audio.slots[0].as_ref().ok_or(Error::NoAudio)?;
     assert_eq!(
@@ -223,6 +289,8 @@ fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error
     let (_sta, root, mut app) = fixture()?;
     app.draft.enabled[2] = true;
     app.save_preferences(|_, _, _| false)?;
+    assert!(enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
     app.permissions(CaptureMode::Manual, Vec::new())?;
     assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
     assert!(app.draft.enabled[2]);
@@ -233,13 +301,16 @@ fn failed_voice_persistence_cannot_restore_revoked_consent() -> Result<(), Error
     fs::remove_file(&alias)?;
     app.save_preferences(|_, _, _| true)?;
     assert!(Settings::load(&app.file, root.clone())?.enabled[2]);
+    assert!(!enabled(&app.form, APPLY)?);
     fs::hard_link(&app.file, &alias)?;
     assert!(app.command(DISCORD).is_err());
+    assert!(enabled(&app.form, APPLY)?);
     assert!(!app.draft.enabled[2] && !app.saved.remembered.discord);
     assert!(!app.draft.remembered.discord && app.watch.is_none());
     fs::remove_file(alias)?;
     app.permissions(CaptureMode::Manual, Vec::new())?;
     assert!(!Settings::load(&app.file, root.clone())?.enabled[2]);
+    assert!(!enabled(&app.form, APPLY)?);
     fs::remove_file(&app.file)?;
     drop(app);
     fs::remove_dir(root)?;
@@ -394,15 +465,72 @@ fn automatic_capture_revalidates_revokes_and_stays_paused() -> Result<(), Error>
 }
 
 #[test]
-#[ignore = "interactive settings, tray and a silent generated WGC source, no global keys"]
-fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
+#[ignore = "native Settings, a silent generated WGC source and a blocked profile write"]
+fn live_replay_length_retries_only_its_own_change() -> Result<(), Error> {
     let (_sta, root, mut app) = fixture()?;
+    let mut expected = app.saved.clone();
+    expected.save(&app.file)?;
+    let alias = root.join("blocked");
+    fs::hard_link(&app.file, &alias)?;
+    app.command(CHIME)?;
+    assert_ne!(app.draft.chime, expected.chime);
     app.worker = Some(Recorder::synthetic(app.draft.clone())?);
     app.form.timer(true)?;
     app.sync()?;
+    pump_until(&mut app, |a| a.status.video)?;
+
+    app.form.text(HISTORY, "60")?;
+    pump_until(&mut app, |a| a.draft.history == 60)?;
+    assert!(click(&mut app, APPLY).is_err());
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save replay length");
+    pump_until(&mut app, |a| a.status.history == 60)?;
+    app.command(HISTORY)?;
+    assert!(enabled(&app.form, APPLY)?);
+    assert_eq!(app.saved, expected);
+    fs::remove_file(alias)?;
+    assert_eq!(Settings::load(&app.file, root.clone())?, expected);
+
+    click(&mut app, APPLY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Saved");
+    pump_until(&mut app, |a| {
+        layout::caption(&a.form, APPLY).is_ok_and(|label| label == "Save replay length")
+    })?;
+    assert!(!enabled(&app.form, APPLY)?);
+    expected.history = 60;
+    assert_eq!(Settings::load(&app.file, root.clone())?, expected);
+    assert_eq!(app.saved, expected);
+    click(&mut app, START)?;
+    pump_until(&mut app, |a| a.worker.is_none())?;
+    assert!(enabled(&app.form, APPLY)?);
+    app.command(CHIME)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    fs::remove_file(&app.file)?;
+    drop(app);
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "interactive settings, tray and a silent generated WGC source, no global keys"]
+fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
+    let (_sta, root, mut app) = fixture()?;
+    // Start with a session length different from the saved default.
+    app.form.text(HISTORY, "45")?;
+    app.command(HISTORY)?;
+    app.worker = Some(Recorder::synthetic(app.draft.clone())?);
+    app.form.timer(true)?;
+    app.sync()?;
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save replay length");
+    assert!(!enabled(&app.form, APPLY)?);
     pump_until(&mut app, |a| a.status.video && a.status.audio)?;
     assert!(!app.status.source.is_empty());
-    assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    assert_eq!(app.status.history, 45);
+    assert!(enabled(&app.form, GAME)? && !enabled(&app.form, APPLY)?);
+    let notice = layout::caption(&app.form, NOTICE)?;
+    app.command(APPLY)?;
+    assert_eq!(layout::caption(&app.form, NOTICE)?, notice);
+    assert!(!app.file.exists());
     assert!(!enabled(&app.form, MIX_DISCORD)?);
     assert!(enabled(&app.form, APP_GAME)? && !enabled(&app.form, APP_ONE)?);
     for id in [
@@ -419,10 +547,30 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     assert!(app.draft.audio.game.mix);
     app.command(MIX_DISCORD)?;
     assert!(!app.draft.audio.discord.mix);
+    for (length, active) in [("14", false), ("300", true), ("301", false), ("45", false)] {
+        app.form.text(HISTORY, length)?;
+        app.command(HISTORY)?;
+        assert_eq!(enabled(&app.form, APPLY)?, active);
+    }
     app.form.text(HISTORY, "15")?;
+    pump_until(&mut app, |a| a.draft.history == 15)?;
     click(&mut app, APPLY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(Settings::load(&app.file, root.clone())?.history, 15);
+    // Rechecking before the next recorder snapshot must not re-enable the button.
+    app.command(HISTORY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Saved");
     pump_until(&mut app, |a| a.status.history == 15)?;
-    assert!(app.status.video && !app.file.exists());
+    assert!(!enabled(&app.form, APPLY)?);
+    app.form.text(HISTORY, "120")?;
+    app.command(HISTORY)?;
+    assert!(enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save replay length");
+    app.form.text(HISTORY, "15")?;
+    app.command(HISTORY)?;
+    assert!(!enabled(&app.form, APPLY)?);
+    assert!(app.status.video);
     click(&mut app, DIAGNOSTICS)?;
     assert!(app.view.active);
     pump_until(&mut app, |a| a.status.metrics.is_some())?;
@@ -450,7 +598,8 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     click(&mut app, START)?;
     pump_until(&mut app, |a| a.worker.is_none())?;
     assert!(!enabled(&app.form, VIDEO)? && !enabled(&app.form, AUDIO)?);
-    assert!(enabled(&app.form, GAME)? && enabled(&app.form, APPLY)?);
+    assert_eq!(layout::caption(&app.form, APPLY)?, "Save settings");
+    assert!(enabled(&app.form, GAME)? && !enabled(&app.form, APPLY)?);
     assert!(enabled(&app.form, MIX_DISCORD)?);
     assert!(enabled(&app.form, MIX_GAME)? && enabled(&app.form, LEVEL_GAME)?);
     let mut buffer = [0_u16; 256];
@@ -458,6 +607,8 @@ fn buttons_save_and_clear_one_selected_session() -> Result<(), Error> {
     // SAFETY: read a test-only child into a bounded stack buffer.
     let len = unsafe { GetWindowTextW(notice, &mut buffer) };
     assert!(String::from_utf16_lossy(&buffer[..len as usize]).starts_with("History cleared."));
+    assert_eq!(Settings::load(&app.file, root.clone())?, app.draft);
+    fs::remove_file(&app.file)?;
     drop(app);
     let files = fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
     assert_eq!(files.len(), 2);

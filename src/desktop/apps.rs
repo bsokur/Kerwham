@@ -312,7 +312,7 @@ impl App {
             }
         }
         // Never write unsaved changes to other apps during revocation.
-        let failed = persisted && self.saved.save(&self.file).is_err();
+        let failed = persisted && self.save_audio_revocation().is_err();
         if failed {
             self.disarm();
         }
@@ -422,9 +422,7 @@ impl App {
             _ => return Ok(()),
         }
         self.preferences()?;
-        self.form.text(
-            NOTICE,
-            "Volume applies only when In mix is on. Save settings to keep your changes.",
-        )
+        self.form
+            .text(NOTICE, "Volume applies only when In mix is on.")
     }
 }
