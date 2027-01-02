@@ -65,6 +65,7 @@ pub(crate) fn unlocked() -> bool {
 struct Target {
     show: HWINEVENTHOOK,
     foreground: Option<HWINEVENTHOOK>,
+    resize: Option<(HWINEVENTHOOK, HWND)>,
     form: HWND,
     message: u32,
     pending: bool,
@@ -98,7 +99,9 @@ unsafe extern "system" fn hint(
             if let Some(mut target) = slot.get()
                 && !target.pending
                 && ((event == EVENT_OBJECT_SHOW && hook == target.show)
-                    || (event == EVENT_SYSTEM_FOREGROUND && target.foreground == Some(hook)))
+                    || (event == EVENT_SYSTEM_FOREGROUND && target.foreground == Some(hook))
+                    || (event == EVENT_OBJECT_LOCATIONCHANGE
+                        && target.resize == Some((hook, hwnd))))
             {
                 target.pending = true;
                 slot.set(Some(target));
@@ -118,9 +121,10 @@ unsafe extern "system" fn hint(
 pub(crate) struct Watch {
     show: HWINEVENTHOOK,
     foreground: Option<HWINEVENTHOOK>,
+    resize: Option<HWINEVENTHOOK>,
 }
 
-fn subscribe(event: u32) -> Result<HWINEVENTHOOK, Error> {
+fn subscribe(event: u32, pid: u32) -> Result<HWINEVENTHOOK, Error> {
     // SAFETY: the callback has process lifetime. Each hook subscribes to one
     // event out of context. The installing STA transfers ownership to Watch.
     let hook = unsafe {
@@ -129,7 +133,7 @@ fn subscribe(event: u32) -> Result<HWINEVENTHOOK, Error> {
             event,
             None,
             Some(hint),
-            0,
+            pid,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
@@ -158,15 +162,17 @@ impl Watch {
         // Guard the first hook before attempting the second. Publish a
         // single coalescing target only when every required hook is live.
         let mut watcher = Self {
-            show: subscribe(EVENT_OBJECT_SHOW)?,
+            show: subscribe(EVENT_OBJECT_SHOW, 0)?,
             foreground: None,
+            resize: None,
         };
         if foreground {
-            watcher.foreground = Some(subscribe(EVENT_SYSTEM_FOREGROUND)?);
+            watcher.foreground = Some(subscribe(EVENT_SYSTEM_FOREGROUND, 0)?);
         }
         TARGET.set(Some(Target {
             show: watcher.show,
             foreground: watcher.foreground,
+            resize: None,
             form,
             message,
             pending: true,
@@ -178,10 +184,30 @@ impl Watch {
         Ok(watcher)
     }
 
-    pub(crate) fn acknowledge(&self) {
+    pub(crate) fn acknowledge(&mut self, foreground: Option<usize>) {
+        let small = foreground.and_then(super::policy::small_game);
+        self.observe_size(small);
+    }
+
+    // Some games grow their initial splash window in place. Watch only
+    // that process until the next inspection, never global movement.
+    fn observe_size(&mut self, small: Option<super::Window>) {
         if let Some(mut target) = TARGET.get()
             && target.show == self.show
         {
+            if let Some(old) = self.resize.take() {
+                // SAFETY: retire our previous hook on the installing STA.
+                unsafe {
+                    let _ = UnhookWinEvent(old);
+                }
+            }
+            // A failed optional subscription still leaves show and focus
+            // hints active. A resize never authorizes capture by itself.
+            target.resize = small.and_then(|window| {
+                let hook = subscribe(EVENT_OBJECT_LOCATIONCHANGE, window.pid).ok()?;
+                self.resize = Some(hook);
+                Some((hook, super::hwnd(window.id)))
+            });
             target.pending = false;
             TARGET.set(Some(target));
         }
@@ -194,6 +220,9 @@ impl Drop for Watch {
         // SAFETY: called once by the owner on the installing thread. Delayed
         // events no longer have a target, even if native removal fails.
         unsafe {
+            if let Some(resize) = self.resize {
+                let _ = UnhookWinEvent(resize);
+            }
             if let Some(foreground) = self.foreground {
                 let _ = UnhookWinEvent(foreground);
             }
@@ -254,7 +283,7 @@ mod tests {
     #[test]
     fn visibility_notifications_coalesce_and_late_events_have_no_target() -> Result<(), Error> {
         let host = host()?;
-        let watch = Watch::new(host.0, MESSAGE)?;
+        let mut watch = Watch::new(host.0, MESSAGE)?;
         assert!(watch.foreground.is_none());
         let hook = watch.show;
         // SAFETY: native callback uses only handle comparisons. After drop
@@ -263,7 +292,7 @@ mod tests {
         assert!(pop(&host));
         notify();
         assert!(!pop(&host));
-        watch.acknowledge();
+        watch.acknowledge(None);
         notify();
         notify();
         assert!(pop(&host));
@@ -275,9 +304,36 @@ mod tests {
     }
 
     #[test]
+    fn resize_hints_only_follow_the_selected_small_window_until_reinspection() -> Result<(), Error>
+    {
+        let owner = host()?;
+        let window = host()?;
+        let mut watch = Watch::detected(owner.0, MESSAGE)?;
+        assert!(pop(&owner));
+        watch.observe_size(Some(super::super::Window {
+            id: window.0.0.addr(),
+            pid: std::process::id(),
+            thread: 1,
+        }));
+        let resize = watch.resize.ok_or(Error::Identity)?;
+        // SAFETY: callbacks use only the copied hook token and test HWNDs.
+        let notify = |hwnd| unsafe { hint(resize, EVENT_OBJECT_LOCATIONCHANGE, hwnd, 0, 0, 0, 0) };
+        notify(owner.0);
+        assert!(!pop(&owner));
+        notify(window.0);
+        notify(window.0);
+        assert!(pop(&owner) && !pop(&owner));
+        watch.acknowledge(None);
+        assert!(watch.resize.is_none());
+        notify(window.0);
+        assert!(!pop(&owner));
+        Ok(())
+    }
+
+    #[test]
     fn detected_games_share_one_wakeup_across_show_and_focus_events() -> Result<(), Error> {
         let host = host()?;
-        let watch = Watch::detected(host.0, MESSAGE)?;
+        let mut watch = Watch::detected(host.0, MESSAGE)?;
         let foreground = watch.foreground.ok_or(Error::Identity)?;
         let show = watch.show;
         assert!(Watch::new(host.0, MESSAGE).is_err());
@@ -287,7 +343,7 @@ mod tests {
         notify(foreground, EVENT_SYSTEM_FOREGROUND);
         assert!(pop(&host));
         assert!(!pop(&host));
-        watch.acknowledge();
+        watch.acknowledge(None);
         notify(show, EVENT_SYSTEM_FOREGROUND);
         assert!(!TARGET.get().ok_or(Error::Identity)?.pending);
         notify(foreground, EVENT_SYSTEM_FOREGROUND);
@@ -295,7 +351,7 @@ mod tests {
         notify(show, EVENT_OBJECT_SHOW);
         assert!(pop(&host));
         assert!(!pop(&host));
-        watch.acknowledge();
+        watch.acknowledge(None);
         notify(show, EVENT_OBJECT_SHOW);
         assert!(pop(&host));
         drop(watch);

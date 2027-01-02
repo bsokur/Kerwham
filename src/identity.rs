@@ -12,7 +12,7 @@ use std::{
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
     time::{Duration, Instant},
@@ -90,6 +90,10 @@ impl Process {
 
     fn handle(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
+    }
+
+    pub(crate) fn wait_handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
     }
 
     pub(crate) fn exited(&self) -> Result<bool, Error> {

@@ -271,6 +271,18 @@ pub(crate) struct ReturnTarget {
 }
 
 impl ReturnTarget {
+    #[cfg(test)]
+    pub(crate) fn for_exit_test((pid, id): (u32, usize)) -> Result<Arc<Self>, Error> {
+        let process = Process::open(pid)?;
+        let window = Window::read(hwnd(id))?.ok_or(UNCERTAIN)?;
+        let (game, _) = Game::inspect(window, &process)?;
+        Ok(Arc::new(Self {
+            game,
+            process,
+            window,
+        }))
+    }
+
     fn matches(&self, other: &Self) -> Result<bool, Error> {
         Ok(self.window == other.window
             && self.game == other.game
@@ -281,6 +293,10 @@ impl ReturnTarget {
 
     pub(crate) fn exit_code(&self) -> Result<Option<u32>, Error> {
         self.process.exit_code()
+    }
+
+    pub(crate) fn wait_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.process.wait_handle()
     }
 
     pub(crate) fn restored(
@@ -295,6 +311,11 @@ impl ReturnTarget {
         let Some(mut current) = automatic(policy)? else {
             return Ok(None);
         };
+        // A foreground change during enumeration can produce a valid
+        // match for a different game. Keep waiting for our original one.
+        if foreground() != self.window.id {
+            return Ok(None);
+        }
         if !self.matches(&current.target)? {
             return Err(UNCERTAIN);
         }
@@ -325,15 +346,29 @@ impl Candidate {
         (self.target.window.pid, self.target.window.id)
     }
 
+    // A focus change can happen after the desktop has retired its watch.
+    // Never use the new foreground window as a substitute for this target.
+    fn check_focus(&self, required: bool) -> Result<(), Error> {
+        if required && foreground() != self.target.window.id {
+            return Err(if unlocked() {
+                Error::GameFocusChanged
+            } else {
+                UNCERTAIN
+            });
+        }
+        Ok(())
+    }
+
     /// Re-enumerate on the receiving MTA and require the exact same match.
     pub(crate) fn bind(self, policy: &crate::settings::Settings) -> Result<picker::Source, Error> {
-        let current = automatic(policy)?.ok_or(UNCERTAIN)?;
         let target = &self.target;
         let foreground_only =
             self.returning || policy.mode == crate::settings::CaptureMode::Detected;
-        if !target.matches(&current.target)?
-            || (foreground_only && foreground() != target.window.id)
-        {
+        self.check_focus(foreground_only)?;
+        let current = automatic(policy)?;
+        self.check_focus(foreground_only)?;
+        let current = current.ok_or(UNCERTAIN)?;
+        if !target.matches(&current.target)? {
             return Err(UNCERTAIN);
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -345,11 +380,11 @@ impl Candidate {
             || source.pid() != target.window.pid
             || Game::selected(&source)? != target.game
             || target.process.exited()?
-            || (foreground_only && foreground() != target.window.id)
             || !unlocked()
         {
             return Err(UNCERTAIN);
         }
+        self.check_focus(foreground_only)?;
         Ok(source)
     }
 }

@@ -4,12 +4,12 @@ use super::*;
 #[test]
 fn activation_age_survives_message_time_rollover() {
     let wrap = 1_u64 << 32;
-    assert!(before_stop(u32::MAX - 2, wrap - 1, wrap + 3));
-    assert!(before_stop(u32::MAX, wrap - 1, wrap + 3));
-    assert!(!before_stop(0, wrap - 1, wrap + 3));
-    assert!(before_stop(u32::MAX, wrap + 1, wrap + 4));
-    assert!(!before_stop(3, wrap + 1, wrap + 4));
-    assert!(!before_stop(1, 1, wrap + 2));
+    assert!(queued_at_or_before(u32::MAX - 2, wrap - 1, wrap + 3));
+    assert!(queued_at_or_before(u32::MAX, wrap - 1, wrap + 3));
+    assert!(!queued_at_or_before(0, wrap - 1, wrap + 3));
+    assert!(queued_at_or_before(u32::MAX, wrap + 1, wrap + 4));
+    assert!(!queued_at_or_before(3, wrap + 1, wrap + 4));
+    assert!(!queued_at_or_before(1, 1, wrap + 2));
 }
 
 fn click(form: &Form, id: u16) -> Result<(), Error> {

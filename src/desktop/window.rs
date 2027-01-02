@@ -657,26 +657,39 @@ impl Form {
             _ => return false,
         };
         // SAFETY: reading system uptime takes no pointers or resources.
-        capture_command(id) && before_stop(msg.time, stop, unsafe { GetTickCount64() })
+        capture_command(id) && queued_at_or_before(msg.time, stop, unsafe { GetTickCount64() })
     }
 
+    // A stop can overtake a queued click or a button halfway through a
+    // press. Never turn that Pause into Resume or Choose window.
+    pub(super) fn cancel_capture_commands(&self) {
+        for id in [START, RESUME, VIDEO, AUDIO] {
+            if let Ok(button) = self.control(id) {
+                // SAFETY: this STA owns the button. No pointers or
+                // borrowed app state cross the synchronous dispatch.
+                unsafe { SendMessageW(button, WM_CANCELMODE, None, None) };
+            }
+        }
+        GENERATION.set(GENERATION.get().wrapping_add(1));
+        // SAFETY: no parameters. Use the same uptime clock as MSG.time.
+        self.stopped_at.set(Some(unsafe { GetTickCount64() }));
+    }
+
+    #[cfg(test)]
     pub(super) fn next(&self) -> Result<Action, Error> {
+        self.next_with_game(None)
+    }
+
+    pub(super) fn next_with_game(
+        &self,
+        game: Option<std::os::windows::io::BorrowedHandle<'_>>,
+    ) -> Result<Action, Error> {
+        use std::os::windows::io::AsRawHandle;
         let mut msg = MSG::default();
         loop {
             if SUSPENDED.replace(false) {
                 INSPECTION.set(false);
-                // A button can also be halfway through a press. Cancel
-                // tracking before closing the old command generation.
-                for id in [START, RESUME, VIDEO, AUDIO] {
-                    if let Ok(button) = self.control(id) {
-                        // SAFETY: this STA owns the button. No pointers or
-                        // borrowed app state cross the synchronous dispatch.
-                        unsafe { SendMessageW(button, WM_CANCELMODE, None, None) };
-                    }
-                }
-                GENERATION.set(GENERATION.get().wrapping_add(1));
-                // SAFETY: no parameters. Use the same uptime clock as MSG.time.
-                self.stopped_at.set(Some(unsafe { GetTickCount64() }));
+                self.cancel_capture_commands();
                 return Ok(Action::Suspend);
             }
             if RESTORE_TRAY.replace(false) {
@@ -691,10 +704,35 @@ impl Form {
             // SAFETY: this thread owns the queue and its stack MSG. Dispatch
             // is deliberately outside the application state machine.
             unsafe {
-                match GetMessageW(&mut msg, None, 0, 0).0 {
-                    -1 => return Err(Native::from_thread().into()),
-                    0 => return Ok(Action::Quit),
-                    _ => {}
+                if let Some(game) = game {
+                    // Drain queued commands first so a pause beats an exit.
+                    // The process is borrowed for this call. A sent message
+                    // may wake the wait without leaving a message to remove.
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if SUSPENDED.get() || INSPECTION.get() || RESTORE_TRAY.get() {
+                            continue;
+                        }
+                        match MsgWaitForMultipleObjectsEx(
+                            Some(&[HANDLE(game.as_raw_handle())]),
+                            u32::MAX,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        ) {
+                            WAIT_OBJECT_0 => INSPECTION.set(true),
+                            WAIT_FAILED => SUSPENDED.set(true),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if msg.message == WM_QUIT {
+                        return Ok(Action::Quit);
+                    }
+                } else {
+                    match GetMessageW(&mut msg, None, 0, 0).0 {
+                        -1 => return Err(Native::from_thread().into()),
+                        0 => return Ok(Action::Quit),
+                        _ => {}
+                    }
                 }
                 if self.stale_activation(&msg) {
                     continue;
@@ -794,10 +832,10 @@ fn capture_command(id: u16) -> bool {
     matches!(id, START | RESUME | VIDEO | AUDIO)
 }
 
-fn before_stop(queued: u32, stop: u64, now: u64) -> bool {
+fn queued_at_or_before(queued: u32, event: u64, now: u64) -> bool {
     // MSG carries only the low 32 bits. Compare ages across rollover.
-    // Conservatively discard input from the same clock tick as the stop.
-    u64::from((now as u32).wrapping_sub(queued)) >= now.saturating_sub(stop)
+    // Conservatively discard messages from the same clock tick as the event.
+    u64::from((now as u32).wrapping_sub(queued)) >= now.saturating_sub(event)
 }
 
 enum Kind {

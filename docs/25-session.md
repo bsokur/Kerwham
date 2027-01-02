@@ -10,7 +10,8 @@ Offer eligible windows with recognizable application names. A manual choice auth
 | --- | --- | --- |
 | Login startup enabled | Launch one tray instance. Apply capture permissions separately. | A second launch activates existing controls. |
 | One approved match | Start when idle in Approved games mode. | The executable identity and window class still match. |
-| Recognized foreground game | In All detected games mode, recheck a single eligible window and its owner after focus settles. | A clean process exit clears history and resumes watching. A deliberate stop keeps detection paused. |
+| Recognized foreground game | In All detected games mode, recheck a single eligible window and its owner after focus settles. Recheck an undersized game window when it grows. | A deliberate stop keeps detection paused. |
+| Detected game closes | Clear history and stop inputs as soon as the window disappears. Wait for the original process to exit, even if its window closed first or was minimized. | Only a clean exit starts a fresh foreground check. A pause, lock or sleep cancels the wait. |
 | Automatically selected game minimizes | Stop all inputs and clear history. Wait for the same window and process to return to the foreground. | Recheck identity and permissions before starting a fresh replay. Either pause control cancels the wait. A manual selection needs the picker again. |
 | Excluded executable | Block automatic starts in both modes. | Replacing the executable at the same path keeps it excluded. Manual selection remains available. |
 | Uncertain or multiple candidates | Stay idle and offer manual selection. | Another game never replaces an active source. |

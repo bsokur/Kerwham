@@ -71,6 +71,10 @@ pub(super) struct GameWindow {
 
 impl GameWindow {
     pub(super) fn launch(root: &Path) -> Result<Self, Error> {
+        Self::spawn(root, true)
+    }
+
+    pub(super) fn spawn(root: &Path, foreground: bool) -> Result<Self, Error> {
         let project = root.join("KerwhamDemo");
         fs::create_dir(&project)?;
         let bin = project.join("Binaries").join("Win64");
@@ -110,10 +114,14 @@ impl GameWindow {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(8) && game.child.try_wait()?.is_none() {
             let mut pid = 0;
-            // SAFETY: compare only the owner PID of the borrowed foreground
+            // SAFETY: compare only the owner PID of the borrowed candidate
             // handle. The pinned child must still be alive after the check.
             unsafe {
-                let hwnd = GetForegroundWindow();
+                let hwnd = if foreground {
+                    GetForegroundWindow()
+                } else {
+                    FindWindowW(CLASS, w!("Kerwham generated game")).unwrap_or_default()
+                };
                 if !hwnd.is_invalid()
                     && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
                     && pid == game.child.id()
@@ -135,32 +143,72 @@ impl GameWindow {
         (self.child.id(), self.hwnd.0.addr())
     }
 
+    pub(super) fn hide(&mut self) -> Result<(), Error> {
+        self.show(SW_HIDE, |hwnd| {
+            // SAFETY: read only the visibility of the generated child.
+            !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        })
+    }
+
     pub(super) fn minimize(&mut self, minimized: bool) -> Result<(), Error> {
         let command = if minimized { SW_MINIMIZE } else { SW_RESTORE };
+        self.show(command, |hwnd| {
+            // SAFETY: read only scalar state for the generated child HWND.
+            (unsafe { IsIconic(hwnd).as_bool() } == minimized)
+                && (minimized || approvals::foreground() == hwnd.0.addr())
+        })
+    }
+
+    fn verified_window(&mut self) -> Result<HWND, Error> {
         let mut pid = 0;
-        // SAFETY: check the owner against our pinned live child before asking
-        // its own thread to change visibility. No keyboard input or hooks.
+        // SAFETY: check the window owner against our pinned live child.
         unsafe {
             if GetWindowThreadProcessId(self.hwnd, Some(&mut pid)) == 0
                 || pid != self.child.id()
                 || self.child.try_wait()?.is_some()
-                || !ShowWindowAsync(self.hwnd, command).as_bool()
             {
                 return Err(Error::Identity);
             }
         }
+        Ok(self.hwnd)
+    }
+
+    pub(super) fn resize(&mut self, width: i32, height: i32) -> Result<(), Error> {
+        let hwnd = self.verified_window()?;
+        // SAFETY: resize only the generated popup without changing focus.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn show(
+        &mut self,
+        command: SHOW_WINDOW_CMD,
+        ready: impl Fn(HWND) -> bool,
+    ) -> Result<(), Error> {
+        let hwnd = self.verified_window()?;
+        // SAFETY: only request a visibility change on the generated window.
+        if !unsafe { ShowWindowAsync(hwnd, command) }.as_bool() {
+            return Err(Error::Identity);
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) && self.child.try_wait()?.is_none() {
-            // SAFETY: read only scalar state for the generated child HWND.
-            if unsafe { IsIconic(self.hwnd).as_bool() } == minimized
-                && (minimized || approvals::foreground() == self.hwnd.0.addr())
-            {
+            if ready(self.hwnd) {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
         }
         Err(Error::Settings(
-            "Generated game did not minimize or regain focus.",
+            "Generated window did not change visibility.",
         ))
     }
 

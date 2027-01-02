@@ -87,17 +87,30 @@ pub(crate) fn foreground() -> usize {
     unsafe { GetForegroundWindow().0.addr() }
 }
 
-fn playable(handle: HWND) -> bool {
+fn large_enough(handle: HWND) -> bool {
     let mut size = RECT::default();
     // SAFETY: USER32 checks the borrowed handle. No content is accessed.
+    unsafe { GetClientRect(handle, &mut size).is_ok() && size.right >= 640 && size.bottom >= 360 }
+}
+
+fn interactive(handle: HWND) -> bool {
+    // SAFETY: read only the style bits of the borrowed window.
     unsafe {
-        GetClientRect(handle, &mut size).is_ok()
-            && size.right >= 640
-            && size.bottom >= 360
-            && GetWindowLongW(handle, GWL_EXSTYLE) as u32
-                & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)
-                == 0
+        GetWindowLongW(handle, GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0
     }
+}
+
+fn playable(handle: HWND) -> bool {
+    large_enough(handle) && interactive(handle)
+}
+
+pub(super) fn small_game(id: usize) -> Option<Window> {
+    let handle = hwnd(id);
+    if large_enough(handle) || !interactive(handle) {
+        return None;
+    }
+    let window = Window::read(handle).ok()??;
+    detection::known_class(&window.class().ok()?).then_some(window)
 }
 
 fn detected(exclusions: &[Exclusion]) -> Result<Option<Candidate>, Error> {

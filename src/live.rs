@@ -841,23 +841,17 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             println!("No confirmed crash. History discarded.");
-            // A game can destroy its HWND just before the process exits.
-            // Wait briefly on this worker only, after clearing all media.
-            // A hidden window, privacy stop or live process cannot rearm.
+            // The window may disappear long before the game process exits.
+            // Retire the worker now. Only the desktop's pinned process handle
+            // can confirm a clean exit, after the writer has also retired.
             if let Some(ui) = self.desktop
-                && ui.detected && other_live && !confirmed
+                && ui.detected
+                && other_live
+                && !confirmed
+                && !self.controls.stopped()
+                && !stop::cancelled()
             {
-                let start = Instant::now();
-                while !self.controls.stopped() && !stop::cancelled() {
-                    if let Some(code) = game.exit_code()? {
-                        ui.status().game_exited = code == 0;
-                        break;
-                    }
-                    if start.elapsed() >= Duration::from_millis(750) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
+                ui.status().check_game_exit = true;
             }
             return Ok(());
         }

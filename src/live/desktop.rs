@@ -24,7 +24,7 @@ pub(crate) struct Status {
     pub(crate) history: u16,
     pub(crate) metrics: Option<metrics::Sample>,
     pub(crate) game: Option<Arc<crate::approvals::Game>>,
-    pub(crate) game_exited: bool,
+    pub(crate) check_game_exit: bool,
 }
 
 #[derive(Default)]
@@ -272,10 +272,18 @@ impl Recorder {
                     if bridge.cancelled() {
                         return Ok(());
                     }
-                    let (source, _owner) = select(&bridge, &controls)?;
-                    if bridge.cancelled() || controls.stopped() {
+                    // A lock, suspend or manual stop during selection wins
+                    // over a possible retry, even before a source is bound.
+                    let selection = select(&bridge, &controls);
+                    if matches!(
+                        selection,
+                        Ok(_)
+                            | Err(Error::GameFocusChanged | Error::Source(picker::Error::Minimized))
+                    ) && (bridge.cancelled() || controls.stopped())
+                    {
                         return Ok(());
                     }
+                    let (source, _owner) = selection?;
                     if shortcuts
                         && let Err(error) = controls.bind(options.video_key, options.audio_key())
                     {
@@ -756,6 +764,25 @@ mod tests {
         recorder.join()
     }
 
+    #[test]
+    #[ignore = "private notification window, simulated lock and sleep, no media or shortcuts"]
+    fn privacy_stop_during_selection_cancels_a_pending_return() -> Result<(), Error> {
+        for suspend in [false, true] {
+            for reason in [
+                Error::GameFocusChanged,
+                Error::Source(picker::Error::Minimized),
+            ] {
+                let settings = Settings::defaults(std::env::temp_dir());
+                let worker = Recorder::launch::<()>(settings, None, false, move |_, controls| {
+                    controls.post_privacy_stop(suspend)?;
+                    Err(reason)
+                })?;
+                worker.join()?;
+            }
+        }
+        Ok(())
+    }
+
     fn wait(recorder: &Recorder, ready: impl Fn(&Status) -> bool) -> Result<(), Error> {
         let start = Instant::now();
         while !ready(&recorder.status()) {
@@ -771,6 +798,26 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "silent generated window and process audio, no picker or hotkeys"]
+    fn hidden_game_retires_capture_before_process_exit() -> Result<(), Error> {
+        let _mta = crate::initialize()?;
+        let mut settings = Settings::defaults(std::env::temp_dir());
+        settings.mode = crate::settings::CaptureMode::Detected;
+        let child = crate::fixture_window::Window::silent_motion()?;
+        let source = child.source()?;
+        let process = Process::open(source.pid())?;
+        let worker = Recorder::launch(settings, None, false, move |_, _| Ok((source, ())))?;
+        wait(&worker, |s| s.video && s.audio)?;
+        child.hide()?;
+        wait(&worker, |s| s.line == "Stopped")?;
+        let status = worker.status();
+        worker.join()?;
+        assert!(!status.video && !status.audio && status.game.is_none());
+        assert!(status.check_game_exit && !process.exited()?);
         Ok(())
     }
 

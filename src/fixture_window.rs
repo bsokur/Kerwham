@@ -175,12 +175,23 @@ impl Window {
     }
 
     pub(crate) fn minimize(&self) -> Result<(), Error> {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+        self.show(windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE)
+    }
+
+    pub(crate) fn hide(&self) -> Result<(), Error> {
+        self.show(windows::Win32::UI::WindowsAndMessaging::SW_HIDE)
+    }
+
+    fn show(
+        &self,
+        command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    ) -> Result<(), Error> {
+        use windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync;
         if !self.owns_window() {
             return Err(picker::Error::SourceLost.into());
         }
-        // SAFETY: only ask the verified, live synthetic child to minimize.
-        if !unsafe { ShowWindowAsync(self.handle, SW_MINIMIZE) }.as_bool() {
+        // SAFETY: only change visibility of the verified, live synthetic child.
+        if !unsafe { ShowWindowAsync(self.handle, command) }.as_bool() {
             return Err(picker::Error::SourceLost.into());
         }
         Ok(())

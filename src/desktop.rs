@@ -427,11 +427,11 @@ struct App {
     after_stop: Option<u16>,
     #[cfg(test)]
     fixture: Option<(u32, usize)>,
-    watch: Option<crate::approvals::Watch>,
+    watch: Option<games::GameWatch>,
     settling: Option<usize>,
     saved: Settings,
-    // With a worker this identifies the automatic selection. With a watch
-    // it restricts resumption to the minimized game, never another window.
+    // Retain the original process across minimize, lost focus and shutdown.
+    // Losing the window alone never authorizes a different game.
     auto_target: Option<std::sync::Arc<crate::approvals::ReturnTarget>>,
     rules_unsaved: bool,
     page: u16,
@@ -798,30 +798,37 @@ impl App {
         if done {
             let result = self.worker.take().ok_or(Error::Device)?.join();
             let target = self.auto_target.take();
-            let resume =
-                target.is_some() && self.draft.mode == CaptureMode::Detected && current.game_exited;
             self.form.timer(self.scan.is_some())?;
             self.sync()?;
             self.games_status()?;
             let edit = self.after_stop.take();
-            if matches!(result, Err(Error::Source(crate::picker::Error::Minimized)))
+            if let Err(
+                reason @ (Error::Source(crate::picker::Error::Minimized) | Error::GameFocusChanged),
+            ) = &result
                 && !self.quitting
                 && !self.rules_unsaved
                 && edit.is_none()
+                && crate::approvals::unlocked()
                 && let Some(target) = target
             {
-                return self.wait_for_game(target);
+                return self.wait_for_game(target, matches!(reason, Error::GameFocusChanged));
             }
-            result?;
+            // A pause between worker exit and this tick already disarmed
+            // detection. Do not surface a stale focus change as a failure.
+            if !matches!(result, Err(Error::GameFocusChanged)) {
+                result?;
+            }
             if self.rules_unsaved {
                 return self.form.text(NOTICE, games::UNSAVED);
             }
-            if resume && !self.quitting && edit.is_none() {
-                self.arm()?;
-                return self.form.text(
-                    NOTICE,
-                    "Game closed. History cleared. Watching for the next game.",
-                );
+            if current.check_game_exit
+                && self.draft.mode == CaptureMode::Detected
+                && !self.quitting
+                && edit.is_none()
+                && crate::approvals::unlocked()
+                && let Some(target) = target
+            {
+                return self.wait_for_exit(target);
             }
             if let Some(id) = edit
                 && !self.quitting
@@ -1226,7 +1233,7 @@ impl App {
                 .notice("Saved microphone unavailable. Open settings to review.");
         }
         loop {
-            let action = self.form.next()?;
+            let action = self.next_action()?;
             let result = match action {
                 Action::Quit => return Ok(()),
                 Action::Tick => self.tick(),

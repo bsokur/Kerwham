@@ -100,6 +100,8 @@ To skip the window picker, open **Settings → Games → Recording mode**, choos
 
 **Returning after Alt+Tab** works in both automatic modes. If the game minimizes, Kerwham stops all inputs, clears unsaved history and shows **Waiting for the same game**. Bring the original game window to the foreground and leave it there briefly. Kerwham checks the window and your game rules again, then starts a fresh replay. Another game can't take its place while it is minimized. If the game stays visible, switching focus alone doesn't clear the replay.
 
+**Waiting for the game to close** means the game window disappeared but the process is still running. In **All detected games**, Kerwham clears history and stops recording while it waits. Once the game exits cleanly, Kerwham checks the foreground again, even if the game was minimized or the next game is already open. You don’t need to switch windows or press **Resume**.
+
 **Pause and clear** and **Games → Pause automatic detection** both cancel a pending restart. To watch for games again, choose **Games → Resume automatic detection**. If you originally used the window picker, use **Choose window** again after a minimize.
 
 **Exclude a game** lets you choose its actual game `.exe` before launch. A launcher and the game it starts can be different executables. During capture, **Stop and exclude this game** stops recording, clears live history and pauses detection. Use **Review exclusions** while idle to remove a rule. Exclusions block both automatic modes, including after an update at the same path. Add a new rule if the executable moves or changes name. Manual selection and separately enabled audio inputs remain available.

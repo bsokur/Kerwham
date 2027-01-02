@@ -13,6 +13,12 @@ const MODES: [(CaptureMode, &str); 3] = [
     (Detected, "All detected games"),
 ];
 
+pub(super) enum GameWatch {
+    Windows(Watch),
+    // No window hooks. Only a verified clean process exit can release us.
+    Exit,
+}
+
 impl App {
     pub(super) fn confirm(&self, title: &str, text: &str) -> bool {
         // SAFETY: STA-owned form and terminated strings live through this
@@ -28,6 +34,9 @@ impl App {
     }
 
     pub(super) fn detection(&self) -> &'static str {
+        if matches!(self.watch, Some(GameWatch::Exit)) {
+            return "Waiting for the game to close";
+        }
         if self.waiting_for_game() {
             return "Waiting for the same game";
         }
@@ -42,6 +51,15 @@ impl App {
 
     pub(super) fn waiting_for_game(&self) -> bool {
         self.auto_target.is_some() && self.worker.is_none()
+    }
+
+    pub(super) fn next_action(&self) -> Result<Action, Error> {
+        let process = self
+            .auto_target
+            .as_ref()
+            .filter(|_| self.worker.is_none())
+            .map(|target| target.wait_handle());
+        self.form.next_with_game(process)
     }
 
     fn approval_audio(&self) -> String {
@@ -154,6 +172,9 @@ impl App {
                 _ if self.rules_unsaved => "Rules unsaved. Save before restarting.",
                 Manual => "Choose a window to start each recording.",
                 _ if active => "One selection active. No automatic switching.",
+                _ if matches!(self.watch, Some(GameWatch::Exit)) => {
+                    "Waiting for the game to close."
+                }
                 _ if self.waiting_for_game() => "Return to the same game to resume.",
                 Approved if count == 0 => "Waiting for your first approval.",
                 _ if !armed => "Detection paused. Resume when ready.",
@@ -167,14 +188,34 @@ impl App {
         self.arm_for(None)
     }
 
+    pub(super) fn wait_for_exit(
+        &mut self,
+        target: Arc<approvals::ReturnTarget>,
+    ) -> Result<(), Error> {
+        self.auto_target = Some(target);
+        self.watch = Some(GameWatch::Exit);
+        self.games_status()?;
+        self.form.text(
+            NOTICE,
+            "Capture ended. History cleared. Waiting for the game to close.",
+        )?;
+        // It may already have finished while we joined the recorder.
+        self.discover()
+    }
+
     pub(super) fn wait_for_game(
         &mut self,
         target: Arc<approvals::ReturnTarget>,
+        lost_focus: bool,
     ) -> Result<(), Error> {
         self.arm_for(Some(target))?;
         self.form.text(
             NOTICE,
-            "Game minimized. History cleared. Return to the game to start a new replay.",
+            if lost_focus {
+                "Focus changed before recording started. Return to the same game to start replay."
+            } else {
+                "Game minimized. History cleared. Return to the game to start a new replay."
+            },
         )
     }
 
@@ -195,7 +236,7 @@ impl App {
             };
             match hook {
                 Ok(watch) => {
-                    self.watch = Some(watch);
+                    self.watch = Some(GameWatch::Windows(watch));
                     self.auto_target = target;
                 }
                 Err(error) => {
@@ -215,18 +256,44 @@ impl App {
     }
 
     pub(super) fn suspend(&mut self) -> Result<(), Error> {
-        let waiting = self.waiting_for_game();
+        let watching = self.watch.is_some();
         self.disarm();
         if let Some(worker) = &self.worker {
             worker.stop();
         }
-        if waiting {
+        if watching {
+            self.form.cancel_capture_commands();
             self.form.text(NOTICE, "Automatic detection paused.")?;
         }
         self.games_status()
     }
 
     pub(super) fn discover(&mut self) -> Result<(), Error> {
+        if self.worker.is_none()
+            && let Some(target) = &self.auto_target
+        {
+            match target.exit_code() {
+                Ok(None) if matches!(self.watch, Some(GameWatch::Exit)) => return Ok(()),
+                Ok(None) => {}
+                Ok(Some(0)) if self.draft.mode == Detected && approvals::unlocked() => {
+                    // The new watch will settle and revalidate the foreground,
+                    // including a game already in front when the old one quit.
+                    self.disarm();
+                    self.arm()?;
+                    return self
+                        .form
+                        .text(NOTICE, "Game closed. Watching for the next game.");
+                }
+                Ok(Some(0)) => return self.suspend(),
+                Ok(Some(_)) | Err(_) => {
+                    self.suspend()?;
+                    return self.form.text(
+                        NOTICE,
+                        "Could not confirm a clean game exit. Resume automatic detection when ready.",
+                    );
+                }
+            }
+        }
         if self.watch.is_some() && (self.draft.mode == Detected || self.waiting_for_game()) {
             // Keep the hook's hint pending while the foreground settles.
             // There is no polling when the desktop is idle.
@@ -255,27 +322,15 @@ impl App {
     }
 
     fn inspect_game(&mut self) -> Result<(), Error> {
-        let Some(watch) = &self.watch else {
+        let Some(GameWatch::Windows(watch)) = &mut self.watch else {
             return Ok(());
         };
-        watch.acknowledge();
+        watch.acknowledge((self.draft.mode == Detected).then(approvals::foreground));
         if self.worker.is_some() || self.quitting || !self.draft.can_watch() {
             return Ok(());
         }
         let selection = if let Some(target) = &self.auto_target {
-            match target.exit_code() {
-                Ok(None) => target.restored(&self.draft),
-                Ok(Some(0)) if self.draft.mode == Detected => {
-                    // Only a clean exit releases the same-game restriction.
-                    // Reinspect after a fresh settling interval.
-                    self.disarm();
-                    self.arm()?;
-                    return self
-                        .form
-                        .text(NOTICE, "Game closed. Watching for the next game.");
-                }
-                Ok(Some(_)) | Err(_) => return self.suspend(),
-            }
+            target.restored(&self.draft)
         } else {
             approvals::automatic(&self.draft)
         };
@@ -518,7 +573,10 @@ impl App {
                 Ok(())
             }
             RESUME if self.watch.is_some() => self.suspend(),
-            RESUME => self.arm(),
+            RESUME => {
+                self.arm()?;
+                self.form.text(NOTICE, self.detection())
+            }
             REMEMBER => {
                 let status = self.worker.as_ref().ok_or(Error::Identity)?.status();
                 if self.auto_target.is_some() || status.frozen || status.fps == 0 {

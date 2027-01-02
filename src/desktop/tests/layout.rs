@@ -196,7 +196,7 @@ fn all_pages_keep_their_controls_and_unsaved_values() -> Result<(), Error> {
     Ok(())
 }
 
-fn caption(form: &Form, id: u16) -> Result<String, Error> {
+pub(super) fn caption(form: &Form, id: u16) -> Result<String, Error> {
     let mut label = [0u16; 512];
     // SAFETY: read a live child on the test STA into a bounded stack buffer.
     let n = unsafe { GetWindowTextW(form.control(id)?, &mut label) };

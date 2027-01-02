@@ -336,7 +336,7 @@ fn pump_until(app: &mut App, condition: impl Fn(&App) -> bool) -> Result<(), Err
         if start.elapsed() > Duration::from_secs(15) {
             return Err(Error::Clock);
         }
-        match app.form.next()? {
+        match app.next_action()? {
             Action::Tick => app.tick()?,
             Action::Measure => app.diagnostics()?,
             Action::Inspect => app.discover()?,
